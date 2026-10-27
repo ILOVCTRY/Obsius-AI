@@ -62,8 +62,8 @@ async function raise(r: Response): Promise<never> {
 }
 
 // multipart 上传：绝不手动设 Content-Type，让浏览器自带 boundary
-async function httpUpload<T>(path: string, form: FormData, method = "POST"): Promise<T> {
-  const r = await fetch(path, { method, body: form })
+async function httpUpload<T>(path: string, form: FormData, method = "POST", signal?: AbortSignal): Promise<T> {
+  const r = await fetch(path, { method, body: form, signal })
   if (!r.ok) return raise(r)
   return r.json() as Promise<T>
 }
@@ -458,10 +458,10 @@ export const api = {
   // 附件随发（2026-09-19）：任意类型，落 artifact（kind=attachment，同 sha 服务端去重）。
   // **仅小文件走这条**（≤64MB 一次 body 到位）；大文件走 uploadAttachmentResumable，
   // 否则几 GB 的 pcapng 会被 413 挡死，而且全程没有进度。
-  uploadAttachment: (pid: string, file: File) => {
+  uploadAttachment: (pid: string, file: File, signal?: AbortSignal) => {
     const form = new FormData()
     form.append("file", file)
-    return httpUpload<AttachmentInfo>(`/api/projects/${pid}/attachments`, form)
+    return httpUpload<AttachmentInfo>(`/api/projects/${pid}/attachments`, form, "POST", signal)
   },
   /** 附件上传总入口（2026-10-25）：按体积自动选路，调用方不用关心两种协议。
    *
@@ -478,7 +478,7 @@ export const api = {
     const chunked = () => api.uploadAttachmentResumable(pid, file, opts)
     if (file.size >= ATTACHMENT_CHUNKED_THRESHOLD) return chunked()
     try {
-      const att = await api.uploadAttachment(pid, file)
+      const att = await api.uploadAttachment(pid, file, opts?.signal)
       opts?.onProgress?.(file.size, file.size)
       return att
     } catch (e) {
@@ -507,11 +507,14 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ filename: file.name, total_size: file.size,
           total_chunks: totalChunks }),
+        signal: opts?.signal,
       })
     opts?.onSession?.(session.upload_id)
     // 续传：开局问一次已收到哪些片（刷新/断线后不必从头再传一遍）
     const status = await http<AttachmentUploadSession>(
-      `/api/projects/${pid}/attachments/uploads/${session.upload_id}`)
+      `/api/projects/${pid}/attachments/uploads/${session.upload_id}`, {
+        signal: opts?.signal,
+      })
     const received = new Set(status.received_chunks ?? [])
     let sent = 0
     for (let index = 0; index < totalChunks; index += 1) {
@@ -529,7 +532,7 @@ export const api = {
     }
     return http<AttachmentInfo>(
       `/api/projects/${pid}/attachments/uploads/${session.upload_id}/complete`,
-      { method: "POST" })
+      { method: "POST", signal: opts?.signal })
   },
   // 附件下载（原始文件名经 content-disposition）
   downloadArtifact: async (pid: string, aid: string) => {
@@ -1053,6 +1056,13 @@ export const api = {
 
   // 网关策略快照（gateway-config-view M1，DESIGN §7）：只读快照 + 手动重探测
   gatewayConfig: () => http<GatewayConfig>("/api/gateway/config"),
+  // 执行参数写入（投诉 D 2026-10-26）：只动 run_cmd 缺省超时，不动安全策略。
+  // 落盘即热生效（后端每次 run 重解析 config/runtime.json）。
+  gatewaySetExecParams: (defaultTimeout: number) =>
+    http<{ default_timeout: number; max_default_timeout: number }>(
+      "/api/gateway/exec-params",
+      { method: "PUT", body: JSON.stringify({ default_timeout: defaultTimeout }) },
+    ),
   // Agent 工具目录（只读静态全集+分组，设置页「工具」tab）
   agentTools: () => http<AgentToolsResponse>("/api/agent-tools"),
   gatewayProbe: () =>

@@ -84,7 +84,13 @@ from core.orchestrator import Orchestrator, OrchestratorConfig
 from core.orchestrator import state as orch_state
 from core.orchestrator import judgments
 from core.projects import Project, ProjectStore, list_workspace_tree
-from core.runtime import ExecutionGateway, HostDetector
+from core.runtime import (
+    MAX_CMD_TIMEOUT,
+    ExecutionGateway,
+    HostDetector,
+    resolve_default_timeout,
+    write_runtime_config,
+)
 from core.runtime.backends import DockerBackend
 from core.runtime.policy import RUNTIME_LEVELS
 from core.runtime.sessioncontainers import SessionContainerManager
@@ -177,6 +183,12 @@ HYGIENE_BLOAT_ERROR_MB = 500.0
 # FOFA 中转配置文件路径（cyberspace-mapping M2）：模块级常量供测试 monkeypatch
 # （真实 config/fofa.json 含 key，不入库，测试绝不触达）。
 FOFA_CONFIG_PATH = fofa_mod.CONFIG_PATH
+
+# SearXNG settings 落点（**配置**，不随 intel 运行数据走 data/）：情报库已归位
+# `data/intel/`，此处必须显式钉死 `config/searxng/settings.yml`，不能再从
+# `intel_dir` 的父目录派生——否则 settings 会被拖到 `data/searxng/`，与
+# `scripts/serve.py` 里的同一常量分叉（两处必须指向同一份文件）。
+SEARXNG_SETTINGS_PATH = Path("config") / "searxng" / "settings.yml"
 
 # ---- 附件上传配额（2026-10-25 提到模块级） ----
 #
@@ -1853,7 +1865,7 @@ def create_app(
     executor_llm: Any | None = None,
     planner_llm: Any | None = None,
     providers_config: str = PROVIDERS_CONFIG_PATH,
-    intel_dir: str | Path = "config/intel",
+    intel_dir: str | Path = "data/intel",
     mission_poll_interval: float = 60.0,
     sediment_proposals: bool = True,
     static_dir: str | Path | None = None,
@@ -2255,17 +2267,24 @@ def create_app(
     # 样本分析任务的协作式停止信号，按 package/version/target 隔离。
     # 删除分析包时先置位，再等待 worker 自然退出。
     app.state.sample_cancel: dict[str, threading.Event] = {}
-    # 情报面板（E9，全局模块）：惰性建 IntelStore（首访问情报端点才落 config/intel/）；
-    # intel_getter / intel_llm 为测试注入口（None = urllib 真抓 / classifier 路由）
+    # 情报面板（E9，全局模块）：惰性建 IntelStore（首访问情报端点才落 data/intel/）；
+    # intel_getter / intel_llm 为测试注入口（None = urllib 真抓 / classifier 路由）。
+    # **装配时先做老位置迁移**（config/intel → data/intel）：必须早于任何对新目录的
+    # 读写，否则 serve 侧先种子 profile.json 会把目录占住、迁移永久跳过。
+    try:
+        from core.intel.store import migrate_default_dir
+        intel_dir = migrate_default_dir(intel_dir)
+    except Exception:  # noqa: BLE001 —— 迁移失败退回原值，不该阻断装配
+        log.exception("情报目录迁移失败，继续用 %s", intel_dir)
     app.state.intel_dir = str(intel_dir)
     # 工具层（`intel_vulns`）与 API 层必须读**同一份** intel.db：`create_app` 可传
-    # 自定义 intel_dir（测试/多实例），工具层默认走 config/intel——不对齐就会出现
+    # 自定义 intel_dir（测试/多实例），工具层默认走 data/intel——不对齐就会出现
     # 「情报面板看得到、Agent 查不到」（intel-pentest-link，2026-10-22）。
     try:
         from core.intel import shared as _intel_shared
         _intel_shared.set_default_dir(intel_dir)
     except Exception:  # noqa: BLE001 —— 对齐失败不该阻断应用装配
-        log.exception("情报目录与工具层对齐失败（工具将回落默认 config/intel）")
+        log.exception("情报目录与工具层对齐失败（工具将回落默认 data/intel）")
     app.state.intel: IntelStore | None = None
     app.state.intel_getter = None
     app.state.intel_llm = None
@@ -4369,6 +4388,9 @@ def create_app(
         region: str | None = None
         max_latency_ms: float | None = None
         include_failed: bool = False
+        # 只回 https_ok=true 的代理（2026-10-26）：访问 HTTPS 目标必须用它们，
+        # 池里 protocol=="http" 的出口多数做不了 CONNECT，TLS 会直接失败。
+        https_only: bool = False
 
     class BrowserTakeoverIn(BaseModel):
         sid: str
@@ -4675,7 +4697,8 @@ def create_app(
         return {"proxies": _proxy_pool().select(
             limit=body.limit, region=body.region,
             max_latency_ms=body.max_latency_ms,
-            include_failed=body.include_failed)}
+            include_failed=body.include_failed,
+            https_only=body.https_only)}
 
     @app.post("/api/proxy/fetch", status_code=202)
     def proxy_fetch(body: ProxyFetchIn):
@@ -8056,10 +8079,33 @@ def create_app(
                  "params": r["params"], "hint": r["hint"]}
                 for tool, r in rateguard.RATE_RULES.items()
             ],
-            "exec_params": {"default_timeout": 120,
+            "exec_params": {"default_timeout": resolve_default_timeout(),
+                            "max_default_timeout": MAX_CMD_TIMEOUT,
                             "sandbox_image": "python:3.11-alpine"
                             "（占位，专用分析镜像后续经 tools/ 管理）"},
         }
+
+    class GatewayExecParamsIn(BaseModel):
+        default_timeout: float | None = None
+
+    @app.put("/api/gateway/exec-params")
+    def gateway_exec_params_put(body: GatewayExecParamsIn):
+        """改 run_cmd 的缺省超时（设置页「网关 → 执行参数」；投诉 D 2026-10-26）。
+
+        写 config/runtime.json 的 ``cmd_timeout``，**落盘即热生效**——ExecutionGateway
+        每次 run 都重解析配置（`resolve_default_timeout` 带 mtime 缓存），无需重启平台。
+        安全策略仍不可前端编辑：这里只动「执行预算」，不动 THREAT_ALLOWED /
+        unknown→按恶意 / real 须审批这些审计边界（见本页底部红线注记）。
+        """
+        if body.default_timeout is None:
+            raise HTTPException(422, "无可更新字段")
+        val = float(body.default_timeout)
+        if not 0 < val <= MAX_CMD_TIMEOUT:
+            raise HTTPException(
+                422, f"缺省超时须在 (0, {MAX_CMD_TIMEOUT:.0f}] 秒之间")
+        write_runtime_config({"cmd_timeout": val})
+        return {"default_timeout": resolve_default_timeout(),
+                "max_default_timeout": MAX_CMD_TIMEOUT}
 
     @app.post("/api/gateway/probe")
     def gateway_probe():
@@ -11948,7 +11994,7 @@ def create_app(
     def _searxng() -> SearXNG:
         search_cfg = (intel_config.load_profile(app.state.intel_dir).get("search") or {})
         sx = dict(search_cfg.get("searxng") or {})
-        sx["settings_path"] = str(Path(app.state.intel_dir).parent / "searxng" / "settings.yml")
+        sx["settings_path"] = str(SEARXNG_SETTINGS_PATH)
         service = getattr(app.state, "intel_searxng", None)
         if service is None:
             service = SearXNG(sx)

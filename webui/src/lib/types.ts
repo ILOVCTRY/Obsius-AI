@@ -2216,7 +2216,12 @@ export interface GatewayConfig {
   net_modes: { modes: string[]; default: string; note: string }
   pathguard_rules: string[]
   rate_rules: GatewayRateRule[]
-  exec_params: { default_timeout: number; sandbox_image: string }
+  exec_params: {
+    default_timeout: number
+    // 上限秒数（后端 MAX_CMD_TIMEOUT）；旧后端无此键，渲染期按缺省兜底
+    max_default_timeout?: number
+    sandbox_image: string
+  }
 }
 
 /** Agent 工具目录（GET /api/agent-tools，agent-tools-view 2026-09-24） */

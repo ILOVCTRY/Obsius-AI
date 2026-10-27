@@ -1,11 +1,16 @@
-"""情报全局存储（E9/E10，DESIGN.md §16）：config/intel/intel.db（SQLite WAL）。
+"""情报全局存储（E9/E10，DESIGN.md §16）：data/intel/intel.db（SQLite WAL）。
 
 与项目黑板无关的**全局** DB（新模式：现全局配置仅 config/*.json）。
 文章池 + 简报归档 + vault 笔记元数据索引 + 学习计划四张表；feeds.json / profile.json 由 config.py 管理。
 流量极低（人工触发抓取/翻页），单连接 + 写锁即可，不照抄 Blackboard 的线程局部连接。
+
+**落点（2026-10-27，两目录契约）**：运行数据只允许落 `data/` 与 `workspaces/`，故
+情报全局库由 `config/intel/` 归位到 `data/intel/`（老位置整目录惰性迁移，仿 campaign.db）。
+`config/` 只留纯配置（含 `config/searxng/settings.yml`）。
 """
 
 import json
+import logging
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -14,7 +19,44 @@ from pathlib import Path
 from core.blackboard.store import new_id  # 复用 <前缀>-<12hex> 约定
 from core.intel.ranking import normalize_day
 
+log = logging.getLogger(__name__)
+
 SCHEMA_VERSION = 7
+
+#: 情报全局目录（运行数据归口 data/；与 app.py 的 `intel_dir` 默认值同源）
+DEFAULT_INTEL_DIR = Path("data") / "intel"
+#: 老默认位置（2026-10-27 前）——惰性迁移源，迁移成功后不再出现
+_LEGACY_INTEL_DIR = Path("config") / "intel"
+
+
+def migrate_default_dir(intel_dir: str | Path = DEFAULT_INTEL_DIR) -> Path:
+    """老默认位置 `config/intel/` → `data/intel/` 惰性迁移；返回实际生效目录。
+
+    仅当传入的正是**默认目录**（`data/intel`）时触发（显式传 intel_dir 的一律不迁移，
+    测试 fixture 天然豁免）。整目录 rename（intel.db + -wal/-shm + feeds.json +
+    profile.json + .history 一并搬）；目标已存在或老位置不在场则原样返回。失败
+    （旧进程仍持句柄 / 杀软占用）保留老位置下次启动重试——**绝不半搬**：要么整目录走，
+    要么原地不动，避免两处各半份数据。
+
+    **必须早于任何对新目录的读写**（`create_app` 装配时即调用）：否则 serve 侧先
+    `load_profile("data/intel")` 会种子出一份新 profile.json，把目录占住，迁移从此
+    永久跳过 → 老数据与新空库分叉。
+    """
+    d = Path(intel_dir)
+    if d != DEFAULT_INTEL_DIR:
+        return d
+    if d.exists() or not _LEGACY_INTEL_DIR.is_dir():
+        return d
+    try:
+        d.parent.mkdir(parents=True, exist_ok=True)
+        _LEGACY_INTEL_DIR.rename(d)
+        log.info("intel 目录已从 config/ 迁移到 %s", d)
+        return d
+    except OSError as e:
+        log.warning("intel 目录迁移失败（可能被旧进程占用），本次继续用 %s：%s",
+                    _LEGACY_INTEL_DIR, e)
+        return _LEGACY_INTEL_DIR
+
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -105,8 +147,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 class IntelStore:
-    def __init__(self, intel_dir: str | Path = "config/intel"):
-        self.dir = Path(intel_dir)
+    def __init__(self, intel_dir: str | Path = DEFAULT_INTEL_DIR):
+        self.dir = migrate_default_dir(intel_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.dir / "intel.db"
         self._lock = threading.Lock()

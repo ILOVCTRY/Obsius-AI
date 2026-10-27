@@ -19,13 +19,13 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from core.intel.store import IntelStore
+from core.intel.store import DEFAULT_INTEL_DIR, IntelStore
 
 __all__ = ["DEFAULT_INTEL_DIR", "get_shared", "set_shared", "reset_shared",
            "set_default_dir"]
 
-# 与 app.py 的 `intel_dir` 默认值同源（那边是 API 入参默认，这边是工具层默认）
-DEFAULT_INTEL_DIR = Path("config") / "intel"
+# 与 app.py 的 `intel_dir` 默认值同源（那边是 API 入参默认，这边是工具层默认）；
+# 常量定义在 store.py（含 `config/intel/` 老位置惰性迁移），此处只做转出。
 
 _lock = threading.Lock()
 _stores: dict[str, IntelStore] = {}

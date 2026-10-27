@@ -6,7 +6,16 @@
 
 from core.runtime.backends import BackendError, DockerBackend, NativeBackend, WSLBackend
 from core.runtime.detector import CapabilityInventory, HostDetector
-from core.runtime.gateway import ExecutionGateway, ExecutionResult, GatewayDenied
+from core.runtime.gateway import (
+    DEFAULT_CMD_TIMEOUT,
+    MAX_CMD_TIMEOUT,
+    ExecutionGateway,
+    ExecutionResult,
+    GatewayDenied,
+    load_runtime_config,
+    resolve_default_timeout,
+    write_runtime_config,
+)
 from core.runtime.policy import allowed_runtimes
 from core.runtime.recovery import (
     EnvironmentErrorCategory,
@@ -27,6 +36,11 @@ __all__ = [
     "ExecutionResult",
     "GatewayDenied",
     "HostDetector",
+    "DEFAULT_CMD_TIMEOUT",
+    "MAX_CMD_TIMEOUT",
+    "load_runtime_config",
+    "resolve_default_timeout",
+    "write_runtime_config",
     "CapabilityInventory",
     "NativeBackend",
     "WSLBackend",

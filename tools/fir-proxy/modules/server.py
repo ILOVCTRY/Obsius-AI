@@ -7,6 +7,19 @@ import struct
 import socks 
 from urllib.parse import urlparse
 
+class _PlainForwardSocket(socket.socket):
+    """带 `_plain_forward` 标记的**裸** socket（明文转发专用）。
+
+    为什么需要子类：`socket.socket` 是 C 类型，**不允许挂自定义属性**（没有
+    `__dict__`）。2026-10-26 实测：在 `socket.create_connection()` 返回的裸 socket 上
+    写 `_plain_forward = True` 会 `AttributeError: 'socket' object has no attribute
+    '_plain_forward' and no __dict__ for setting new attributes`，被
+    `_get_upstream_connection` 的 `except` 吞成「上游代理错误」→ 客户端只看到
+    `502 Bad Gateway`（与线上 `curl: (52)` 同款不可诊断）。子类由 Python 定义，
+    实例有 `__dict__`，标记可挂；行为与裸 socket 完全一致。
+    """
+
+
 class ProxyServer:
     """本地代理服务，将进入的请求通过代理池转发。支持HTTP和SOCKS5。"""
     def __init__(self, http_host, http_port, socks5_host, socks5_port, rotator,
@@ -99,12 +112,42 @@ class ProxyServer:
             self._target_failures[target_key] = count
             return False, count
 
-    def _open_upstream_socket(self, proxy_info, target_host, target_port):
-        """通过指定代理建立到目标域名/端口的连接。"""
+    def _open_upstream_socket(self, proxy_info, target_host, target_port,
+                              plain_http=False):
+        """通过指定代理建立到目标域名/端口的连接。
+
+        ``plain_http=True`` 且上游是 **HTTP 协议**时走**明文转发**：直接把 TCP 连到
+        上游代理、不做任何握手，由调用方发送**绝对 URI 形式**的请求（HTTP 代理的标准
+        用法）。其余情形一律走 CONNECT / SOCKS 隧道。
+
+        为什么必须分这两条路（2026-10-26 实测，日志实证）：
+        PySocks 的 HTTP 模式**只会发 CONNECT**（它自己会打印 "The HTTP proxy server may
+        not be supported by PySocks (must be a CONNECT tunnel proxy)"）。而池里的 http
+        上游**多数只允许 CONNECT 到 443**——对 `CONNECT example.com:80` 直接回
+        `403 Forbidden`。于是「经入口访问明文 http」永远失败：服务端日志恒为
+        `[!] 上游代理 x 错误: Socket error: 403: Forbidden` →
+        `curl -x http://127.0.0.1:1800 http://example.com` 得到
+        `curl: (52) Empty reply from server`（连 example.com 都是）。
+        对照：同一上游 `curl -x http://<上游> http://example.com` 直连返回 200——
+        差别正是「绝对 URI 转发 vs CONNECT 隧道」。
+        """
         addr = proxy_info.get('proxy')
         proto = proxy_info.get('protocol')
         if not addr or not proto:
             raise ValueError(f"代理信息格式不正确: {proxy_info}")
+
+        if plain_http and proto.upper() == 'HTTP':
+            upstream_addr, upstream_port_str = addr.rsplit(':', 1)
+            # 必须用子类：裸 `socket.socket` 挂不上 `_plain_forward`（见类 docstring）
+            forward_socket = _PlainForwardSocket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                forward_socket.settimeout(self._upstream_connect_timeout)
+                forward_socket.connect((upstream_addr, int(upstream_port_str)))
+            except Exception:
+                forward_socket.close()
+                raise
+            forward_socket._plain_forward = True
+            return forward_socket
 
         upstream_addr, upstream_port_str = addr.rsplit(':', 1)
         proxy_type_map = {
@@ -125,21 +168,34 @@ class ProxyServer:
                 port=int(upstream_port_str),
             )
             remote_socket.connect((target_host, int(target_port)))
+            remote_socket._plain_forward = False
             return remote_socket
         except Exception:
             remote_socket.close()
             raise
 
-    def _get_failover_candidates(self, failed_address):
-        """按代理评分取得候选池，排除本次失败的代理。"""
+    def _get_failover_candidates(self, failed_address, prefer_https=False):
+        """按代理评分取得候选池，排除本次失败的代理。
+
+        ``prefer_https=True``（目标是 https，必须走 CONNECT 隧道）时把 **https 能力**
+        出口排在最前。否则会切到做不了 CONNECT 的出口：下一请求又 TLS 失败 → 再触发
+        切换，把 `current` 钉死在 https 无能出口上（2026-10-26 实测线上 `current` 恰是
+        `https_ok:false` 的那个，1800 访问 https 恒 `exit 35`；直连同一上游也是 35）。
+        这是 `_HttpsFirstRotator` 之外**唯一绕过 https 能力优先**的自动路径。
+        """
         candidates = [
             p for p in self._rotator.get_all_proxies_for_revalidation()
             if p.get('status') == 'Working' and p.get('proxy') != failed_address
         ]
-        candidates.sort(key=lambda p: p.get('score', 0), reverse=True)
+        if prefer_https:
+            candidates.sort(key=lambda p: (p.get('https_ok') is True,
+                                           p.get('score', 0)), reverse=True)
+        else:
+            candidates.sort(key=lambda p: p.get('score', 0), reverse=True)
         return candidates
 
-    def _try_domain_failover(self, target_host, target_port, failed_proxy):
+    def _try_domain_failover(self, target_host, target_port, failed_proxy,
+                             plain_http=False):
         """验证其它代理能否访问目标；成功后切换当前代理并返回连接。"""
         target_key = f"{target_host}:{target_port}"
         with self._failover_lock:
@@ -149,7 +205,12 @@ class ProxyServer:
             self._failover_inflight.add(target_key)
 
         try:
-            candidates = self._get_failover_candidates(failed_proxy)
+            candidates = self._get_failover_candidates(
+                failed_proxy,
+                # 需要 CONNECT 隧道（https 目标）时才要求 https 能力；明文 http 目标
+                # 用不着 CONNECT，强行筛 https 能力只会白白缩小候选面。
+                prefer_https=(not plain_http or int(target_port) == 443),
+            )
             if not candidates:
                 self.log(f"[自动切换] {target_key} 没有其它可用代理可验证。")
                 return None
@@ -159,7 +220,8 @@ class ProxyServer:
                 candidate_address = candidate.get('proxy')
                 try:
                     remote_socket = self._open_upstream_socket(
-                        candidate, target_host, target_port
+                        candidate, target_host, target_port,
+                        plain_http=plain_http
                     )
                 except Exception as exc:
                     self.log(f"[自动切换] 验证失败 {candidate_address}: {exc}")
@@ -321,8 +383,12 @@ class ProxyServer:
             client_socket.close()
             raise
         
-    def _get_upstream_connection(self, target_host, target_port):
-        """从轮换器获取一个上游代理，并用它来连接目标地址。"""
+    def _get_upstream_connection(self, target_host, target_port, plain_http=False):
+        """从轮换器获取一个上游代理，并用它来连接目标地址。
+
+        ``plain_http=True``：目标是**明文 http**，HTTP 协议上游应走绝对 URI 转发
+        （见 `_open_upstream_socket`）。
+        """
         upstream_proxy_info = self._rotator.get_current_proxy()
 
         if not upstream_proxy_info:
@@ -338,7 +404,8 @@ class ProxyServer:
 
         try:
             remote_socket = self._open_upstream_socket(
-                upstream_proxy_info, target_host, target_port
+                upstream_proxy_info, target_host, target_port,
+                plain_http=plain_http
             )
             remote_socket._proxy_label = f"{proto.lower()}://{addr}"
             self.log_traffic(
@@ -357,7 +424,8 @@ class ProxyServer:
                     f"当前请求立即排除 {addr} 并尝试其它出口（连续失败 {failure_count} 次）。"
                 )
             return self._try_domain_failover(
-                target_host, target_port, failed_proxy=addr
+                target_host, target_port, failed_proxy=addr,
+                plain_http=plain_http
             )
 
     @staticmethod
@@ -391,6 +459,59 @@ class ProxyServer:
             raise ValueError("CONNECT 请求缺少有效目标地址")
         return parsed.hostname, parsed.port
 
+    @staticmethod
+    def _to_origin_form(request_data):
+        """绝对 URI 请求行 → 源站形式（``GET http://h/p HTTP/1.1`` → ``GET /p HTTP/1.1``）。
+
+        走**隧道**（CONNECT / SOCKS）时，隧道另一端就是目标源站本身，源站只认源站
+        形式；把客户端的绝对 URI 原样灌进隧道虽然多数源站也认（RFC 7230 要求接受
+        absolute-form），但改写成源站形式更稳妥。请求行之外只顺手去掉代理专用跳点头
+        ``Proxy-Connection``（对源站无意义）。请求体原样保留。
+        """
+        head, sep, rest = request_data.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        if lines:
+            parts = lines[0].split(b" ")
+            if len(parts) == 3:
+                method, target, version = parts
+                parsed = urlparse(target.decode("utf-8", "ignore"))
+                if parsed.scheme and parsed.netloc:
+                    path = parsed.path or "/"
+                    if parsed.query:
+                        path = f"{path}?{parsed.query}"
+                    lines[0] = b" ".join(
+                        [method, path.encode("utf-8", "ignore"), version])
+        lines = [ln for ln in lines
+                 if not ln.lower().startswith(b"proxy-connection:")]
+        return b"\r\n".join(lines) + sep + rest
+
+    @staticmethod
+    def _to_absolute_form(request_data, target_host, target_port):
+        """源站形式请求行 → 绝对 URI 形式（HTTP 代理的标准请求形式）。
+
+        走**明文转发**时隧道另一端是 HTTP 代理，它靠请求行里的绝对 URI 判断目标；
+        客户端若发的是源站形式（`GET / HTTP/1.1` + `Host:`），必须补全，否则上游
+        无从判断目标（真实上游回 400）。已经是绝对 URI 的原样返回（幂等）。
+        """
+        head, sep, rest = request_data.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        if lines:
+            parts = lines[0].split(b" ")
+            if len(parts) == 3:
+                method, target, version = parts
+                parsed = urlparse(target.decode("utf-8", "ignore"))
+                if not (parsed.scheme and parsed.netloc):
+                    path = target.decode("utf-8", "ignore") or "/"
+                    if not path.startswith("/"):
+                        path = "/" + path
+                    authority = str(target_host)
+                    if int(target_port) != 80:
+                        authority = f"{authority}:{int(target_port)}"
+                    absolute = f"http://{authority}{path}"
+                    lines[0] = b" ".join(
+                        [method, absolute.encode("utf-8", "ignore"), version])
+        return b"\r\n".join(lines) + sep + rest
+
     def _handle_http_client(self, client_socket):
         """处理单个HTTP客户端连接。"""
         remote_socket = None
@@ -403,6 +524,7 @@ class ProxyServer:
 
             if method == 'CONNECT':
                 target_host, target_port = self._parse_connect_target(url)
+                plain_http = False
             else:
                 parsed_url = urlparse(url)
                 if not parsed_url.hostname:
@@ -421,8 +543,12 @@ class ProxyServer:
                 target_port = parsed_url.port or (
                     443 if parsed_url.scheme == 'https' else 80
                 )
+                # 明文 http：HTTP 协议上游要走绝对 URI 转发（PySocks 只会 CONNECT，
+                # 而上游普遍只放行 CONNECT:443 → 恒 403，见 _open_upstream_socket）。
+                plain_http = True
 
-            remote_socket = self._get_upstream_connection(target_host, target_port)
+            remote_socket = self._get_upstream_connection(target_host, target_port,
+                                                          plain_http=plain_http)
             if not remote_socket:
                 # 可以给客户端一个更友好的错误响应
                 client_socket.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
@@ -430,8 +556,14 @@ class ProxyServer:
 
             if method == 'CONNECT':
                 client_socket.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            elif getattr(remote_socket, '_plain_forward', False):
+                # 明文转发：绝对 URI 是 HTTP 代理的标准请求形式。客户端发绝对 URI
+                # 就原样转发；发源站形式则补全（否则上游无从判断目标）。
+                remote_socket.sendall(self._to_absolute_form(
+                    request_data, target_host, target_port))
             else:
-                remote_socket.sendall(request_data)
+                # 隧道：另一端是目标源站，改写成源站形式
+                remote_socket.sendall(self._to_origin_form(request_data))
 
             self._forward_data(
                 client_socket, remote_socket, target_host, target_port,
@@ -471,12 +603,20 @@ class ProxyServer:
             
             port = struct.unpack('!H', self._recv_exact(client_socket, 2))[0]
 
-            remote_socket = self._get_upstream_connection(addr, port)
+            # 明文 http 目标（80）走绝对 URI 转发，理由同 `_handle_http_client`：
+            # HTTP 协议上游多数只放行 CONNECT:443，PySocks 又只会发 CONNECT。
+            remote_socket = self._get_upstream_connection(addr, port,
+                                                          plain_http=(port == 80))
             if not remote_socket:
                 client_socket.sendall(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00") # Host unreachable
                 return
 
             client_socket.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+
+            if getattr(remote_socket, '_plain_forward', False):
+                if not self._forward_plain_http_head(client_socket, remote_socket,
+                                                     addr, port):
+                    return
 
             self._forward_data(
                 client_socket, remote_socket, addr, port,
@@ -488,6 +628,43 @@ class ProxyServer:
         finally:
             if remote_socket: remote_socket.close()
             if client_socket: client_socket.close()
+
+    #: 请求行以这些方法开头即认定为 HTTP 请求（用于 SOCKS5 + 明文转发的首包判定）。
+    _HTTP_METHOD_PREFIXES = (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ",
+                             b"OPTIONS ", b"PATCH ", b"TRACE ", b"CONNECT ")
+
+    def _forward_plain_http_head(self, client_socket, remote_socket,
+                                 target_host, target_port):
+        """SOCKS5 + 明文转发：把客户端首个请求头补成**绝对 URI** 再发给上游。
+
+        SOCKS5 客户端是**隧道语义**，它发的是源站形式请求行（`GET / HTTP/1.1`）；而
+        明文转发的另一端是 HTTP 代理，只认绝对 URI。原样中继会得到 400 / 连接重置
+        （2026-10-26 实测 `curl -x socks5h://127.0.0.1:1801 http://example.com` →
+        `exit 56`，而同一时刻 HTTP 入口 1800 已能 200）。
+
+        首包不像 HTTP 请求时**原样转发**（上游会拒，但不吞字节、不挂死——这一路本来
+        就送不出去，因为 HTTP 协议上游不接受 `CONNECT host:80`）。返回 False 表示
+        首包读取失败，调用方应直接收尾。
+        """
+        try:
+            head = client_socket.recv(65536)
+        except OSError:
+            return False
+        if not head:
+            return False
+        if not head.startswith(self._HTTP_METHOD_PREFIXES):
+            remote_socket.sendall(head)
+            return True
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            try:
+                chunk = client_socket.recv(65536 - len(head))
+            except OSError:
+                break
+            if not chunk:
+                break
+            head += chunk
+        remote_socket.sendall(self._to_absolute_form(head, target_host, target_port))
+        return True
 
     def _forward_data(self, sock1, sock2, target_host, target_port, proxy_label):
         """在两个socket之间双向转发数据，直到任意一方关闭。"""

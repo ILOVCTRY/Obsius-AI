@@ -100,10 +100,15 @@ FLAGISH_FLOOR = 2.0
 # flag/ctf/htb 词，但**赛事前缀本身是任意的**——`shellmates{}` / `idek{}` /
 # `grey{}` / `buckeye{}` / `SEKAI{}` 一个都不含这三个词，真实比赛里到处都是。
 # 名单法必然漏判真 flag，而漏判的代价是「整道题拿不到答案」（拒收后模型只能走
-# candidate=true，那条路不进台账、不判解出）；误判的代价只是一条 pending 行
+# candidate=true，那条路当时不进台账、不判解出）；误判的代价只是一条 pending 行
 # （pending **不计 solved**，见 challenge-flag-ledger 方案 A）——代价严重不对称。
 # 于是补一个**不依赖前缀名单**的信号：真实 flag 的值是人造串（多词/大小写混排/
 # 带数字），模板语法与代码片段几乎不会同时满足这几点。
+#
+# **2026-10-26 起本分数不再参与拒收**：`ctf_submit_flag` 只把它当排序/展示依据，
+# 一切提交都进台账（用户裁决「取消过滤相关内容，只要提交必须在前端显示，
+# 且置信度只用来排序」）。下面这些阈值仍被 `rank_candidates`（批量抽取用）与
+# 前端排序复用，故保留语义。
 STRUCTURED_INNER_MIN = 10
 STRUCTURED_INNER_BONUS = 2.0
 # 题目声明格式的加权（challenge-flag-ledger v47）：题目 meta.flag_format 声明了
@@ -337,7 +342,12 @@ def flagishness(token: str) -> float:
         score += 1
     if re.fullmatch(r"[0-9a-f-]{8,}", inner):
         score += 2
-    if is_structured_inner(token):
+    # 结构化内层只对**真正有 `{}` 包裹**的 token 生效（2026-10-26）。
+    # `is_structured_inner` 内部对无包裹形态会 `inner = token` 整体判——那是它
+    # 给「裸内层」留的路径，但在 flagishness 这里会把纯文本答案（`Q6 命令执行
+    # （服务器 d11）` 恰好够长 + 含数字 + 含分隔符）误当成「结构良好的 flag 内层」
+    # 白送 2 分，与「无包裹形态走 `_plain_answer_score`」的语义重复计分。
+    if inner and is_structured_inner(token):
         score += STRUCTURED_INNER_BONUS
     if "_" in inner or "-" in inner:
         score += 0.5
@@ -360,7 +370,83 @@ def flagishness(token: str) -> float:
         score -= 1.0 * len(bad)
     if "_" in inner and "-" in inner:
         score -= 0.6
+    # 无包裹形态（纯文本答案，2026-10-26）：上面那套打分全是为 `prefix{inner}`
+    # 设计的，纯文本走完只剩 `_inner_too_short` 的 -3 分——**所有纯文本答案同分**，
+    # 「置信度只用来排序」就完全失效（实测 6 题答案里 5 条并列 -3.0，排序退化成
+    # 按字符串）。这里**用独立的可读性分数整体替代**上面那套形态分（不是相加：
+    # 相加会被 `_inner_too_short` 的 -3 基线与上限抵消，实测四条答案仍并列 0.0）。
+    #
+    # 它不判断「像不像 flag」（那本来就不是这种答案的形态），只回答「这条答案
+    # 作为一条待核对的结论，信息量够不够」——越具体越靠前，占位词/空话垫底。
+    # **只在没有 `{}` 包裹时生效**，不改变任何既有 flag 的分数（老行为逐字不变）。
+    if not inner:
+        return _plain_answer_score(token)
     return score
+
+
+# 纯文本答案里「说明这是占位/示例而非结论」的词
+_PLACEHOLDER_WORDS = frozenset((
+    "example", "test", "dummy", "sample", "todo", "tbd", "xxx",
+    "待定", "待补充", "示例", "占位", "未知", "不知道", "暂无",
+))
+
+
+def _plain_answer_score(text: str) -> float:
+    """无 `{}` 包裹的答案（纯文本/中文一句话）的**可读性**打分。
+
+    只服务排序，不参与接受/拒绝（`ctf_submit_flag` 早已不做形态拒收）。
+    设计目标：让「Q6 命令执行（服务器 d11）」排在「Q2 密码复用」前面——前者更具体。
+
+    **不压上限**：各项权重之和的理论最大值是 2.6，恒低于 `flag{abc123}`（4.0），
+    「纯文本不反超真 flag」由权重设计本身保证（见函数内注释）。
+    """
+    t = str(text or "").strip()
+    if not t:
+        return 0.0
+    s = 0.0
+    # 有编号/序号（Q1、第 3 条、1.）说明是「逐题作答」，比裸词更像结论
+    if re.search(r"(?i)\b[qQ]\s*\d+|第\s*\d+\s*[题条项]|^\s*\d+[.、)]", t):
+        s += 0.5
+    # 信息量：长度分桶（太短=像占位，过长=像整段粘贴的题面）
+    n = len(t)
+    if 6 <= n <= 30:
+        s += 0.6
+    elif n <= 60:
+        s += 0.4
+    else:
+        s += 0.1
+    # 具体度：答案里带具体对象（数字/括号补充/斜杠并列）说明不是泛泛而谈。
+    # 这一维是为了**打破同分**——实测 6 题纯文本答案会有多条并列，
+    # 「置信度只用来排序」一旦同分就退化成按字符串序。
+    detail = 0
+    if re.search(r"\d", t):
+        detail += 1
+    if re.search(r"[（(].+?[）)]", t):
+        detail += 1
+    if "/" in t or "、" in t:
+        detail += 1
+    if re.search(r"[A-Za-z]{2,}", t):
+        detail += 1
+    s += 0.25 * min(detail, 4)
+    # 技术名词密集是「真结论」的强信号
+    if re.search(r"(?i)盲注|注入|越权|泄露|命令执行|反序列化|栈溢出|xss|csrf|ssrf|rce|"
+                 r"sql|upload|traversal|deserializ|overflow|bypass", t):
+        s += 0.5
+    # 占位词：直接压到底（但仍不影响「是否登记」）
+    low = t.lower()
+    if any(w in low for w in _PLACEHOLDER_WORDS):
+        s -= 2.0
+    # 纯符号/纯数字没有信息量
+    if not re.search(r"[A-Za-z\u4e00-\u9fff]", t):
+        s -= 1.0
+    # **不设上限**（2026-10-26）：各项权重之和的理论最大值是
+    # 编号 0.5 + 长度 0.6 + 细节 1.0 + 技术 0.5 = 2.6，恒小于
+    # `flag{abc123}`（4.0）与已知前缀赛事 flag（6.5）——「纯文本不会反超真 flag」
+    # 由**权重设计本身**保证，不需要再压一个上限常量。
+    # 本轮先写过 `min(s, 3.5)`，变异测试发现它是**不可达的死代码**（把上限抬到
+    # 8.0 判据照样全绿）——死代码不提供保护，只会让人以为「有上限在守」。
+    # 下限仍保留 -2.0：让占位答案沉底。
+    return round(max(-2.0, s), 2)
 
 
 def is_confident_flag(token: str) -> bool:

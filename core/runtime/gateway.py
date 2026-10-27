@@ -6,6 +6,7 @@ Agent 无裸 shell：一切命令经 run(cmd, runtime)。
 - 每次执行（含拒绝）落黑板事件流，带 runtime 标签（§7 审计层）。
 """
 
+import json
 import os
 import shlex
 import threading
@@ -40,6 +41,78 @@ from core.runtime.recovery import (
 _DOCKER_WS_MOUNT = "/workspace"
 _DOCKER_WS_SCRATCH = "/workspace/scratch"
 
+#: run_cmd 缺省超时的本机覆盖层（config/runtime.json）。
+#: 2026-10-26 投诉 D：原缺省 120s 对长任务（全端口 nmap、大字典爆破、批量抓取）
+#: 结构性不够，且**schema 只写「超时秒数（可选）」**——调用方既不知道缺省是多少，
+#: 也不知道能传多大，撞上就废。现改为可配置：缺省 3600s（1h），
+#: 设置页「网关 → 执行参数」可改，落盘即热生效（每次 run 重解析，无需重启平台）。
+RUNTIME_CONFIG_PATH = Path("config/runtime.json")
+DEFAULT_CMD_TIMEOUT = 3600.0
+#: 上限 1 天：防误填天文数字，把「目标 hang 住」的窗口拉到不可收拾。
+MAX_CMD_TIMEOUT = 86400.0
+_runtime_cfg_cache: tuple[float, float] | None = None   # (mtime, cmd_timeout)
+
+
+def load_runtime_config() -> dict:
+    """读 config/runtime.json；缺失/损坏给空配置（调用方回默认值，绝不炸）。"""
+    try:
+        if RUNTIME_CONFIG_PATH.is_file():
+            data = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def resolve_default_timeout() -> float:
+    """run_cmd 缺省超时秒数（config/runtime.json 的 ``cmd_timeout``）。
+
+    mtime 缓存：热路径每条命令都会问一次，缓存住避免一次 stat + read；
+    配置一改 mtime 变，下一轮立即跟随（**无需重启平台**）。
+    """
+    global _runtime_cfg_cache
+    try:
+        mtime = RUNTIME_CONFIG_PATH.stat().st_mtime
+    except OSError:
+        _runtime_cfg_cache = None
+        return DEFAULT_CMD_TIMEOUT
+    if _runtime_cfg_cache is not None and _runtime_cfg_cache[0] == mtime:
+        return _runtime_cfg_cache[1]
+    raw = load_runtime_config().get("cmd_timeout")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = DEFAULT_CMD_TIMEOUT
+    if not 0 < val <= MAX_CMD_TIMEOUT:
+        val = DEFAULT_CMD_TIMEOUT
+    _runtime_cfg_cache = (mtime, val)
+    return val
+
+
+def write_runtime_config(updates: dict) -> None:
+    """把 ``updates`` 合并写回 config/runtime.json（原子写）。
+
+    与 core/proxy/pool.py 的 ``write_config_file`` 同构，但那个只认 ProxyConfig
+    字段、不能复用于本文件，故单独实现；键白名单由调用方把关。
+    """
+    global _runtime_cfg_cache
+    p = RUNTIME_CONFIG_PATH
+    data: dict = {}
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+        except (OSError, ValueError):
+            data = {}
+    data.update(updates)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    tmp.replace(p)
+    _runtime_cfg_cache = None   # 让下一次解析立刻读到新值
+
 
 class GatewayDenied(PermissionError):
     """执行被策略拒绝。Agent 收到此异常必须放弃该动作并改道。"""
@@ -60,6 +133,9 @@ class ExecutionResult:
     duration_s: float
     timed_out: bool = False
     interrupted: bool = False
+    #: 本次执行实际用的超时预算（秒）。超时引导要靠它告诉调用方
+    #: 「你这次的预算是多少、下次该传多大」——光说「超时了」等于没说。
+    timeout_s: float = 0.0
     # 环境失败的结构化分类（tool_missing / docker_image_missing 等）。
     # 与 GatewayDenied 分离，避免环境故障被拒绝熔断误判。
     environment_error: dict[str, Any] | None = None
@@ -86,13 +162,23 @@ class ExecutionResult:
                 err += f"\n…[stderr 已截断：{limit}/{len(self.stderr)} 字符，请缩小窗口分段读]"
             s += f"\n[stderr]\n{err}"
         if self.timed_out:
-            # 超时引导（2026-10-01）：整条命令被杀会丢掉全部输出，拆段是唯一可靠解。
-            # 网关按整条命令超时，长驻请求（如目标 hang 住）会连带拖死同圈其他步骤。
-            s += ("\n[超时引导] 本条命令超时被杀，输出可能不完整。建议："
+            # 超时引导（2026-10-01；2026-10-26 投诉 D 补齐反向的一半）：
+            # 整条命令被杀会丢掉全部输出，拆段是唯一可靠解；但原引导只讲了「往小里调」，
+            # 没讲「长任务可以往大里调」——导致调用方以为 120s 是天花板，撞上就废。
+            budget = (f"本次预算 {self.timeout_s:.0f}s。"
+                      if self.timeout_s else "")
+            s += (f"\n[超时引导] 本条命令超时被杀，输出可能不完整。{budget}建议："
                   "① 拆成多段分别跑，每段传更小的 timeout（如 15~30s）；"
                   "② 避免把抓取头/路径遍历变体等易挂起请求与常规步骤放在同一条命令；"
                   "③ 对每次请求单独加短超时（curl -m 10 / --max-time 10），"
-                  "别让被测端 hang 死整条命令。")
+                  "别让被测端 hang 死整条命令；"
+                  f"④ **若命令本身就是长任务**（全端口 nmap、大字典爆破、批量抓取），"
+                  f"说明预算给小了——直接传更大的 timeout（缺省 "
+                  f"{resolve_default_timeout():.0f}s，可传至 "
+                  f"{MAX_CMD_TIMEOUT:.0f}s），并把工具自带的 "
+                  f"--host-timeout / -m 设成略小于它做自限；"
+                  "⑤ 预计超过 10 分钟的任务别指望单条命令跑完——改「后台任务 + 轮询"
+                  "进度文件」（命令把进度写进 scratch/progress.log，每次调用只读尾部）。")
         if self.environment_error:
             s += "\n[环境错误] " + str(self.environment_error.get("category", "unknown"))
             if self.environment_error.get("message"):
@@ -109,12 +195,16 @@ class ExecutionGateway:
         bb: Blackboard | None = None,
         backends: dict[str, Any] | None = None,
         *,
-        default_timeout: float = 120.0,
+        default_timeout: float | None = None,
         sandbox_image: str = DEFAULT_SANDBOX_IMAGE,
         containers: SessionContainerManager | None = None,
     ):
         self.bb = bb
-        self.default_timeout = default_timeout
+        # None（缺省）= 跟随 config/runtime.json，**每次 run 重解析**（设置页改完即生效）；
+        # 显式传值 = 固定该值（测试夹具、专用链路用，不受配置漂移影响）。
+        self._explicit_timeout = default_timeout
+        self.default_timeout = (default_timeout if default_timeout is not None
+                                else resolve_default_timeout())
         self.sandbox_image = sandbox_image
         # 会话级常驻容器管理器（P3，2026-10-07）：None=关闭（默认），恒走 per-call run_once。
         # 仅 sess-* 会话的 docker runtime 会经它复用容器；sandbox/其它 runtime 不受影响。
@@ -125,6 +215,17 @@ class ExecutionGateway:
             "docker": DockerBackend(),
             "sandbox": DockerBackend(),
         }
+
+    def _effective_default_timeout(self) -> float:
+        """本次 run 的缺省超时。
+
+        显式传值优先；否则**每次重解析配置**——设置页改 ``default_timeout``
+        后无需重启平台，下一轮 run_cmd 即跟随（见 ``resolve_default_timeout`` 的
+        mtime 缓存）。``self.default_timeout`` 只是构造时的快照，供只读展示用。
+        """
+        if self._explicit_timeout is not None:
+            return self._explicit_timeout
+        return resolve_default_timeout()
 
     # ---------- 主入口 ----------
 
@@ -158,7 +259,7 @@ class ExecutionGateway:
         docker（2026-09-23 容器化 M0）挂载 <workspace>:/workspace 读写、
         cwd=/workspace/scratch，bash+工具链全 Linux 语义；sandbox 零挂载不落盘。
         """
-        timeout = timeout or self.default_timeout
+        timeout = timeout or self._effective_default_timeout()
         started = time.monotonic()
 
         def _audit_deny(reason: str) -> GatewayDenied:
@@ -304,6 +405,7 @@ class ExecutionGateway:
             duration_s=round(time.monotonic() - started, 3),
             timed_out=outcome.timed_out,
             interrupted=outcome.interrupted,
+            timeout_s=float(timeout),
             environment_error=issue.to_dict() if issue else None,
         )
         # ⑤ 审计：结果带 runtime 标签 + call_id/cmd 冗余落事件流（cwd=工作区隔离落点，W4；

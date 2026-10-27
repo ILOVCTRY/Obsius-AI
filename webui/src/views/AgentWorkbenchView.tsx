@@ -10,6 +10,8 @@ import {
   Wrench, X, Zap,
 } from "lucide-react"
 import { api, ApiError, errText } from "@/lib/api"
+import { MAX_DROPPED_FILES, collectDroppedFiles } from "@/lib/folderDrop"
+import { ORCHESTRATOR, isControllerAgent, pickAgent } from "@/lib/agents"
 import type {
   AttachmentInfo, ChatAgent, ChatMcpServer, ChatMessage, ChatThread, ChatThreadError,
   ModelInfo, Asset, ChallengeFlag,
@@ -49,23 +51,10 @@ import { useEvents, type ThinkingFrame } from "@/lib/useEvents"
 // 动效尊重 prefers-reduced-motion。左栏分割线可拖宽（180–420px，键盘 ←/→ 微调）。
 // 数据链路不变：REST 2s 轮询为主，chat.delta 事件做实时输入行增强。
 
-// 默认智能体 = 渗透测试主控（原 chat-orchestrator，2026-10-25 改名）。
-// **它现在受服务轨过滤**（`GET /api/chat/agents` 只返回服务本轨的智能体）：
-// pentest/research 项目里它是首项，ctf 项目的列表里根本没有它——所以别处
-// 一律用 `pickAgent()` 挑一个列表里真实存在的 id，否则首屏会指着一个不存在的
-// 智能体发聊天请求（后端 422）。
-const ORCHESTRATOR = "pentest-controller"
-/** 控制器类智能体（与后端 CONTROLLER_IDS 同序同集合）：头像/图标按它们分档。 */
-const CONTROLLER_IDS = [ORCHESTRATOR, "ctf-controller", "aggressive-controller",
-                        "artex-controller"]
-const isControllerAgent = (id: string) => CONTROLLER_IDS.includes(id)
-/** 从列表里挑初始/回退智能体：优先渗透测试主控 → 其它控制器 → 首项。 */
-function pickAgent(list: ChatAgent[]): string {
-  for (const id of CONTROLLER_IDS) {
-    if (list.some((a) => a.id === id)) return id
-  }
-  return list[0]?.id ?? ORCHESTRATOR
-}
+// 默认智能体 / 控制器集合 / `pickAgent()` 已抽到 `@/lib/agents`（2026-10-26）：
+// 项目首屏闸门（App.bootstrap）和工作台必须用**同一套口径**，否则闸门预热的是
+// `list[0]`、工作台选的是控制器，两者对 CTF 项目不是同一个智能体 —— 闸门等于白等，
+// 用户看到「进去后没有会话线程」。见 lib/agents.ts 的文件头注释。
 const CHIPS = [
   "对资产进行去重",
   "对未测尽的资产继续进行测试",
@@ -76,15 +65,15 @@ type SlashState = { mode: "menu" | "skills" | "mcp" }
 /** 待发附件（粘贴/拖拽即上传；chip 三态 + 分片进度） */
 type PendingFile = {
   key: string
-  status: "uploading" | "ready" | "error"
+  status: "queued" | "uploading" | "ready" | "error"
   name: string
   size: number
   file: File
   att?: AttachmentInfo
   /** 已上传字节（分片通道逐片推进；小文件一次到位=size） */
   loaded?: number
-  /** 失败原因（ApiError.message），chip 会显示出来，不再是"红了但不知道为什么" */
   error?: string
+  retryable?: boolean
 }
 
 // 斜杠命令（K9-C）；CTX_LIMIT：上下文窗口分母，默认按 256K 计
@@ -101,19 +90,35 @@ const ASIDE_DEFAULT = 236
 const ASIDE_RESERVE = [".wb-rail, .wb-rail-handle"]
 const ASIDE_RESERVE_EXTRA = 16
 
-export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: {
+export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, onThreadChange }: {
   pid: string; meta: ProjectDetail | null
   /** 外部（蓝图产出入口 goto-agents）指定要打开的线程 id；消费后回调清空 */
   focusThread?: string | null
   onFocusConsumed?: () => void
+  /** 当前选中线程 id 上报（2026-10-26）：顶栏要显示「会话 ID」并支持点击复制。
+   *  tid 是本组件的内部 state（20+ 处依赖），**不能整体提升到 App**——那样等于重写
+   *  工作台。用单向上报让顶栏只读一份镜像。切线程/新建/删除都会经 useEffect 同步；
+   *  组件被卸载（切视图）时不报 null，顶栏在非 agents 视图本就不渲染这个胶囊。 */
+  onThreadChange?: (tid: string | null) => void
 }) {
   const [agents, setAgents] = useState<ChatAgent[]>([])
+  // 初值只是**猜测**（本轨可能没有 pentest-controller）。真正的选择由下面
+  // `chatAgents` 回来后按 `pickAgent()` 定；在 `agentConfirmed` 之前不发任何
+  // 线程请求，否则会拿猜的 id 打一次必空的请求（见 agentConfirmed 处注释）。
   const [agentId, setAgentId] = useState<string>(ORCHESTRATOR)
   const [threads, setThreads] = useState<ChatThread[]>([])
+  // 会话线程列表是否**至少完成过一次请求**（2026-10-26）：用来区分「还在加载」与
+  // 「确实没有线程」。缺了它，首屏那几十~几百毫秒会把空数组直接渲染成
+  // 「暂无线程，发送消息或点『新建』」——那是一句断言，不是过程提示，用户读到的
+  // 就是「进去了但没有会话」。失败也算「已尝试」（否则骨架屏永远转）。
+  const [threadsLoaded, setThreadsLoaded] = useState(false)
   const [tid, setTid] = useState<string | null>(null)
   const [thread, setThread] = useState<ChatThread | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [loaded, setLoaded] = useState(false)
+  // 当前线程 id 上报顶栏（2026-10-26，顶栏「会话 ID」胶囊）。
+  // App 侧传的是 setActiveTid，引用恒定，不会因重渲反复触发。
+  useEffect(() => { onThreadChange?.(tid) }, [tid, onThreadChange])
   const [workDir, setWorkDir] = useState<string | null>(null)
   const [input, setInput] = useState("")
   const [sending, setSending] = useState(false)
@@ -128,6 +133,8 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
   const [hitQueued, setHitQueued] = useState<string | null>(null)
   const [assets, setAssets] = useState<Asset[]>([])
   const [err, setErr] = useState<string | null>(null)
+  /** 拖拽文件夹时的「正在扫描…」提示（不是错误态，单独存，不挤 err） */
+  const [dropping, setDropping] = useState<string | null>(null)
   const [panel, setPanel] = useState<PanelTab>(null)
   const [refsDraft, setRefsDraft] = useState<{ skills: string[]; mcps: string[] }>({ skills: [], mcps: [] })
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([])
@@ -302,6 +309,14 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
   }, [dragging, maxAside])
 
   // ---- 加载 ----
+  // **agent 是否已确定**（2026-10-26，本次「进去后没有会话线程」的真正病根之一）：
+  // `agentId` 初值 `ORCHESTRATOR` 只是**猜测**——CTF/逆向项目的 agents 列表里
+  // 根本没有 pentest-controller。而项目首屏闸门（ProjectLoadingScreen）是
+  // **absolute 覆盖层**，不是条件渲染：工作台在闸门还在转圈时就已经挂载并跑 effect。
+  // 于是它顶着猜出来的 id 发一次请求 → 拿到 `200 []` → 列表为空 → 渲染
+  // 「暂无线程」。等 chatAgents 回来才改 id 重发，用户已经看到「没有会话」了。
+  // 现在：未确定前**一个线程请求都不发**，侧栏显示「加载中」。
+  const [agentConfirmed, setAgentConfirmed] = useState(false)
   useEffect(() => {
     let alive = true
     api.chatAgents(pid).then((as) => {
@@ -312,10 +327,18 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
       // 存在的那个控制器上，否则首屏 agentId 指向不存在的智能体——发消息 422、
       // 线程列表也永远空。**只在当前选择不在列表里时改**，不覆盖用户已选项。
       setAgentId((cur) => (as.some((a) => a.id === cur) ? cur : pickAgent(as)))
-    }).catch(() => {})
+      setAgentConfirmed(true)
+    }).catch(() => { setAgentConfirmed(true) })
     api.assets(pid).then((as) => { if (alive) setAssets(as) }).catch(() => {})
     return () => { alive = false }
   }, [pid])
+
+  // **这里刻意没有「闸门预热接管」**（2026-10-26 删除）：App 的闸门是 absolute
+  // 覆盖层，工作台在它底下**同帧挂载**并自己发 chatAgents → reloadThreads。
+  // 闸门的 await 完成时工作台早已拿到数据，此时再「应用预热」是幂等空操作——
+  // 实测把闸门改回 `availableAgents[0]`（预热到另一个智能体）验证依然全绿，
+  // 正说明这条链路对用户零收益。留着它只会让人误以为「有预热所以首屏更快」。
+  // 真正起作用的是下面 `agentConfirmed` 闸门 + `reloadThreads` 的序号保护。
 
   // 供应商/模型清单（线程级模型选择浮层的数据源，v37）：全局口径，拉一次即可
   useEffect(() => {
@@ -324,8 +347,34 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
     return () => { alive = false }
   }, [])
 
+  // 会话线程列表加载（2026-10-26 重构）：
+  //
+  // 旧实现是 `api.chatThreads(pid, aid).then(setThreads).catch(() => setThreads([]))`，
+  // 三个缺陷叠在一起，表现为「进项目后会话线程不显示」：
+  //  ① **无请求序号**：谁后到谁覆盖。切 agent / 轮询 / 事件补拉会并发发请求，
+  //     过期响应能把刚拿到的列表盖掉。
+  //  ② **catch 清空**：一次瞬态 500 直接把侧栏打成「暂无线程」，要等下一个 5s
+  //     轮询才恢复（实测清空 5s 才回来，用户以为列表丢了）。
+  //  ③ **无加载态**：`threads=[]` 分不清「还在加载」和「真的没有」，首屏那几十到
+  //     几百毫秒直接渲染成「暂无线程，发送消息或点『新建』」——这句是断言，不是
+  //     过程，观感上就是「没有会话」。
+  // 现改为：序号防覆盖 + 失败保留旧列表 + `threadsLoaded` 区分加载态。
+  const threadsSeq = useRef(0)
   const reloadThreads = useCallback((aid: string) => {
-    api.chatThreads(pid, aid).then(setThreads).catch(() => setThreads([]))
+    const seq = ++threadsSeq.current
+    api.chatThreads(pid, aid)
+      .then((rows) => {
+        // 只有最新一次请求有权写入；过期响应直接丢（保留更新鲜的结果）
+        if (seq !== threadsSeq.current) return
+        setThreads(rows)
+        setThreadsLoaded(true)
+      })
+      .catch(() => {
+        // **报错不清空**：宁可显示几秒前的旧列表，也比闪成「暂无线程」好。
+        // 但要把「已尝试过」标出来，否则加载骨架会一直转（真实失败该收尾）。
+        if (seq !== threadsSeq.current) return
+        setThreadsLoaded(true)
+      })
   }, [pid])
 
   // 外部聚焦线程（goto-agents，M2）：agentId 切换会触发下面的重置 effect，故先存
@@ -346,12 +395,34 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
     onFocusConsumed?.()
   }, [focusThread, agentId, agents, onFocusConsumed])
 
+  // agentId 变化 → 重置选中态并重拉列表（**唯一的 agentId 触发点**）。
+  //
+  // 2026-10-26：此前这里和下面「线程状态变化时重拉」的 effect **都依赖 agentId**，
+  // 于是每次切 agent 固定发 2 次相同请求（实测 `[REQ] pentest ×2 → [REQ] ctf ×2`）。
+  // 现在 agentId 只在这里触发；下面那条只负责 `thread?.status` 变化。
+  //
+  // **agent 未确定前一个请求都不发**（2026-10-26，本次病根）：初值 `agentId` 是
+  // 猜的（恒 ORCHESTRATOR），CTF 项目里压根没这个 id → 必拿 `200 []` → 侧栏
+  // 先渲染成「暂无线程」。等 `chatAgents` 回来确认真正的控制器再拉。
   useEffect(() => {
-    reloadThreads(agentId)
     setTid(focusTidRef.current)
     focusTidRef.current = null
     setThread(null); setMessages([])
-  }, [agentId, reloadThreads])
+    if (!agentConfirmed) return          // 等确认，别拿猜的 id 去问
+    reloadThreads(agentId)
+  }, [agentId, reloadThreads, agentConfirmed])
+
+  // 换 agent 时把加载态打回 false（2026-10-26）：否则上一个 agent 的「已加载」
+  // 会带过来，切到新 agent 的瞬间列表还是空、却又被当成「确实没有」渲染成
+  // 「暂无线程」——和首屏同一个假断言。
+  // **必须跳过首次**：预热命中时初值就是 true，这里无条件置 false 会把「已拿到
+  // 列表」打回「加载中」，反而闪一下骨架。
+  const agentIdSeenRef = useRef(agentId)
+  useEffect(() => {
+    if (agentIdSeenRef.current === agentId) return
+    agentIdSeenRef.current = agentId
+    setThreadsLoaded(false)
+  }, [agentId])
 
   // 轮询拉线程详情（2s）。load 存进 ref，供「用户消息事件到达」时即时补拉。
   // **2026-10-04 修「发送后空白」**：乐观行 pendingIn 只在「持久化的 user 消息
@@ -389,7 +460,19 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
     return () => { alive = false; clearInterval(timer); reloadRef.current = null }
   }, [tid])
 
-  useEffect(() => { reloadThreads(agentId) }, [thread?.status, agentId, reloadThreads])
+  // 线程自身状态变化（running/idle/error）→ 重拉列表，让侧栏圆点与待办计数跟上。
+  // **依赖里不能有 agentId**（2026-10-26）：agentId 的变化已由上面那条 effect 处理，
+  // 重复依赖会让每次切 agent 发两次一模一样请求。这里用 `thread?.status` 作为
+  // 触发条件，并把最近一次 status 存 ref 比对，避免 agentId 变化后 thread 被清空
+  // （`setThread(null)`）引发的多余一次重拉。
+  const lastThreadStatusRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const st = thread?.status
+    if (st === lastThreadStatusRef.current) return
+    lastThreadStatusRef.current = st
+    if (!st) return   // 线程被清空（切 agent/切线程）不是「状态变化」，别多打一次
+    reloadThreads(agentId)
+  }, [thread?.status, agentId, reloadThreads])
 
   // 会话列表 5s 轮询（2026-10-22，候选 flag 徽章）。
   //
@@ -403,10 +486,10 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
   // 全量请求放大到同频（顶栏统计踩过同一个坑，见 memory/MEMORY.md）。5s 足够
   // ——徽章是「有空去处理」的提示，不要求秒级。
   useEffect(() => {
-    if (!agentId) return
+    if (!agentId || !agentConfirmed) return   // 未确认前别轮询（会拿猜的 id 每 5s 打一次空请求）
     const t = setInterval(() => reloadThreads(agentId), 5000)
     return () => clearInterval(t)
-  }, [agentId, reloadThreads])
+  }, [agentId, agentConfirmed, reloadThreads])
 
   // 候选 flag 确认卡（ctf-flag-wake，2026-10-20）：子代理提交候选 flag 时后端会
   // 唤醒 CTF 解题主控说一段话（`core/chat/ctf_wake.py`），本卡贴 composer 上方，
@@ -725,34 +808,104 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
   // 附件随发（2026-10-08）：粘贴/拖拽即上传为 artifact（服务端同 sha 去重），
   // chip 三态 + 进度。2026-10-25：**不再有大小限制**——大于 32MB 自动走分片续传
   // （16MB/片），几 GB 的 pcapng/内存 dump 也能传，进度实时显示在 chip 上。
+  const uploadQueueRef = useRef<Array<{ key: string; pid: string; file: File }>>([])
+  const activeUploadsRef = useRef(0)
+  const uploadControllersRef = useRef(new Map<string, { pid: string; controller: AbortController }>())
+  const pumpUploadQueue = useCallback(() => {
+    while (activeUploadsRef.current < 3 && uploadQueueRef.current.length) {
+      const next = uploadQueueRef.current.shift()!
+      if (next.pid !== pid) continue
+      const controller = new AbortController()
+      uploadControllersRef.current.set(next.key, { pid: next.pid, controller })
+      activeUploadsRef.current += 1
+      setPendingFiles((fs) => fs.map((x) => x.key === next.key
+        ? { ...x, status: "uploading", error: undefined } : x))
+      void api.uploadAttachmentAuto(next.pid, next.file, {
+        signal: controller.signal,
+        onProgress: (sent) => setPendingFiles((fs) =>
+          fs.map((x) => x.key === next.key ? { ...x, loaded: sent } : x)),
+      })
+        .then((att) => setPendingFiles((fs) => fs.map((x) =>
+          x.key === next.key ? { ...x, status: "ready", att, loaded: att.size } : x)))
+        .catch((e: unknown) => {
+          if (!controller.signal.aborted) {
+            setPendingFiles((fs) => fs.map((x) =>
+              x.key === next.key ? { ...x, status: "error", error: errText(e), retryable: true } : x))
+          }
+        })
+        .finally(() => {
+          if (uploadControllersRef.current.get(next.key)?.controller === controller) {
+            uploadControllersRef.current.delete(next.key)
+          }
+          activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1)
+          pumpUploadQueueRef.current()
+        })
+    }
+  }, [pid])
+  const pumpUploadQueueRef = useRef(pumpUploadQueue)
+  useEffect(() => { pumpUploadQueueRef.current = pumpUploadQueue }, [pumpUploadQueue])
   const uploadOne = (key: string, file: File) => {
-    api.uploadAttachmentAuto(pid, file, {
-      onProgress: (sent) => setPendingFiles((fs) =>
-        fs.map((x) => x.key === key ? { ...x, loaded: sent } : x)),
-    })
-      .then((att) => setPendingFiles((fs) => fs.map((x) =>
-        x.key === key ? { ...x, status: "ready", att, loaded: att.size } : x)))
-      // 之前是无参 catch：ApiError 里「超过 64MB 上限」这类原因被整条丢掉，
-      // 界面上只剩一条红边。现在把原因带到 chip 上（截断显示，title 里给全文）。
-      .catch((e: unknown) => setPendingFiles((fs) => fs.map((x) =>
-        x.key === key ? { ...x, status: "error", error: errText(e) } : x)))
+    uploadQueueRef.current.push({ key, pid, file })
+    pumpUploadQueue()
   }
-  const pickFiles = (files: FileList | null) => {
+  const pickFiles = (files: FileList | File[] | null) => {
     for (const f of Array.from(files ?? [])) {
       const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      setPendingFiles((fs) => [...fs, { key, status: "uploading", name: f.name, size: f.size, file: f }])
+      if (f.size === 0) {
+        setPendingFiles((fs) => [...fs, {
+          key, status: "error", name: f.name, size: 0, file: f, retryable: false,
+          error: "空文件或文件夹——文件夹请展开后选择具体文件，或用「样本包」上传整个目录",
+        }])
+        continue
+      }
+      setPendingFiles((fs) => [...fs, { key, status: "queued", name: f.name, size: f.size, file: f }])
       uploadOne(key, f)
+    }
+  }
+  // Directory entries must be consumed from the original drop event. Reconstructing a new
+  // DataTransfer from its DataTransferItems is browser-dependent and silently drops entries.
+  const dropFiles = async (dt: DataTransfer | null) => {
+    if (!dt) return
+    setDropping("正在读取拖入内容…")
+    try {
+      const { files, skipped, overflow } = await collectDroppedFiles(dt, {
+        onProgress: (found) => setDropping(`正在展开文件夹…已发现 ${found} 个文件`),
+      })
+      if (files.length) pickFiles(files)
+      const notes: string[] = []
+      if (skipped.length) notes.push(`${skipped.length} 项未能读取（目录过大、超时或无权限）`)
+      if (overflow) notes.push(`超过 ${MAX_DROPPED_FILES} 个文件，仅处理前 ${MAX_DROPPED_FILES} 个`)
+      if (!files.length && !notes.length) notes.push("没有找到可上传的文件")
+      if (notes.length) setErr(notes.join("；"))
+      else setErr(null)
+    } catch (e) {
+      setErr(`读取拖入内容失败：${errText(e)}`)
+    } finally {
+      setDropping(null)
     }
   }
   const retryFile = (key: string) => {
     const f = pendingFiles.find((x) => x.key === key)
     if (!f?.file) return
-    // 重试要清掉上一轮的失败原因与进度，否则红字会跟着新的一轮一直挂着。
     setPendingFiles((fs) => fs.map((x) => x.key === key
-      ? { ...x, status: "uploading", error: undefined, loaded: 0 } : x))
+      ? { ...x, status: "queued", error: undefined, retryable: undefined, loaded: 0 } : x))
     uploadOne(key, f.file)
   }
-  const removeFile = (key: string) => setPendingFiles((fs) => fs.filter((x) => x.key !== key))
+  const removeFile = (key: string) => {
+    uploadQueueRef.current = uploadQueueRef.current.filter((x) => x.key !== key)
+    uploadControllersRef.current.get(key)?.controller.abort()
+    setPendingFiles((fs) => fs.filter((x) => x.key !== key))
+  }
+  useEffect(() => {
+    const queue = uploadQueueRef.current
+    const controllers = uploadControllersRef.current
+    return () => {
+      uploadQueueRef.current = queue.filter((x) => x.pid !== pid)
+      for (const item of controllers.values()) {
+        if (item.pid === pid) item.controller.abort()
+      }
+    }
+  }, [pid])
 
   // 发送 = 乐观上屏（用户气泡 + 思考占位先行）；POST 为 202 异步起线程，
   // 上屏由事件/轮询对账驱动，不再阻塞等全量 GET（修「发送后卡一下」）
@@ -929,7 +1082,23 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
             </button>
           </div>
         ))}
-        {!threads.length && <div className="wb-aside-empty">暂无线程，发送消息或点「新建」</div>}
+        {!threads.length && (
+          // 加载态 vs 真空态（2026-10-26）：`threads=[]` 有两种含义，旧版一律
+          // 渲染「暂无线程，发送消息或点『新建』」——这是一句**断言**。首屏那几十
+          // 到几百毫秒（慢网/大项目可达整秒）用户读到它，就是「进去了但没有会话」。
+          // 现在首次请求没回来之前只给中性提示，不替用户下结论。
+          //
+          // **只判 `threadsLoaded` 就够，不要再 `&& agentConfirmed`**：后者是
+          // 死条件（变异测试发现）。`threadsLoaded` 只可能在三条路径变 true——
+          // ① reloadThreads 成功/失败（它本身受 `agentConfirmed` 闸控）；
+          // ② 预热命中（此时 agentConfirmed 同时为 true）。所以「loaded 且未确认」
+          // 不可达，写上只是让人以为多了一层保护。
+          threadsLoaded
+            ? <div className="wb-aside-empty">暂无线程，发送消息或点「新建」</div>
+            : <div className="wb-aside-loading" aria-live="polite">
+                <Loader2 size={11} className="animate-spin" />加载中…
+              </div>
+        )}
       </div>
     </aside>
   )
@@ -1294,7 +1463,8 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
               审批卡是「要不要执行」，本卡是「这串是不是答案」。
               quota/accepted/hints 一起传：确认按钮的后果取决于「这题几条 flag」，
               多 flag 题确认一条只是 1/N、探索继续（flag-hint，2026-10-21）。 */}
-          <CandidateFlagCard flags={candidateFlags} onDecide={decideCandidateFlag}
+          <CandidateFlagCard key={challengeId || "no-challenge"}
+            flags={candidateFlags} onDecide={decideCandidateFlag}
             busy={decideFlagBusy} quota={flagQuota} accepted={flagAccepted}
             hints={flagHints} />
 
@@ -1313,7 +1483,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
           <div className="wb-composer-wrap">
           <div className="wb-composer"
                onDragOver={(e) => { e.preventDefault() }}
-               onDrop={(e) => { e.preventDefault(); pickFiles(e.dataTransfer?.files ?? null) }}>
+               onDrop={(e) => { e.preventDefault(); void dropFiles(e.dataTransfer) }}>
             <div className="wb-composer-head">
               <button className="wb-composer-agent" onClick={() => setAgentMenuOpen(true)}>
                 <span className={cn("wb-avatar is-sm", isControllerAgent(agentId) && "is-orch")}>
@@ -1336,12 +1506,17 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed }: 
                 💬 插话已投递，主控读到后按它调整（已派出的专家继续跑，结果会补达）
               </div>
             )}
+            {dropping && (
+              <div className="mb-2 px-0.5 text-[10.5px] text-muted-foreground" aria-live="polite">
+                <Loader2 size={10} className="mr-1 inline animate-spin" />{dropping}
+              </div>
+            )}
             {pendingFiles.length > 0 && (
               <AttachmentChipRow
                 className="mb-2 px-0.5"
                 items={pendingFiles.map((f) => ({
                   key: f.key, name: f.name, size: f.size, status: f.status,
-                  loaded: f.loaded, error: f.error,
+                  loaded: f.loaded, error: f.error, retryable: f.retryable,
                 }))}
                 onRemove={removeFile}
                 onRetry={retryFile}

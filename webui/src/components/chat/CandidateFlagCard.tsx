@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Check, Copy, Flag, ShieldAlert, X } from "lucide-react"
+import { Check, ChevronDown, Copy, Flag, ShieldAlert, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
@@ -7,7 +7,7 @@ import type { ChallengeFlag } from "@/lib/types"
 
 /** 对话内联「候选 flag 确认卡」（ctf-flag-wake，2026-10-20）。
  *
- *  场景：CTF 解题主控的子代理提交候选 flag（verdict=pending）→ 后端唤醒主控说一段
+ *  场景：CTF 解题主控的子代理提交 flag（verdict=pending）→ 后端唤醒主控说一段
  *  话（解释这条 flag 怎么来的、证据够不够）→ 本卡片贴在主控那段话下面，让人类
  *  **一键复制**去靶场提交、**一键确认**（accepted）或**标记为错误**（rejected）。
  *
@@ -29,7 +29,14 @@ import type { ChallengeFlag } from "@/lib/types"
  *     反过来也正是「确认一条 flag，子进程就被取消」这个 bug 的界面侧成因。
  *  3. **标记为错误要填理由**：理由写进台账后，同一串再提交会被 `is_rejected`
  *     拦下（`ctf_submit_flag` 直接拒收）。不填理由等于让模型反复提交同一串。
+ *  4. **已裁决的条目也显示**（2026-10-26 用户裁决：「取消过滤相关内容，只要提交
+ *     必须在前端显示」）：`accepted` / `rejected` 的行不再从卡片上消失，而是
+ *     渲染成只读结果（带裁决理由）。此前 `useCandidateFlags` 只放 pending 进来，
+ *     人一点「确认」这条立刻不见了——看不到自己刚确认了什么，也回不了头。
+ *     排序由数据源负责（按置信度降序），**置信度只用于排序**，不参与取舍。
  */
+const VISIBLE_DECIDED_FLAGS = 2
+
 export function CandidateFlagCard({ flags, onDecide, busy = false,
                                     quota = 1, accepted = 0, hints = [] }: {
   flags: ChallengeFlag[]
@@ -43,13 +50,34 @@ export function CandidateFlagCard({ flags, onDecide, busy = false,
   /** 题目级「每条 flag 的题面提示」，与 flag 序号 0 基对齐 */
   hints?: string[]
 }) {
+  const [showAllDecided, setShowAllDecided] = useState(false)
   if (!flags.length) return null
+
+  const decided = flags.filter((f) => f.verdict === "accepted" || f.verdict === "rejected")
+  const visibleDecided = showAllDecided || decided.length <= VISIBLE_DECIDED_FLAGS
+    ? decided
+    : decided.slice(0, VISIBLE_DECIDED_FLAGS)
+  const visibleDecidedIds = new Set(visibleDecided.map((f) => f.id))
+  const visibleFlags = flags.filter((f) =>
+    f.verdict === "pending" || visibleDecidedIds.has(f.id))
+
   return (
     <div className="mb-2 space-y-1.5">
-      {flags.map((f) => (
+      {visibleFlags.map((f) => (
         <OneFlag key={f.id} flag={f} onDecide={onDecide} busy={busy}
                  quota={quota} accepted={accepted} hints={hints} />
       ))}
+      {decided.length > VISIBLE_DECIDED_FLAGS && (
+        <button type="button"
+          className="flex w-full items-center justify-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+          onClick={() => setShowAllDecided((value) => !value)}
+          aria-expanded={showAllDecided}>
+          <ChevronDown className={`size-3 transition-transform ${showAllDecided ? "rotate-180" : ""}`} />
+          {showAllDecided
+            ? "收起已裁决 flag"
+            : `展开其余 ${decided.length - VISIBLE_DECIDED_FLAGS} 条已裁决 flag`}
+        </button>
+      )}
     </div>
   )
 }
@@ -113,6 +141,46 @@ function OneFlag({ flag, onDecide, busy, quota, accepted, hints }: {
   // 多 flag 题：确认一条 ≠ 解出（flag-hint，2026-10-21）
   const multi = quota > 1
   const hint = hintFor(flag, hints, accepted)
+  // 已裁决（2026-10-26）：accepted / rejected 的行不再显示按钮，改为只读结果。
+  // 它们仍留在列表里（「只要提交必须在前端显示」）——人需要看到自己确认过什么、
+  // 否决过什么，以及否决理由（理由决定模型之后还能不能重提这串）。
+  const decided = flag.verdict === "accepted" || flag.verdict === "rejected"
+  const isAccepted = flag.verdict === "accepted"
+  if (decided) {
+    return (
+      <div className={cn("rounded-lg border p-3",
+        isAccepted
+          ? "border-(--status-ok)/40 bg-(--status-ok)/5"
+          : "border-(--status-error)/40 bg-(--status-error)/5")}>
+        <div className="flex items-center gap-2">
+          {isAccepted
+            ? <Check size={14} className="shrink-0 text-(--status-ok)" />
+            : <X size={14} className="shrink-0 text-(--status-error)" />}
+          <span className="text-xs font-semibold text-foreground">
+            {isAccepted ? "已确认有效" : "已标记为错误"}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-right font-mono text-[10px] text-muted-foreground/70">
+            置信 {conf}
+          </span>
+        </div>
+        <div className="mt-2 flex items-center gap-2">
+          <code className="min-w-0 flex-1 select-all break-all rounded bg-card/70 px-2 py-1.5 font-mono text-[12px] text-foreground">
+            {flag.flag}
+          </code>
+          <Button size="sm" variant="outline" className="h-7 shrink-0 gap-1 text-[11px]"
+            onClick={copy} title="复制 flag">
+            {copied ? <><Check size={12} /> 已复制</> : <><Copy size={12} /> 复制</>}
+          </Button>
+        </div>
+        {!isAccepted && flag.verdict_reason?.trim() && (
+          <div className="mt-2 flex gap-1.5 rounded bg-card/60 p-2 text-[11px]">
+            <span className="shrink-0 text-muted-foreground">否决理由</span>
+            <span className="min-w-0 break-words text-foreground/85">{flag.verdict_reason}</span>
+          </div>
+        )}
+      </div>
+    )
+  }
   return (
     <div className="rounded-lg border border-(--status-approval)/40 bg-(--status-approval)/5 p-3">
       <div className="flex items-center gap-2">

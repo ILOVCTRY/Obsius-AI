@@ -9,8 +9,25 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 
+# v51→v52（线程事件索引，child-events，2026-10-26）：events 增
+# `(project_id, author, id)` 复合索引，供 `bb_query(what="child_events")` 按
+# `author == thread_id` 取「某线程自己产生的事件」。
+#
+# **为什么非加不可**：没有这个索引时，`WHERE project_id=? AND author=? ORDER BY
+# id DESC` 只能用 `(project_id, id)` 反向扫；目标线程的最新事件距项目末端 9,482
+# 条时，「先取尾部 N 条再在 Python 侧筛」的做法返回 **0 条**——看起来像「这个
+# 子 agent 什么都没干」，实际是扫的窗口根本没到它。这是本次要修的核心 bug。
+#
+# **为什么用 author 不用 session_id**：`core/chat/runtime.py` 的 `_emit()` 对
+# 全部 chat.* 事件硬编码 `session_id=None`（实测 chat.tool 2,386 条、chat.usage
+# 1,045 条、chat.thinking 614 条、chat.message 116 条**无一例外**），按
+# session_id 查线程会漏掉这些；author 写的是 `chat-{thread_id[-12:]}`，而线程 id
+# 本身就是 `chat-<12 hex>`，两者逐字相等。
+#
+# 纯 `CREATE INDEX IF NOT EXISTS`，DDL 幂等，旧库打开即建，无需 ALTER。
+#
 # v50→v51（思考增量降级为状态快照，thinking-delta-snapshot，2026-10-26）：新增
 # chat_delta_state 表，`chat.thinking.delta` 从**事件流**改为**状态快照**。
 #
@@ -417,6 +434,19 @@ CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_id, id);
 -- 写放大：events 是高频写表（thinking.delta 峰值 ~76 条/秒），多维护一个索引约
 -- +10~15% 写入，换来「按类型查事件」从秒级到毫秒级，值得。
 CREATE INDEX IF NOT EXISTS idx_events_project_kind ON events(project_id, kind, id);
+-- 线程过滤索引（v52，2026-10-26）：`bb_query(what="child_events", thread_id=...)`
+-- 按 `author == thread_id` 取「某线程自己产生的事件」。**author 必须进索引**：
+-- 没有它时 `WHERE project_id=? AND author=? ORDER BY id DESC` 只能靠
+-- `(project_id, id)` 反向扫，撞不到目标 author 就要一直扫下去——实测 ctf-3 上
+-- 目标线程的最新事件距末端 9,482 条，用「先取尾部 N 条再在 Python 里筛」的做法
+-- 直接返回 0 条（这正是本次要修的 bug）。
+--
+-- 为什么是 author 而不是 session_id：`core/chat/runtime.py` 的 `_emit()` 给
+-- 全部 chat.* 事件**硬编码 session_id=None**（实测 chat.tool 2,386 / chat.usage
+-- 1,045 / chat.thinking 614 条无一例外），所以按 session_id 查线程会漏掉这些；
+-- 而 author 写的是 `chat-{thread_id[-12:]}`，线程 id 本身就是 `chat-<12 hex>`，
+-- 两者**逐字相等**（全库 31/31 验证）。
+CREATE INDEX IF NOT EXISTS idx_events_project_author ON events(project_id, author, id);
 
 CREATE TABLE IF NOT EXISTS approvals (
     id          TEXT PRIMARY KEY,
@@ -1029,7 +1059,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     - v50→v51：chat_delta_state 由 DDL 的 IF NOT EXISTS 直接建表（思考增量从
       事件流降级为状态快照，无 ALTER，旧库打开即建）。**存量 events 里的
       `chat.thinking.delta` 不在此清理**——那是 8.19 GB 的历史数据，须停平台后
-      用 scripts/db_compact.py 批删 + VACUUM，放在迁移里会卡死启动。"""
+      用 scripts/db_compact.py 批删 + VACUUM，放在迁移里会卡死启动。
+    - v51→v52：events 增 idx_events_project_author（child-events 面按
+      `author == thread_id` 取「某线程自己产生的事件」），由 DDL 的
+      IF NOT EXISTS 直接建，无 ALTER。"""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
     if "track" not in cols:
         conn.execute("ALTER TABLE projects ADD COLUMN track TEXT NOT NULL DEFAULT ''")

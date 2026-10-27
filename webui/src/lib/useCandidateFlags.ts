@@ -29,7 +29,17 @@ export function useCandidateFlags(challengeId: string | null | undefined,
     flags?: ChallengeFlag[]; flag_hints?: string[]
     state?: { quota?: number; accepted?: number }
   }) => {
-    setFlags((d.flags ?? []).filter((f) => f.verdict === "pending"))
+    // **不再按 verdict 过滤**（2026-10-26 用户裁决：「取消过滤相关内容，只要提交
+    // 必须在前端显示，且置信度只用来排序」）。
+    //
+    // 原实现 `.filter(f => f.verdict === "pending")`，只留待确认的。问题有两个：
+    // ① 后端若因任何原因没写进台账（当时 candidate=true 就不写），这里拉不到
+    //   任何东西，界面上「提交了但什么都没出现」；② 人一点「确认」，这条立刻
+    //    从卡片消失，看不到自己刚确认了什么。
+    // 现在全量返回，由卡片自己按 verdict 渲染（pending 给按钮、已裁决的给结果），
+    // **排序用置信度**（高→低），让人先看最可能对的。
+    setFlags([...(d.flags ?? [])].sort(
+      (a, b) => Number(b.confidence ?? 0) - Number(a.confidence ?? 0)))
     setQuota(Number(d.state?.quota ?? 1) || 1)
     setAccepted(Number(d.state?.accepted ?? 0) || 0)
     setHints(Array.isArray(d.flag_hints) ? d.flag_hints : [])

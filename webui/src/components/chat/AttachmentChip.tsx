@@ -1,4 +1,4 @@
-import { Loader2, RotateCcw, X } from "lucide-react"
+import { Clock3, Loader2, RotateCcw, X } from "lucide-react"
 import { FILE_ICONS, FILE_TONE_BG, FILE_TONES } from "@/components/chat/FileCard"
 import { fileBadge } from "@/lib/fileTargets"
 import { cn } from "@/lib/utils"
@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils"
 // 刻意不依赖 `.wb-*` CSS（本目录约定，见 components/chat/CLAUDE.md）：
 // 直播间与工作台都能直接复用；颜色一律走语义 token，玻璃模式下自动跟随。
 
-export type AttachmentChipStatus = "uploading" | "ready" | "error"
+export type AttachmentChipStatus = "queued" | "uploading" | "ready" | "error"
 
 export interface AttachmentChipItem {
   key: string
@@ -31,6 +31,8 @@ export interface AttachmentChipItem {
   /** 失败原因（来自 ApiError.message）。此前一律只显示「上传失败」，用户
    *  分不清是超限、断网还是权限问题。 */
   error?: string
+  /** 本地校验失败不可通过重新请求解决 */
+  retryable?: boolean
 }
 
 export function AttachmentChip({ item, onRemove, onRetry }: {
@@ -41,6 +43,7 @@ export function AttachmentChip({ item, onRemove, onRetry }: {
   const { badge, icon } = fileBadge(item.name)
   const Icon = FILE_ICONS[icon]
   const isError = item.status === "error"
+  const isQueued = item.status === "queued"
   const isUploading = item.status === "uploading"
   // 进度：只在真正知道总量时算百分比（size=0 的极端情况退化成不确定态转圈）
   const pct = isUploading && item.size > 0 && item.loaded != null
@@ -58,10 +61,12 @@ export function AttachmentChip({ item, onRemove, onRetry }: {
           : "border-border/70 bg-card/70 hover:-translate-y-px hover:border-(--brand-border) hover:bg-card/90 hover:shadow-[0_3px_10px_rgba(0,0,0,0.08)]",
       )}
       title={isError
-        ? `上传失败${errorText ? `：${errorText}` : ""}\n右侧「重试」可再传一次`
-        : isUploading
-          ? `${item.name}\n${badge} · ${fmtBytes(item.size)}${pct != null ? ` · 已传 ${pct}%` : " · 上传中"}`
-          : `${item.name}\n${badge} · ${fmtBytes(item.size)}`}
+        ? `${item.name}\n上传失败${errorText ? `：${errorText}` : ""}${item.retryable === false ? "" : "\n右侧「重试」可再传一次"}`
+        : isQueued
+          ? `${item.name}\n${badge} · ${fmtBytes(item.size)} · 等待上传`
+          : isUploading
+            ? `${item.name}\n${badge} · ${fmtBytes(item.size)}${pct != null ? ` · 已传 ${pct}%` : " · 上传中"}`
+            : `${item.name}\n${badge} · ${fmtBytes(item.size)}`}
     >
       {/* 上传进度条：贴胶囊内底部的 2px 细线，**不占额外高度**——胶囊必须保持
           h-8 定高，否则待发区会在开始/结束上传时上下跳一下（旧版为不跳变刻意
@@ -101,7 +106,11 @@ export function AttachmentChip({ item, onRemove, onRetry }: {
           且这里是「弱提示」不是要对齐的数字列；改 sans + tabular-nums 稳列宽不散字。
           大文件（几 GB）走分片上传时，这里显示百分比而不是「上传中」——只看转圈
           无法判断是卡死还是在走，几十分钟的传输里这一点很要命。 */}
-      {isUploading ? (
+      {isQueued ? (
+        <span className="flex shrink-0 items-center gap-1 text-[9.5px] text-muted-foreground">
+          <Clock3 className="size-2.5" />排队中
+        </span>
+      ) : isUploading ? (
         <span className="flex shrink-0 items-center gap-1 text-[9.5px] tabular-nums text-muted-foreground">
           <Loader2 className="size-2.5 animate-spin" />
           {pct != null ? `${pct}%` : "上传中"}
@@ -116,7 +125,7 @@ export function AttachmentChip({ item, onRemove, onRetry }: {
         </span>
       )}
 
-      {isError && onRetry && (
+      {isError && onRetry && item.retryable !== false && (
         <button
           type="button"
           onClick={() => onRetry(item.key)}

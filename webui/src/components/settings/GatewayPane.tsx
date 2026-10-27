@@ -29,9 +29,19 @@ export function GatewayPane({ pid }: { pid?: string | null }) {
   const [inv, setInv] = useState<CapabilityInventory | null>(null)
   const [probing, setProbing] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  // 执行参数（投诉 D 2026-10-26）：本页唯一可写项——只动 run_cmd 的缺省超时预算。
+  const [timeoutInput, setTimeoutInput] = useState("")
+  const [savingTimeout, setSavingTimeout] = useState(false)
+  const [timeoutMsg, setTimeoutMsg] =
+    useState<{ text: string; ok: boolean } | null>(null)
 
   const reload = useCallback(() => {
-    api.gatewayConfig().then(setCfg).catch((e) => setErr(String(e)))
+    api.gatewayConfig()
+      .then((c) => {
+        setCfg(c)
+        setTimeoutInput(String(c.exec_params.default_timeout))
+      })
+      .catch((e) => setErr(String(e)))
     // 探测实况初始值复用项目详情已返回的 capability（settings 全局页，无项目时留空）。
     // 形状防御：capability 须为 {docker,wsl,tools} 同构对象（旧后端返回 JSON 字符串则解析），
     // 缺键一律置空——渲染期 undefined.available 会整树崩溃黑屏。
@@ -61,6 +71,36 @@ export function GatewayPane({ pid }: { pid?: string | null }) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
       setProbing(false)
+    }
+  }
+
+  const saveTimeout = async () => {
+    const val = Number(timeoutInput)
+    if (!Number.isFinite(val) || val <= 0) {
+      setTimeoutMsg({ text: "须为正数秒", ok: false })
+      return
+    }
+    setSavingTimeout(true)
+    setTimeoutMsg(null)
+    try {
+      const r = await api.gatewaySetExecParams(val)
+      setCfg((prev) =>
+        prev
+          ? {
+              ...prev,
+              exec_params: { ...prev.exec_params, default_timeout: r.default_timeout },
+            }
+          : prev,
+      )
+      setTimeoutInput(String(r.default_timeout))
+      setTimeoutMsg({
+        text: `已保存：run_cmd 缺省超时 ${r.default_timeout}s（下一轮 run_cmd 即生效，无需重启）`,
+        ok: true,
+      })
+    } catch (e) {
+      setTimeoutMsg({ text: e instanceof Error ? e.message : String(e), ok: false })
+    } finally {
+      setSavingTimeout(false)
     }
   }
 
@@ -209,19 +249,53 @@ export function GatewayPane({ pid }: { pid?: string | null }) {
         </table>
       </div>
 
-      {/* 执行参数 */}
+      {/* 执行参数（本页唯一可写项；投诉 D 2026-10-26） */}
       <div className="mb-4 rounded border px-3 py-2">
-        <span className="font-medium">执行参数：</span>
-        <span className="ml-2 text-muted-foreground">
-          default_timeout={cfg.exec_params.default_timeout}s；
+        <div className="mb-2 font-medium">执行参数</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-muted-foreground">run_cmd 缺省超时</span>
+          <input
+            type="number"
+            min={1}
+            max={cfg.exec_params.max_default_timeout ?? 86400}
+            value={timeoutInput}
+            onChange={(e) => setTimeoutInput(e.target.value)}
+            className="w-24 rounded border bg-transparent px-2 py-1 font-mono"
+          />
+          <span className="text-muted-foreground">秒</span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-6 px-2 text-[11px]"
+            disabled={savingTimeout}
+            onClick={saveTimeout}
+          >
+            {savingTimeout ? "保存中…" : "保存"}
+          </Button>
+          <span className="text-muted-foreground">
+            上限 {cfg.exec_params.max_default_timeout ?? 86400}s；单条命令仍可传 timeout 覆盖本值
+          </span>
+        </div>
+        {timeoutMsg && (
+          <div
+            className={cn(
+              "mt-1.5",
+              timeoutMsg.ok ? "text-(--status-ok)" : "text-(--status-error)",
+            )}
+          >
+            {timeoutMsg.text}
+          </div>
+        )}
+        <div className="mt-1.5 text-muted-foreground">
           sandbox_image={cfg.exec_params.sandbox_image}
-        </span>
+        </div>
       </div>
 
       {/* 底部红线注记 */}
       <div className="rounded border border-(--status-approval)/40 bg-(--status-approval)/10 p-2.5 text-(--status-approval)">
         安全策略为代码内审计边界（THREAT_ALLOWED / unknown→按恶意 / real 须审批等宁严勿松规则永不前端可编辑）——
-        改规则必须走代码 + 测试，本页只读快照。
+        改规则必须走代码 + 测试。本页唯一可写项是上面「执行参数 → run_cmd 缺省超时」：它只改**执行预算**，
+        不参与任何放行判定，改大不会放宽任何权限。
       </div>
     </div>
   )

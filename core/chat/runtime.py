@@ -2427,18 +2427,23 @@ class ChatTurn:
             if pctx:
                 lines.append(pctx)
             return "\n".join(lines)
-        # flag 判定纪律（ctf-flagjudge，2026-10-19）：把「拿到疑似 flag 怎么办」
-        # 从纯自然语言约束升级成可执行工具调用——模型自己说「解出来了」不再算数。
+        # flag 登记纪律（ctf-flagjudge，2026-10-19；2026-10-26 取消形态过滤）：
+        # 把「拿到疑似 flag 怎么办」从纯自然语言约束升级成可执行工具调用——
+        # 模型自己说「解出来了」不再算数。
         lines.append(
-            "- **拿到疑似 flag 一律用 `ctf_submit_flag(flag=…, evidence=…)` 登记**，"
-            "不要直接 bb_add_finding 报 flag。它会做三道机械判定："
-            "① 形态置信（题面占位符 `flag{example}`/`flag{test}`、模板语法 "
-            "`{% if %}`、诱饵前缀 `fake_flag{}` 会被拒）；② 变换回环（若 flag 是 "
-            "base64/hex/url/rot13 解出来的，传 `source`=原始字节 + `transform`=变换名，"
-            "它会验证「编码回去确实出现在 source 里」——瞎猜的过不了）；③ 跨题防串"
-            "（内层与其它题目已登记 flag 高度相似 → 拒收，防多题并发串号）。"
-            "判定通过后写入 **flag 台账**（题目状态的唯一真值），本题进度按 "
-            "`meta.flag_count` 算——**拿满即解出，调度层不再为它派 Worker**。")
+            "- **拿到疑似 flag 或题面要求的答案一律用 "
+            "`ctf_submit_flag(flag=…, evidence=…)` 登记**，不要直接 bb_add_finding "
+            "报 flag。**不要自己过滤**：置信分只用于排序展示，不参与接受/拒绝。"
+            "答案不是 `flag{...}` 形态（纯文本、中文、"
+            "`Q1 负费序盲注报错` 这种一句话答案）也**必须原样提交**——"
+            "别因为「看起来不像 flag」就改成 candidate 或干脆不报。"
+            "工具只做三项**事实性**校验：① 变换回环（若 flag 是 base64/hex/url/rot13 "
+            "解出来的，传 `source`=原始字节 + `transform`=变换名，它会验证「编码回去"
+            "确实出现在 source 里」——瞎猜的过不了）；② 跨题防串（内层与其它题目已登记 "
+            "flag 高度相似 → 拒收，防多题并发串号）；③ 人工否决清单。"
+            "登记后写入 **flag 台账**（题目状态的唯一真值）并**立刻在对话页弹确认卡**，"
+            "由人一键确认或标记为错误；本题进度按 `meta.flag_count` 算——"
+            "**拿满 `accepted` 即解出**（候选不计解出，所以必须等人工确认）。")
         lines.append(
             "- 回执里会给出 `本题进度 N/M`：M>N 说明是多 flag 题，**继续找剩下的**，"
             "别因为拿到一个 flag 就收工。")
@@ -2447,8 +2452,8 @@ class ChatTurn:
             "**不要重复提交同一串**，回题目重新找线索。")
         lines.append(
             "- 管理员密码/API key/数据库口令这类**非 flag 格式**的命中，"
-            "用 `ctf_submit_flag(…, candidate=true)` 登记为候选线索（intel/未验证），"
-            "不会判为解出，仍需继续挖正式 flag。")
+            "用 `ctf_submit_flag(…, candidate=true)` 登记（同样进台账、同样弹确认卡，"
+            "只是标注为线索；**不要因为「看起来不像 flag」就不报或自己过滤**）。")
         pctx = self._pacing_context()
         if pctx:
             lines.append(pctx)

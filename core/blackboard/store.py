@@ -1161,6 +1161,96 @@ class Blackboard:
             out.append(d)
         return out
 
+    def events_for_thread(
+        self, project_id: str, thread_id: str, *,
+        limit: int = 50, kinds: list[str] | None = None,
+    ) -> list[dict]:
+        """某线程**自己产生**的事件（取最新 limit 条，升序返回）。
+
+        归属判据是 ``author == thread_id``，不是 ``session_id``：
+
+        * ``session_id`` 走不通 —— ``core/chat/runtime.py`` 的 ``_emit()`` 对全部
+          ``chat.*`` 事件硬编码 ``session_id=None``（实测 chat.tool 2,386 /
+          chat.usage 1,045 / chat.thinking 614 / chat.message 116 条无一例外）。
+        * ``author`` 写的是 ``chat-{thread_id[-12:]}``，而线程 id 本身就是
+          ``chat-<12 hex>``（``new_thread_id()`` 取 16 位 hex 后实际落库 12 位），
+          两者**逐字相等**——全库 31/31 个线程验证通过。
+
+        **必须在 SQL 里过滤，不能在 Python 里筛**：本方法曾用「先 `recent_events`
+        取尾部 N 条、再在 Python 侧比对 author」实现，在 ctf-3 上直接返回 0 条——
+        目标线程最新事件距项目末端 9,482 条，而窗口只有 200 条。走
+        ``idx_events_project_author``（v52）后是索引反向 seek，与项目总量无关。
+
+        ``kinds`` 非空时叠加 kind 过滤（走同一个索引，kind 在 SQL 里再筛一层）。
+        """
+        tid = (thread_id or "").strip()
+        if not tid:
+            return []
+        sql = "SELECT * FROM events WHERE project_id=? AND author=?"
+        args: list = [project_id, tid]
+        if kinds:
+            sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+            args.extend(kinds)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(max(1, int(limit)))
+        rows = self.conn.execute(sql, args).fetchall()
+        out = []
+        for r in reversed(rows):
+            d = _row_to_dict(r)
+            assert d is not None
+            d["payload"] = _loads(d["payload"], {})
+            out.append(d)
+        return out
+
+    #: 别人「点名发给某个线程」的事件 kind：只有这两类会把 thread_id 指向**别的**
+    #: 线程（``chat.spawn`` 指向被派的子线程、``chat.ask_expert`` 指向被追问的
+    #: 子线程）。其余 chat.* 的 payload.thread_id 都等于自己的 author。
+    _THREAD_ADDRESSED_KINDS = ("chat.spawn", "chat.ask_expert")
+
+    def thread_dispatch_events(
+        self, project_id: str, thread_id: str, *, limit: int = 5,
+    ) -> list[dict]:
+        """别人派给这个线程的「任务/追问」（chat.spawn / chat.ask_expert）。
+
+        与 ``events_for_thread`` 互补：那个回答「它干了什么」，这个回答「它是被
+        什么派来的」。**只在 ``_THREAD_ADDRESSED_KINDS`` 这个小集合里扫**（走
+        ``idx_events_project_kind``）——不这么限的话就得对全表跑
+        ``json_extract(payload,'$.thread_id')``，那是一次全项目扫描。
+
+        两条踩过的坑，都靠实测钉住（2026-10-26）：
+
+        * **不能写 ``ORDER BY id``**。``kind IN (...)`` 一旦同时带排序，SQLite 就
+          会放弃 ``idx_events_project_kind`` 改用 ``idx_events_project`` 反向扫
+          （它要用 ``(project_id, id)`` 满足排序），而这两类 kind 在项目里很稀疏
+          ——同一条查询加排序后 **0.25ms → 393ms（1600 倍）**，查到的还只是 1 行。
+          排序改在 Python 侧做（结果最多几百行，排序免费）。
+        * **不能取「最近 N 条再筛」**。第一版是
+          ``ORDER BY id DESC LIMIT limit*8`` 后按 payload 比对，实测 **14 个活跃
+          库里 11 个会漏**：最老的派发事件距本类事件末端 282 条，窗口只有 24。
+          症状是 ``dispatched_by`` 空着 —— 与 ``events_for_thread`` 修掉的
+          「尾部窗口」是同一类静默失败。
+        """
+        tid = (thread_id or "").strip()
+        if not tid:
+            return []
+        kinds = self._THREAD_ADDRESSED_KINDS
+        # json_valid 守卫：payload 理论上可能是非 JSON（写路径都走 json.dumps，
+        # 实测 878,095 条事件零例外），但真出现时 json_extract 会抛
+        # OperationalError 把整个 child_events 调用带崩，加守卫只多 0.16ms。
+        rows = self.conn.execute(
+            f"SELECT * FROM events WHERE project_id=? AND kind IN "
+            f"({','.join('?' * len(kinds))}) AND json_valid(payload) "
+            f"AND json_extract(payload,'$.thread_id')=?",
+            (project_id, *kinds, tid)).fetchall()
+        out = []
+        for r in rows:
+            d = _row_to_dict(r)
+            assert d is not None
+            d["payload"] = _loads(d["payload"], {})
+            out.append(d)
+        out.sort(key=lambda d: d.get("id") or 0)
+        return out[-max(1, int(limit)):]
+
     def latest_event_id(self, project_id: str) -> int:
         """项目事件末端 id（无事件返 0）。编排游标追赶 backlog 用，保证只前进不回放。"""
         row = self.conn.execute(
@@ -2386,7 +2476,16 @@ class Blackboard:
             # **仅 CTF 轨**：pentest/redteam 一资产多漏洞是常态，绝不能按资产去重。
             # 取链内最早一条作并入口（确定性）。显式 dedup_key 在此不豁免——CTF 语义
             # 就是「一题一条」，要拆多条请在题内用 bb_update_finding 分述。
-            if row is None and track == "ctf" and target_asset_id:
+            #
+            # **唯一豁免：`flag-candidate` 线索留痕**（2026-10-26）。线索的字面意思
+            # 就是「多条并列待查」——它们不是同一结论的重复上报，而是**互相独立**
+            # 的待验证假设（管理员密码 / API key / 某条路径的中间值）。并成一条后，
+            # 六条线索的证据全挤进同一行、`title` 还停在第一条上，人工在黑板里
+            # 看到的是「只有一条线索」——留痕等于没做（现场实测：6 次提交，台账 0
+            # 条、findings 也是 0 条 flag-candidate）。同串重复提交仍按 dedup_key
+            # 精确命中合并（key 用的是 `flag-candidate:<token>`），故不会裂出重复行。
+            _cand_trace = str(vuln_class or "") == "flag-candidate"
+            if row is None and track == "ctf" and target_asset_id and not _cand_trace:
                 c = self.conn.execute(
                     _CHAIN_CTE +
                     " SELECT f.* FROM findings f WHERE f.project_id=?"

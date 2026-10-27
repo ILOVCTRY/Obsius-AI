@@ -338,7 +338,17 @@ tool(
             },
             'timeout': {
                 'type': 'number',
-                'description': '超时秒数（可选）',
+                'description': (
+                    '超时秒数。**缺省 3600s（1h，可在设置页「网关 → 执行参数」改）**；'
+                    '超时会杀整棵进程树，且**已产生的输出全部丢失**。'
+                    '两条相反的建议，按任务性质选：'
+                    '① 交互式侦察/易挂起的请求——传**小**值（15~30s），别让目标 hang 住'
+                    '吃满预算、把同圈其他步骤一起拖死；'
+                    '② 本身就是长任务的（全端口 nmap、大字典爆破、批量抓取）——传**大**值'
+                    '（如 1800/3600），并把工具自带的 --host-timeout / -m 设成略小于它'
+                    '做自限。'
+                    '③ 预计超过 1 小时的任务不要指望单条命令跑完，改「后台任务 + 轮询'
+                    '进度文件」。'),
             },
         },
         'required': [
@@ -605,18 +615,22 @@ tool(
     group='黑板',
     flags=("intent_flow",),
     description=(
-        'CTF 轨专用：**判定并登记**一个 flag。拿到疑似 flag 用本工具——先做三层机械判定，'
-        '通过后写入 **flag 台账**（challenge_flags，flag 的唯一真值）并落一条过程留痕，'
-        '题目状态由台账派生（拿满 `meta.flag_count` 条即解出），不必再额外登记一条发现。'
-        '① 格式置信：前缀（`flag{...}`/`xxxctf{...}` 等已知前缀，或 `shellmates{}` 这类'
-        '任意赛事前缀——后者靠内层构造度判定：够长 + 字母数字混排 + 分隔符/大小写混排）；'
-        '题面占位符（`flag{example}`/`flag{test}`）、诱饵前缀（`fake_flag{}`）、'
-        '模板语法（`{% if %}`/`${x}`）会被拒并说明原因。'
-        '② 变换回环：flag 从编码/变换解出时传 `source`=原始观测字节 + `transform`=base64/hex/url/rot13，'
+        'CTF 轨专用：**登记**一个 flag/答案。拿到疑似 flag 或题面要求的答案就用本工具——'
+        '**一切提交都写进 flag 台账**（challenge_flags，flag 的唯一真值）并立刻在对话页'
+        '弹出确认卡，由人一键确认或标记为错误。题目状态由台账派生（拿满 `meta.flag_count` '
+        '条 `accepted` 即解出），不必再额外登记一条发现。'
+        '**不要自己过滤**：置信分只用于**排序展示**，不参与接受/拒绝。'
+        '题面答案不是 `flag{...}` 形态（纯文本、中文、管理员密码、API key、'
+        '`Q1 负费序盲注报错` 这种一句话答案）也**必须原样提交**——'
+        '不要因为「看起来不像 flag」就改成 candidate 或干脆不报。'
+        '`candidate=true` 只是标注「我更倾向这是线索而非定稿答案」，'
+        '**同样进台账、同样弹卡片**，人一样能确认。'
+        '工具仍会做三项**事实性**校验并在矛盾时拒收：'
+        '① 变换回环：从编码/变换解出时传 `source`=原始观测字节 + `transform`=base64/hex/url/rot13，'
         '工具会验证「按该变换编码回去确实出现在 source 里」；回环不成立=解错了，拒收。'
-        '③ 跨题防串：与本题已登记或其它题目高度相似（互为子串）的 flag 会被拒（防多题并发串号）。'
-        '`candidate=true` 用于形态像但不是正式格式的命中（管理员密码/API key）：只落 intel 候选线索，不判为解出。'
-        '**不联网提交**——只做本地判定与登记，向比赛平台提交仍由人完成。**仅 CTF 轨可用**。'
+        '② 跨题防串：与其它题目已登记 flag 高度相似（互为子串）会被拒（防多题并发串号）。'
+        '③ 人工否决清单：已被人标为错误的串再提交会被拒。'
+        '**不联网提交**——只做本地登记，向比赛平台提交仍由人完成。**仅 CTF 轨可用**。'
     ),
     input_schema={
         'type': 'object',
@@ -649,7 +663,8 @@ tool(
             },
             'candidate': {
                 'type': 'boolean',
-                'description': 'true=只登记为候选线索（intel/unverified），不判为解出',
+                'description': ('true=标注「这是线索而非定稿答案」。**同样进台账、同样弹确认卡**，'
+                                '只是语义上更保守；不影响人能否确认它'),
             },
             'hint_index': {
                 'type': 'integer',
@@ -1424,7 +1439,8 @@ tool(
     group='黑板',
     flags=("plan_pre",),
     description=(
-        '查黑板：findings / assets / events / func（函数知识库）/ blueprint（开发蓝图）/ '
+        '查黑板：findings / assets / events / child_events（子线程执行摘要）/ '
+        'func（函数知识库）/ blueprint（开发蓝图）/ '
         'site（单站全貌）/ package（分析包）/ feature_tree（功能树）/ logic_block（业务逻辑块）。'
         '**站点现状一律用 what=site 并传 asset**（一次返回根子树全貌）；assets 只是清单面'
         '（按 type/status/tag 筛），其 asset 参数仅做子树过滤、不带 findings/intents——'
@@ -1432,6 +1448,8 @@ tool(
         'findings 带 target_asset_id 精确过滤，返回含 dedup_key：给既有漏洞补证据/升链时用原 '
         'dedup_key + target_asset_id 重报即自动并入，不要自造新键（自造键会裂出新行）。'
         'events 缺省=本项目全部 kind（不止 chat.*），要窄看传 kinds/session_id；limit 小值会截断。'
+        '**看「我派出去的子 agent 干了什么」用 child_events + thread_id**（摘要档：'
+        '工具名/成败/结果头/耗时，自动剔噪声），不要拿 events 全量倒再自己翻。'
         '**负结论（未发现/死路）不要塞进 events**：走 declare_intent → close_intent(dead_end)；'
         '情报类非漏洞结论用 bb_add_finding category=intel（severity>=low）。'
         '**逆向硬规则：反编译任何函数前先查 func 防重复劳动。**'
@@ -1457,6 +1475,7 @@ tool(
                     'findings',
                     'assets',
                     'events',
+                    'child_events',
                     'func',
                     'blueprint',
                     'site',
@@ -1564,9 +1583,17 @@ tool(
                 'type': 'string',
                 'description': 'events：只回该会话落的事件',
             },
+            'thread_id': {
+                'type': 'string',
+                'description': (
+                    'child_events：必填，子线程 id（如 chat-74a1d2b342a7）。'
+                    '回摘要档（工具名/成败/结果头/耗时），自动剔噪声。'
+                    '**看子 agent 干了什么用它，别用 events 全量倒**。'
+                ),
+            },
             'limit': {
                 'type': 'integer',
-                'description': '返回条数上限，1-200（events 默认 50；findings/assets/func/blueprint 默认全量）',
+                'description': '返回条数上限，1-200（events 默认 50；child_events 默认 20；其余默认全量）',
             },
             'offset': {
                 'type': 'integer',
@@ -1597,19 +1624,25 @@ tool(
 # 轨未知/空串（测试、未接线调用方）= 全量回退，行为与裁剪前一致。canonical 注册项
 # 保持全量（向后兼容 + bb_query_what_for 的错误提示同源），裁剪只发生在
 # `bb_query_schema_for(track)`——由 AgentSession 下发 LLM 前套用（loop.py）。
-_BB_QUERY_WHAT_REVERSE = ("findings", "assets", "events", "func",
+_BB_QUERY_WHAT_REVERSE = ("findings", "assets", "events", "child_events", "func",
                           "blueprint", "package", "feature_tree", "logic_block")
-_BB_QUERY_WHAT_CTF = ("findings", "assets", "events", "func", "blueprint",
-                      "feature_tree", "logic_block")
-_BB_QUERY_WHAT_PENTEST = ("findings", "assets", "events", "site")
-_BB_QUERY_WHAT_FULL = ("findings", "assets", "events", "func", "blueprint",
-                       "site", "package", "feature_tree", "logic_block")
+_BB_QUERY_WHAT_CTF = ("findings", "assets", "events", "child_events", "func",
+                      "blueprint", "feature_tree", "logic_block")
+_BB_QUERY_WHAT_PENTEST = ("findings", "assets", "events", "child_events", "site")
+_BB_QUERY_WHAT_FULL = ("findings", "assets", "events", "child_events", "func",
+                       "blueprint", "site", "package", "feature_tree",
+                       "logic_block")
 _BB_QUERY_TRACK_WHAT = {
     "research": _BB_QUERY_WHAT_REVERSE,
     "ctf": _BB_QUERY_WHAT_CTF,
     "pentest": _BB_QUERY_WHAT_PENTEST,
     "redteam": _BB_QUERY_WHAT_PENTEST,
 }
+# child_events（2026-10-26）：**三轨都要**，是继 findings/assets/events 之后的
+# 第四个公共面。依据是实测的子线程派发量——渗透项目反而最多（单个项目
+# chat.spawn 198/273/188 条，CTF 32 条、aimod 19 条），主控「看子 agent 干了
+# 什么」是跨轨共性需求。所以它进 REVERSE / CTF / PENTEST 三个家族，家族交集
+# 因此从三面变四面（见 test_bb_query_what_families_partition_full_no_crossover）。
 # 逆向家族专属参数：渗透面整组删掉（模型看不见就不会传，也免得知其存在硬凑）
 _BB_QUERY_REVERSE_ONLY_PROPS = ("blueprint_id", "package_id", "binary_sha256",
                                 "address", "risk_tag", "tree_id", "block_id")
@@ -1643,6 +1676,8 @@ def _bb_query_desc_common(face) -> str:
         'findings 带 target_asset_id 精确过滤，返回含 dedup_key：给既有漏洞补证据/升链时用原 '
         'dedup_key + target_asset_id 重报即自动并入，不要自造新键。'
         'events 缺省=本项目全部 kind（不止 chat.*），要窄看传 kinds/session_id；limit 小值会截断。'
+        '**看「我派出去的子 agent 干了什么」用 child_events + thread_id**（摘要档：'
+        '工具名/成败/结果头/耗时，自动剔噪声），不要拿 events 全量倒再自己翻。'
         + neg)
 
 
@@ -1738,7 +1773,13 @@ def bb_query_what_for(track: str | None) -> list[str]:
 # 里大半是主控永远碰不到的东西，纯占上下文。
 #
 # 主控的职责是「看执行事件、看已有资产与发现」，函数知识库与功能树属于 Worker。
-_BB_QUERY_WHAT_ARTEX = ("events", "assets", "findings")
+#
+# child_events（2026-10-26）：ARTEX 主控 93/95 次查 events 全是为了「看 Worker
+# 干了什么」——那正是 child_events 的语义，且是摘要档（工具名/成败/结果头/耗时，
+# 自动剔 chat.thinking、chat.usage 噪声）。给主控留 events 的**理由变弱了**：
+# 它是「拿 50 条裸 JSON 自己翻 + 可能被 spill 成 head/tail」的旧路。两面都留，
+# 但描述里明确把主控往 child_events 引（见 _BB_QUERY_DESC_ARTEX）。
+_BB_QUERY_WHAT_ARTEX = ("events", "child_events", "assets", "findings")
 # 已裁剪变体的显式标记：runtime 侧的统一渲染循环见到它就原样放行，不再套轨变体
 # ——否则会把 952 字符的 slim schema 换回 3140 字符的全轨 schema
 # （artex-controller-slim 的 8200 上限就是这么破的）。用显式标记而不是「enum 只有
@@ -1753,13 +1794,16 @@ _PRESLICED_IDS: set[int] = set()
 def is_presliced(schema: dict) -> bool:
     """这个 schema 是否已由调用方裁到更紧的变体（见 `_PRESLICED_IDS`）。"""
     return id(schema) in _PRESLICED_IDS
-_BB_QUERY_ARTEX_KEEP_PROPS = ("what", "kinds", "session_id", "limit", "type", "status")
+_BB_QUERY_ARTEX_KEEP_PROPS = ("what", "kinds", "session_id", "thread_id", "limit",
+                              "type", "status")
 
 _BB_QUERY_DESC_ARTEX = (
-    '查黑板（ARTEX 主控面）：events（执行事件流）/ assets（已有资产）/ findings（已有发现）。'
-    '**主控不查函数库、蓝图、功能树——那些是 Worker 的面**。'
-    '看 Worker 干了什么用 what=events（可按 kinds/session_id 窄看，limit 小值会截断）；'
-    '盘点已有资产与发现用 what=assets / findings，避免重复派发。'
+    '查黑板（ARTEX 主控面）：child_events（**子线程干了什么，摘要档**）/ '
+    'events（原始事件流）/ assets / findings。'
+    '**不查函数库、蓝图、功能树——那是 Worker 的面**。'
+    '**看 Worker 干了什么一律用 child_events + thread_id**（回工具名/成败/结果头/'
+    '耗时，自动剔噪声）；只有要翻原始审计流才用 events（给整条 payload，条数一多'
+    '就超限）。盘点已有资产与发现用 assets / findings。'
     '**负结论不要塞进 events**：那是 Worker 的 declare_intent → close_intent(dead_end)，'
     '主控只看不写。'
 )
@@ -1768,7 +1812,7 @@ _BB_QUERY_DESC_ARTEX = (
 def bb_query_schema_for_artex(face=None) -> dict:
     """ARTEX 主控的 bb_query 精简 schema（见 _BB_QUERY_WHAT_ARTEX 注释）。
 
-    与 ``bb_query_schema_for(track)`` 同构但收得更紧：what 只三面、参数只六个。
+    与 ``bb_query_schema_for(track)`` 同构但收得更紧：what 只四面、参数只七个。
     **返回全新 dict**，不与注册表共享可变子对象。
 
     ``face``：ARTEX 主控的实际工具面。它只有 8 个工具（没有 declare_intent /
@@ -1780,11 +1824,11 @@ def bb_query_schema_for_artex(face=None) -> dict:
              if k in _BB_QUERY_ARTEX_KEEP_PROPS and k != "what"}
     props["what"] = {"type": "string", "enum": list(_BB_QUERY_WHAT_ARTEX)}
     if face is not None and not _has(face, "declare_intent", "close_intent"):
-        desc = ('查黑板（ARTEX 主控面）：events（执行事件流）/ assets（已有资产）/ '
-                'findings（已有发现）。**主控不查函数库、蓝图、功能树——那些是 '
-                'Worker 的面**。看 Worker 干了什么用 what=events（可按 kinds/'
-                'session_id 窄看，limit 小值会截断）；盘点已有资产与发现用 '
-                'what=assets / findings，避免重复派发。'
+        desc = ('查黑板（ARTEX 主控面）：child_events（**子线程干了什么，摘要档**）/ '
+                'events（原始事件流）/ assets / findings。**不查函数库、蓝图、'
+                '功能树——那是 Worker 的面**。**看 Worker 干了什么一律用 '
+                'child_events + thread_id**；只有要翻原始审计流才用 events'
+                '（条数一多就超限）。'
                 '**负结论不要塞进 events**：那是 Worker 的意图流程，主控只看不写。')
     else:
         desc = _BB_QUERY_DESC_ARTEX
@@ -1806,7 +1850,8 @@ def _bb_query_desc_any(face) -> str:
     if _has(face, "bb_upsert_func", "bb_feature_node", "bb_logic_block_update",
             "bb_add_finding", "declare_intent", "close_intent"):
         return REGISTRY["bb_query"].description
-    head = ('查黑板：findings / assets / events / func（函数知识库）/ blueprint（开发蓝图）/ '
+    head = ('查黑板：findings / assets / events / child_events（子线程执行摘要）/ '
+            'func（函数知识库）/ blueprint（开发蓝图）/ '
             'site（单站全貌）/ package（分析包）/ feature_tree（功能树）/ logic_block（业务逻辑块）。'
             '**站点现状一律用 what=site 并传 asset**（一次返回根子树全貌）；assets 只是清单面'
             '（按 type/status/tag 筛），其 asset 参数仅做子树过滤、不带 findings/intents——'
@@ -2679,7 +2724,10 @@ tool(
             'follow_redirects': {'type': 'boolean', 'description': '跟随重定向（默认 true）'},
             'insecure': {'type': 'boolean', 'description': '跳过证书校验'},
             'gm_tls': {'type': 'boolean', 'description': '国密 TLS（走 gmhttp sidecar，需二进制就位）'},
-            'timeout_s': {'type': 'number', 'description': '超时秒数（默认 15）'},
+            'timeout_s': {'type': 'number',
+                          'description': ('超时秒数（缺省 15）。慢站/大响应体显式调大，'
+                                          '如 60 或 90——读超时时会明确回「重放读超时」'
+                                          '并提示该旋钮，不会只给一句英文原文。')},
             'body_max_bytes': {'type': 'integer', 'description': '响应正文最大保存字节数；缺省使用浏览器配置（默认 64KB），工具会返回已保存全文'},
         },
     },
@@ -2711,13 +2759,22 @@ tool(
     'browser_navigate',
     group='浏览器',
     flags=("plan_pre",),
-    description='内置浏览器导航（F6），允许访问任意目标。成功返回最终 url/标题/状态码；页面流量已自动入抓包历史（人类可在浏览器页查看/重发）。每个动作落审计。',
+    description=('内置浏览器导航（F6），允许访问任意目标。成功返回最终 url/标题/状态码；'
+                 '页面流量已自动入抓包历史（人类可在浏览器页查看/重发）。每个动作落审计。'
+                 '**慢站（首字节 25~60s 的目标）必须显式传 timeout_ms**——缺省导航超时只有 '
+                 '20s（config/browser.json 的 action_timeout_s），不传就必然超时。'),
     input_schema={
         'type': 'object',
         'properties': {
             'url': {
                 'type': 'string',
                 'description': '目标 url 或裸 host',
+            },
+            'timeout_ms': {
+                'type': 'integer',
+                'description': ('导航超时毫秒（可选，缺省 20000=config/browser.json 的 '
+                                'action_timeout_s）。慢站/首字节慢的目标显式调大，'
+                                '如 60000 或 90000。只影响本次导航。'),
             },
         },
         'required': [

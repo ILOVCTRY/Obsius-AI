@@ -654,7 +654,9 @@ class CtfSession:
         parts = [f"【方向】{subgoal}", "", "【要求】",
                  "- 只做这个方向，不要顺手做别的方向；",
                  "- 结论以 [命中] 或 [未命中] 开头，后跟一句关键证据（命令/输出/偏移）；",
-                 "- 拿到疑似 flag 用 ctf_submit_flag 登记（候选线索加 candidate=true）；"]
+                 "- 拿到疑似 flag 或题面要求的答案一律用 ctf_submit_flag 登记"
+                 "（**不要自己过滤**：纯文本/中文答案也照原样报；候选线索加 "
+                 "candidate=true，同样进台账、同样弹确认卡）；"]
         if st.passes:
             parts.append(f"- 这是该方向的第 {st.passes + 1} 轮；上一轮结论："
                          f"{(st.last_summary or '（无）')[:400]}")

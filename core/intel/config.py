@@ -112,11 +112,11 @@ def _load(path: Path, seed: dict) -> dict:
         return json.loads(json.dumps(seed))  # 坏文件兜底回种子（不覆写盘上文件）
 
 
-def load_feeds(intel_dir: str | Path = "config/intel") -> list[dict]:
+def load_feeds(intel_dir: str | Path = "data/intel") -> list[dict]:
     return _load(Path(intel_dir) / "feeds.json", {"feeds": DEFAULT_FEEDS})["feeds"]
 
 
-def save_feeds(feeds: list[dict], intel_dir: str | Path = "config/intel") -> list[dict]:
+def save_feeds(feeds: list[dict], intel_dir: str | Path = "data/intel") -> list[dict]:
     clean = [{"name": str(f.get("name", "")).strip()[:50],
               "url": str(f.get("url", "")).strip()[:500],
               "kind": "rss"} for f in feeds if str(f.get("url", "").strip())]
@@ -127,7 +127,7 @@ def save_feeds(feeds: list[dict], intel_dir: str | Path = "config/intel") -> lis
     return clean
 
 
-def load_profile(intel_dir: str | Path = "config/intel") -> dict:
+def load_profile(intel_dir: str | Path = "data/intel") -> dict:
     """已知键归一化合并默认值，**其余键原样保留**（手编扩展字段不丢）。"""
     raw = _load(Path(intel_dir) / "profile.json", DEFAULT_PROFILE)
     dirs = {**DEFAULT_PROFILE["directions"], **(raw.get("directions") or {})}
@@ -142,7 +142,7 @@ def load_profile(intel_dir: str | Path = "config/intel") -> dict:
     return out
 
 
-def save_profile(profile: dict, intel_dir: str | Path = "config/intel") -> dict:
+def save_profile(profile: dict, intel_dir: str | Path = "data/intel") -> dict:
     current = load_profile(intel_dir)
     merged = {**current, **(profile or {})}
     dirs = {**DEFAULT_PROFILE["directions"], **(merged.get("directions") or {})}

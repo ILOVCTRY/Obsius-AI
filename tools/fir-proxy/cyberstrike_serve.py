@@ -78,6 +78,80 @@ def _proxy_view(record: dict) -> dict:
     }
 
 
+#: 地区**未解析**时的占位值。上游 `_get_proxy_location` 的兜底是 "未知"/"N/A"，
+#: 池记录里压根没有 `location` 键时是 None。这些都不该进地区统计——否则 `status`
+#: 恒回 `{"Unknown": N}`，看着像「地区数据坏了」，实际是「从没解析过」（2026-10-26）。
+#:
+#: **`None` 必须在集合里**：`get_available_regions_with_counts` 用
+#: `p_info.get('location', 'Unknown')`——键**存在但值为 null** 时它返回 `None`（不是
+#: 兜底值），于是桶键变成 `None`，既不等于 `"Unknown"` 也漏过过滤 → `regions` 里多出
+#: 一个 `{"null": N}` 且 `regions_resolved` 被误判为 True。两种「没解析过」的形态
+#: （缺键 / 值为 null）都要挡。
+_UNRESOLVED_LOCATIONS = frozenset({"", "Unknown", "未知", "N/A", "None", "null", None})
+
+
+class _HttpsFirstRotator(ProxyRotator):
+    """轮换时**优先 https 能力出口**（2026-10-26）。
+
+    上游 ``ProxyRotator.get_next_proxy`` 只按 ``status``/``region``/``latency`` 筛，
+    不认 https 能力。而池里 ``protocol=="http"`` 的出口多数**做不了 CONNECT 隧道**，
+    入口（1800/1801）转发到它时访问 https 目标一律 TLS 失败（curl exit 35）。实测
+    同一池内：``https_ok=True`` 的出口 `https://…` 可达（拿到 403 说明 TLS 通了），
+    ``https_ok=False`` 的直接握手失败。
+
+    策略：先让上游照旧挑一个（保住它的轮换游标语义）；挑中的不是 https 能力出口时，
+    再在**同一筛选条件**下取 https 能力出口里评分最高的顶上。池内一个 https 能力
+    出口都没有时退回上游行为——总比没代理可用好。
+    """
+
+    def add_proxy(self, proxy_info: dict):
+        """入池前归一化 ``latency``。
+
+        上游 ``get_next_proxy`` 在设了延迟筛选时会做 ``p.get('latency', inf) * 1000``：
+        ``latency`` 存在但为 ``None``（手工 ``proxy_add`` 加进来的记录）会 ``None * 1000``
+        抛 TypeError，**一次坏记录就让整个轮换/转发 500**。这里把 None 归一成「缺键」，
+        上游的 ``.get('latency', inf)`` 就会按「不可判延迟」处理。
+        """
+        if "latency" in proxy_info and proxy_info["latency"] is None:
+            proxy_info = {k: v for k, v in proxy_info.items() if k != "latency"}
+        super().add_proxy(proxy_info)
+
+    def get_next_proxy(self):
+        pick = super().get_next_proxy()
+        if pick is None or pick.get("https_ok") is True:
+            return pick
+        best = None
+        for p in self.get_all_proxies_for_revalidation():
+            if p.get("status") != "Working" or p.get("https_ok") is not True:
+                continue
+            if not self._matches_filters(p):
+                continue
+            if best is None or (p.get("score") or 0) > (best.get("score") or 0):
+                best = p
+        if best is None:
+            return pick
+        with self.lock:
+            self.current_proxy = best
+        return best
+
+    def _matches_filters(self, p: dict) -> bool:
+        """复刻上游 `get_next_proxy` 的 region/latency 筛选（只读，不动轮换游标）。
+
+        **必须与上游语义一致**，否则「有没有 https 能力出口」会让筛选结果不一致。
+        上游的延迟判定是 ``p.get('latency', inf) * 1000 > limit``，即**延迟不可判时
+        视为不满足**；这里照抄该语义（只是把 ``None * 1000`` 的 TypeError 换成显式判断）。
+        """
+        region = self.current_filter_region
+        if region != "All" and p.get("location") != region:
+            return False
+        limit = self.current_filter_quality_latency_ms
+        if limit is not None:
+            latency = p.get("latency")
+            if not isinstance(latency, (int, float)) or latency * 1000 > limit:
+                return False
+        return True
+
+
 class _State:
     """控制通道与转发服务共享的可变状态。"""
 
@@ -95,15 +169,26 @@ class _State:
         with self.lock:
             current = self.rotator.get_current_proxy()
             rows = self.rotator.get_all_proxies_for_revalidation()
-            regions = self.rotator.get_available_regions_with_counts()
+            raw_regions = self.rotator.get_available_regions_with_counts()
+        working = sum(1 for r in rows if r.get("status") == "Working")
+        # working_https（2026-10-26）：`working` 只代表 HTTP 可达，不保证能走 CONNECT
+        # 隧道。两者混在一起会让人以为「22 个全可用」，实际只有 6 个能访问 https 目标。
+        working_https = sum(1 for r in rows
+                            if r.get("status") == "Working" and r.get("https_ok") is True)
+        # 只统计**真实解析出**的地区：未解析（None/"Unknown"/"N/A"）不进桶，否则恒回
+        # {"Unknown": N}，看着像地区数据坏了，实际是从没解析过。
+        regions = {k: v for k, v in raw_regions.items()
+                   if k not in _UNRESOLVED_LOCATIONS}
         return {
             "ok": True,
             "http": self.http_endpoint,
             "socks5": self.socks5_endpoint,
             "current": _proxy_view(current) if current else None,
             "count": len(rows),
-            "working": self.rotator.get_active_proxies_count(),
+            "working": working,
+            "working_https": working_https,
             "regions": regions,
+            "regions_resolved": bool(regions),
             "uptime_s": round(time.time() - self.started_at, 1),
         }
 
@@ -128,7 +213,14 @@ class _State:
             _log(f"手动切换失败：代理不在池或非 Working（{addr}）")
             return {"ok": False, "error": f"代理不在池或不可用: {addr}"}
         _log(f"手动切换 → {addr}")
-        return {"ok": True, "current": _proxy_view(hit)}
+        out = {"ok": True, "current": _proxy_view(hit)}
+        # https 能力提醒（2026-10-26）：钉死一个做不了 CONNECT 的出口后，访问 https
+        # 目标会 TLS 失败，而调用方从 `ok:True` 看不出来——显式告知。
+        if hit.get("https_ok") is not True:
+            out["warning"] = (
+                f"{addr} 的 https_ok=false：该出口做不了 HTTPS（CONNECT 隧道），"
+                "访问 https 目标会 TLS 握手失败；如需 https 请换 https_ok=true 的代理。")
+        return out
 
     def reload(self, add: list, remove: list) -> dict:
         added, removed = 0, 0
@@ -208,7 +300,7 @@ def _make_handler(state: _State):
 
 
 def _build_rotator(records: list, region: str, max_latency_ms: float | None):
-    rotator = ProxyRotator()
+    rotator = _HttpsFirstRotator()
     usable = [dict(r, status=r.get("status", "Working")) for r in records
               if r.get("status", "Working") == "Working"]
     for record in usable:

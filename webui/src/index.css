@@ -1627,6 +1627,23 @@
 .project-card { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 6px 11px; border: 1px solid var(--theme-raw-237a9ccbe3); border-radius: 9px; background: var(--theme-raw-afbb17f119); }
 .project-name { max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 650; }
 .project-badge { font-size: 10px; border-color: var(--theme-raw-237a9ccbe3); color: var(--brand-soft); }
+/* 顶栏 ID 胶囊（2026-10-26）：项目 ID / 会话 ID，点击复制。
+   必须 `-webkit-app-region: no-drag`——`.topbar` 整条是拖动区，不显式放行的话
+   在 Electron 壳里点它等于拖窗口（浏览器里看不出来）。等宽字体让 id 可逐字比对；
+   letter-spacing 收负值是为了 17 字符的 chat-xxxxxxxxxxxx 不把顶栏撑太宽。 */
+.project-sid {
+  display: inline-flex; align-items: center; gap: 3px; flex: none;
+  padding: 2px 6px; border: 1px dashed var(--theme-raw-237a9ccbe3); border-radius: 6px;
+  background: transparent; cursor: pointer; -webkit-app-region: no-drag;
+  font-family: var(--font-mono); font-size: 10.5px; letter-spacing: -.2px;
+  color: var(--muted-foreground); transition: color .15s, border-color .15s;
+}
+.project-sid svg { flex: none; opacity: .7; }
+.project-sid-v { white-space: nowrap; }
+.project-sid:hover:not(:disabled) { color: var(--brand-soft); border-color: var(--brand-soft); }
+.project-sid:hover:not(:disabled) svg { opacity: 1; }
+.project-sid.is-empty { opacity: .5; cursor: default; border-style: dotted; }
+.project-sid.is-copied { color: var(--brand-soft); border-color: var(--brand-soft); border-style: solid; }
 /* 统计移右侧（方案 B）：去掉原来那条悬空的 border-left（顶栏里唯一一条竖线，语义与
    nav / 中栏的整条竖线冲突），改中点分隔。 */
 .project-stats { display: flex; gap: 16px; color: var(--muted-foreground); font-family: var(--font-mono); font-size: 10px; }
@@ -1786,6 +1803,9 @@
   .project-card { min-width: 0; }
   .project-stats, .back-project span { display: none; }
   .project-name { max-width: 150px; }
+  /* ID 胶囊在窄屏隐藏：760px 下项目名已收到 150px、统计整块让位，两个 17 字符的
+     等宽 id 会把项目名压成省略号（比不显示更糟）。与 .project-stats 同口径。 */
+  .project-sid { display: none; }
 }
 
 /* ---------- 智能体工作台（K9-UI，2026-09-29）：蛙池式结构语言 × 深色黑客风精修 ---------- */
@@ -1845,6 +1865,10 @@
 .wb-thread:hover .wb-thread-del { opacity: .7; }
 .wb-thread-del:hover { color: var(--status-error); opacity: 1; }
 .wb-aside-empty { padding: 10px 12px; color: var(--muted-foreground); font-size: 11px; }
+/* 会话线程列表的「加载中」态（2026-10-26）：与 `.wb-aside-empty` 分开，因为二者
+   语义不同——空态是结论（确实没有），加载态只是过程。共用一套样式会让「还没拉到」
+   长得像「没有」，正是这次要修的观感问题。图标用 inline-flex 与文字居中对齐。 */
+.wb-aside-loading { display: flex; align-items: center; gap: 6px; padding: 10px 12px; color: var(--muted-foreground); font-size: 11px; }
 
 /* ---- 中栏：头 + 时间线流 ---- */
 .wb-main { display: flex; min-width: 0; flex: 1; flex-direction: column; }

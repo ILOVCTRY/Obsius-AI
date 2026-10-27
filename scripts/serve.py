@@ -68,7 +68,7 @@ def _make_server(port: int):
 
     from core.intel import config as intel_config
     from core.intel.searxng import SearXNG
-    searx_config = dict((intel_config.load_profile("config/intel").get("search") or {}).get("searxng", {}))
+    searx_config = dict((intel_config.load_profile("data/intel").get("search") or {}).get("searxng", {}))
     searx_config["settings_path"] = str(_ROOT / "config" / "searxng" / "settings.yml")
     searxng = SearXNG(searx_config)
     app.state.intel_searxng = searxng

@@ -53,6 +53,40 @@ DEFAULT_TARGET_HTTPS = "https://cp.cloudflare.com/generate_204"
 # 不同源，用于识破「对任意 host 的 / 都返回同一伪造页」的劫持代理。
 DEFAULT_TARGET_B = "http://example.com"
 
+#: 地区**未解析**时的占位值（与 `cyberstrike_serve.py` 的同名常量保持一致）。
+#: 上游 `_get_proxy_location` 的兜底是 "未知"；池记录里压根没有 `location` 键时是 None。
+#: `None` 也列进来是为了让 `_resolve_location` 自身语义自洽——调用点目前用
+#: `if loc:` 兜住（所以去掉 `None` 是**等价变异**，不会有测试变红），但将来若改成
+#: `if loc is not None:`，没有这一项就会把「没解析出来」当真实地区写进池记录。
+_UNRESOLVED_LOCATIONS = frozenset({"", "Unknown", "未知", "N/A", "None", "null", None})
+
+
+def _resolve_location(checker, record: dict) -> str | None:
+    """解析代理出口 IP 的归属地（可选，2026-10-26）；未解析回 None。
+
+    复用上游 ``ProxyChecker._get_proxy_location``（**不改上游文件**）：它自带
+    ``location_cache``、多源回退（ip-api → ip.taobao）与中文国名映射，比在这里重写
+    一份地理库靠谱。上游把它标成私有，故用 ``getattr`` 软取——将来上游改名只会让
+    这里退化成「不解析」，绝不抛。
+
+    **只在 ``--resolve-location`` 打开时调用**：这是每 IP 一次的**额外联网查询**，
+    免费源有速率限制（ip-api 约 45 次/分），池规模大时既拖慢验证又容易 429。
+    """
+    resolver = getattr(checker, "_get_proxy_location", None)
+    if not callable(resolver):
+        return None
+    ip = str(record.get("proxy") or "").rsplit(":", 1)[0].strip()
+    if not ip:
+        return None
+    try:
+        loc = resolver(ip)
+    except Exception:  # noqa: BLE001 —— 解析失败不影响连通性结论
+        return None
+    if not isinstance(loc, str):
+        return None
+    loc = loc.strip()
+    return None if loc in _UNRESOLVED_LOCATIONS else loc
+
 
 def _content_fingerprint(status, body: bytes) -> str:
     """响应体指纹：状态码 + 长度 + 正文 sha256 前 16 hex。
@@ -94,7 +128,8 @@ def check_records(records: list[dict], target: str, timeout: int, workers: int,
                   target_https: str | None = None,
                   https_checker_factory=None,
                   target_b: str | None = None,
-                  probe_factory=None) -> list[dict]:
+                  probe_factory=None,
+                  resolve_location: bool = False) -> list[dict]:
     """经代理 GET ``target``：通即 Working（记 latency 秒），否则 Failed。含全部记录。
 
     ``target_https`` 非空时（2026-10-11）额外经代理 GET 该 https 目标（CONNECT 隧道）
@@ -157,6 +192,12 @@ def check_records(records: list[dict], target: str, timeout: int, workers: int,
             except Exception:  # noqa: BLE001 —— 探测失败=不具备 https 能力，不删记录
                 hres = {"ok": False}
             out["https_ok"] = bool(hres.get("ok"))
+        if resolve_location:
+            # 归属地只对**通了的**记录有意义（Failed 的出口留着旧值即可）。
+            # 解析失败不写键——上层据此区分「解析过但失败」与「从没解析过」。
+            loc = _resolve_location(checker, record) if ok else None
+            if loc:
+                out["location"] = loc
         return out
 
     total = len(records)
@@ -373,6 +414,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="check-url 模式只测连通性、不判封禁")
     parser.add_argument("--timeout", type=int, default=5, help="单代理检查超时（秒）")
     parser.add_argument("--workers", type=int, default=50, help="并发数")
+    parser.add_argument("--resolve-location", dest="resolve_location",
+                        action="store_true", default=False,
+                        help="为通过的代理解析出口归属地（每 IP 一次额外联网查询，"
+                             "免费源有速率限制；默认关，关了 location 就一直是空的）")
     parser.add_argument("--quiet", action="store_true", help="兼容 cli.py 接口")
     parser.add_argument("--log-file", help="兼容 cli.py 接口（本 runner 不落日志文件）")
     args = parser.parse_args(argv)
@@ -412,7 +457,8 @@ def main(argv: list[str] | None = None) -> int:
     results = check_records(records, args.target, args.timeout, args.workers,
                             on_progress=_emit,
                             target_https=args.target_https or None,
-                            target_b=args.target_b or None)
+                            target_b=args.target_b or None,
+                            resolve_location=args.resolve_location)
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)

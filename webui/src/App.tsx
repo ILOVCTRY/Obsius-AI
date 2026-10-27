@@ -10,6 +10,8 @@ import {
   BrainCircuit,
   ChevronDown,
   ChevronLeft,
+  Check,
+  Hash,
   FileDiff,
   Flag,
   Globe2,
@@ -303,6 +305,46 @@ function WindowControls({ className }: { className?: string }) {
   )
 }
 
+/** 顶栏 ID 胶囊（2026-10-26）：显示一个可复制的标识（项目 ID / 会话 ID）。
+ *
+ * **必须用 `<button>`，不能用 `<span>`**：`.topbar` 带 `-webkit-app-region: drag`
+ * （index.css `.topbar`），只有 `button/a/input/select` 被置为 `no-drag`。用 span
+ * 在 Electron 壳里点下去是**拖窗口**而不是复制，而且浏览器里看不出问题——
+ * 这类"只在壳里坏"的 bug 最容易漏测。
+ *
+ * 复制反馈照 `components/chat/FileCard.tsx` 的既有范式：局部 state + 1.6s 自动还原
+ * （仓库没有全局 toast，不为这一个胶囊引入）。
+ */
+function IdChip({ kind, value, placeholder }: {
+  /** 中文名（项目/会话），用于 title 与 aria-label */
+  kind: string
+  value: string | null
+  /** value 为空时的占位文案；此时按钮禁用 */
+  placeholder: string
+}) {
+  const [copied, setCopied] = useState(false)
+  const copy = useCallback(() => {
+    if (!value) return
+    navigator.clipboard.writeText(value).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1600)
+    }).catch(() => { /* 无剪贴板权限时静默（同 FileCard） */ })
+  }, [value])
+  return (
+    <button
+      type="button"
+      className={cn("project-sid", !value && "is-empty", copied && "is-copied")}
+      disabled={!value}
+      title={value ? `点击复制${kind} ID：${value}` : placeholder}
+      aria-label={value ? `复制${kind} ID ${value}` : placeholder}
+      onClick={copy}
+    >
+      {copied ? <Check size={10} /> : <Hash size={10} />}
+      <span className="project-sid-v">{copied ? "已复制" : (value ?? placeholder)}</span>
+    </button>
+  )
+}
+
 /** 全局渲染兜底：任一视图渲染异常不再整个页面白屏只剩底色（此前无 ErrorBoundary），
  * 显示错误信息 + 重试按钮，错误范围限制在主区，导航/顶栏不受影响 */
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
@@ -369,6 +411,12 @@ export default function App() {
   // 蓝图「生成/深析」派发后跳智能体工作台并选中新线程（goto-agents，M2 2026-10-13）：
   // 存线程 id 作 prop 下传，由 AgentWorkbenchView 消费后回调清空。
   const [focusChatTid, setFocusChatTid] = useState<string | null>(null)
+  // 顶栏「会话 ID」镜像（2026-10-26）：当前选中的聊天线程 id 由工作台单向上报。
+  // 只用于展示/复制，**不参与任何逻辑分支**——真正的选择状态仍在工作台内部。
+  // 切视图会卸载工作台，重挂载时它的 tid 初值恒为 null 并立刻上报 null，所以这个
+  // state 实际**不会**保留上一条（早先注释写的「保留最后一条」与实现不符，已删）。
+  // 结果是对的：重挂载后工作台时间线本来就是空的，胶囊显示「未选会话」才如实。
+  const [activeTid, setActiveTid] = useState<string | null>(null)
   // 工作台侧栏停靠槽位（2026-10-16）：agents 视图下把工作台的左栏（agent 切换器 +
   // 会话线程）并入左导航列下半，主区因此多出整列宽度。节点由 NavRail 渲染并回传，
   // 经 NavRailSlotContext 下发；工作台用 createPortal 投递（见 lib/navRail.ts）。
@@ -488,15 +536,19 @@ export default function App() {
     })
     const load = async () => {
       try {
-        const [project, availableAgents] = await Promise.race([
+        const [project] = await Promise.race([
           Promise.all([api.getProject(pid), api.chatAgents(pid), api.assets(pid)]).then(
             ([loadedProject, loadedAgents]) => [loadedProject, loadedAgents] as const),
           timeout,
         ])
         if (!alive || generation !== bootstrapGeneration.current) return
-        const agentId = availableAgents[0]?.id
-        if (agentId) await Promise.race([api.chatThreads(pid, agentId), timeout])
-        if (!alive || generation !== bootstrapGeneration.current) return
+        // **闸门不再预热线程列表**（2026-10-26 删除）：工作台是 absolute 覆盖层
+        // 底下**同帧挂载**的，它自己会拉 chatAgents → chatThreads；闸门这里等来的
+        // 列表到达时早已过期，交给工作台也是幂等空操作（实测把这里改成
+        // `availableAgents[0]` 预热错智能体，验证依然全绿 —— 证明它零收益）。
+        // 少一次往返 = 闸门更快消失，这才是用户能感知的。
+        // 保留 `pickAgent` 的引用处见下方注释：agent 口径必须与工作台一致，
+        // 但闸门已不需要挑 agent，故这里不再调用。
         window.clearTimeout(timeoutId)
         setMeta(project)
         setBootstrap({ pid, status: "ready", retry: 0 })
@@ -700,7 +752,15 @@ export default function App() {
                 （与「首页」同组）并改中点分隔。样式见 index.css 的 .topbar / .project-card 段。 */}
             <div className="topbar flex h-16 shrink-0 items-center gap-4 px-5">
               <div className="mobile-brand"><div className="brand-mark"><Sparkles size={15} /></div><span>Obsius</span></div>
-              <div className="project-card"><span className="project-pulse" /><h1 className="project-name">{meta?.name ?? "加载项目"}</h1><Badge variant="outline" className="project-badge">{meta ? bindingBadge(meta.track, meta.experts) : "…"}</Badge></div>
+              <div className="project-card"><span className="project-pulse" /><h1 className="project-name">{meta?.name ?? "加载项目"}</h1><Badge variant="outline" className="project-badge">{meta ? bindingBadge(meta.track, meta.experts) : "…"}</Badge>
+                {/* 两个 ID 胶囊（2026-10-26）：项目 ID 恒显（任何视图都有意义）；
+                    会话 ID 只在 agents 视图渲染——live/黑板没有"当前会话"这个概念，
+                    显示上一条残留的 chat-xxx 会误导。窄屏两者都隐藏（见 index.css）。 */}
+                {pid && <IdChip kind="项目" value={pid} placeholder="无项目" />}
+                {view === "agents" && (
+                  <IdChip kind="会话" value={activeTid} placeholder="未选会话" />
+                )}
+              </div>
               <span className="flex-1" />
               {/* 统计按轨分叉（2026-10-22 Nan：「红色方框内的状态原本是为渗透测试所留，
                   在 CTF 轨中不适用」）。「发现」两轨通用，不动；第二项分叉：
@@ -766,6 +826,7 @@ export default function App() {
           )}
           {view === "agents" && <AgentWorkbenchView pid={pid} meta={meta}
                                                     focusThread={focusChatTid}
+                                                    onThreadChange={setActiveTid}
                                                     onFocusConsumed={() => setFocusChatTid(null)} />}
           {view === "artex" && <ArtexWorkbenchView pid={pid} meta={meta} />}
           {view === "diagnostics" && <DiagnosticsView pid={pid} />}

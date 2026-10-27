@@ -329,11 +329,21 @@ def _proxy_view(record: dict) -> dict:
 
 def select_records(records: list[dict], limit: int = 1, region: str | None = None,
                    max_latency_ms: float | None = None,
-                   include_failed: bool = False) -> list[dict]:
-    """按评分挑代理（纯逻辑，镜像 fir-proxy ``cli select``）。"""
+                   include_failed: bool = False,
+                   https_only: bool = False) -> list[dict]:
+    """按评分挑代理（纯逻辑，镜像 fir-proxy ``cli select``）。
+
+    ``https_only``（2026-10-26）：只回 ``https_ok is True`` 的代理——**访问 HTTPS
+    目标必须用它们**。池里 ``protocol=="http"`` 不代表能走 CONNECT 隧道：实测同一池
+    内 ``https_ok=True`` 的出口 `curl -x <addr> https://…` 成功，``https_ok=False``
+    的 TLS 握手直接失败（curl exit 35）。不筛时也把 ``https_ok`` 的排前面——它们
+    能同时服务 http 与 https 目标，是严格更优的选择。
+    """
     out = []
     for r in records:
         if not include_failed and r.get("status") not in (None, "Working"):
+            continue
+        if https_only and r.get("https_ok") is not True:
             continue
         if region and r.get("location") != region:
             continue
@@ -344,7 +354,9 @@ def select_records(records: list[dict], limit: int = 1, region: str | None = Non
             if latency * 1000 > max_latency_ms:
                 continue
         out.append(r)
-    out.sort(key=lambda r: r.get("score") or 0, reverse=True)
+    # https 能力优先，其次评分（2026-10-26）。
+    out.sort(key=lambda r: (r.get("https_ok") is True, r.get("score") or 0),
+             reverse=True)
     return out[: max(0, limit)]
 
 
@@ -740,8 +752,12 @@ class ProxyPool:
         pool = self.read_pool()
         # counts（2026-10-11）：按协议分桶（http/socks/https 能力），供前端过滤与阈值展示。
         counts = protocol_counts(pool, self.config.prune_latency_ms)
+        # working_https（2026-10-26）：池内**真能走 HTTPS**（CONNECT 隧道）的条数。
+        # `working` 只代表 HTTP 可达，两者混在一起会让人误以为「22 个全可用」而
+        # 实际只有 6 个能访问 https 目标。口径 = counts["https"]（同源同 scope）。
         base = {"running": False, "endpoint": None, "current": None,
-                "count": 0, "working": 0, "regions": {},
+                "count": 0, "working": 0, "working_https": counts["https"],
+                "regions": {}, "regions_resolved": False,
                 "pool_size": len(pool), "counts": counts}
         if not serve or not serve.alive():
             return base
@@ -749,9 +765,14 @@ class ProxyPool:
             data = self._control(serve, "GET", "/status")
         except ProxyError:
             return base
+        regions = data.get("regions") or {}
         return {"running": True, "endpoint": serve.endpoint,
                 "current": data.get("current"), "count": data.get("count", 0),
-                "working": data.get("working", 0), "regions": data.get("regions", {}),
+                "working": data.get("working", 0),
+                # serve 侧已按 https_ok 细分；旧 serve 没这个键时退回池文件口径。
+                "working_https": data.get("working_https", counts["https"]),
+                "regions": regions,
+                "regions_resolved": bool(data.get("regions_resolved", bool(regions))),
                 "uptime_s": data.get("uptime_s"), "pool_size": len(pool),
                 "counts": counts}
 
@@ -794,10 +815,12 @@ class ProxyPool:
 
     def select(self, limit: int = 1, region: str | None = None,
                max_latency_ms: float | None = None,
-               include_failed: bool = False) -> list[dict]:
+               include_failed: bool = False,
+               https_only: bool = False) -> list[dict]:
         return select_records(self.read_pool(), limit=limit, region=region,
                               max_latency_ms=max_latency_ms,
-                              include_failed=include_failed)
+                              include_failed=include_failed,
+                              https_only=https_only)
 
     # ---- 抓取 / 验证（子进程调平台 fetch / check runner）
 

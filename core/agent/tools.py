@@ -201,6 +201,128 @@ def _asset_row(a: dict, *, verbose: bool = False) -> dict:
 _SPILL_SKIP = {"kb_open", "skill_open", "route_lookup"}
 _SPILL_THRESHOLD = 32_000  # 字符（2026-10-01 由 8000 放宽）
 
+# ---------- child_events 摘要档（2026-10-26） ----------
+# 主控看「我派出去的那个子 agent 干了什么」专用面。实测主控 11 次
+# `bb_query(what="events", session_id=<子线程>)` 全是这个用途，但拿到的是 50 条
+# 裸 JSON 全靠自己翻；而 events 面既不能按 payload 字段筛（要筛 name=call_expert
+# 得把 2,386 条 chat.tool 全拉下来本地筛），也不能翻页（events 分支收了 offset
+# 却没用），一超 32,000 字符就被 spill 成 head 2000 + tail 500。
+#
+# 这个面不改 events 的语义，只加一条**专用窄路**：指定 thread_id → 摘要档。
+_CHILD_EVENTS_DEFAULT_LIMIT = 20
+# 摘要档总字符上限。超了就自动减半重查（而非 spill）——spill 落的是 JSON 数组，
+# 模型要 read_file 分段拼 JSON 才能读懂，成本比重查一次还高（这正是「被逼收紧
+# kinds」的来源）。宁可少给几条完整摘要，也不给一段读不动的大文件指针。
+_CHILD_EVENTS_MAX_CHARS = 24_000
+# 摘要档要剔除的纯观测噪声：对「谁做了什么、成没成」零信息量。
+# chat.usage 是逐次 LLM 调用的 token 计量；chat.thinking 是思考过程（实测单条
+# 可达 7,349 字符，占 50 条的 27%，是撞上限的第一大户）。
+_CHILD_EVENTS_NOISE = frozenset({"chat.usage", "chat.thinking"})
+# 摘要里各字段的截断长度（不是整条截断——整条截断会把 JSON 结构切坏）
+_CHILD_EVENTS_HEAD = 120
+# 嵌套结构的上限：`tool.call` 的 `args` 是完整参数字典（实测单条 3.4k 字符），
+# `finding.new` 的 `evidence` 还能再嵌一层。只截字符串**不够**——dict/list 会整块
+# 穿过去（第一版就是这么漏的：20 条仍占 15.7k）。所以递归压：深度、每层键数、
+# 列表长度三道都收。
+_CHILD_EVENTS_DEPTH = 2
+_CHILD_EVENTS_KEYS = 12
+_CHILD_EVENTS_ITEMS = 4
+
+
+def _compact_value(v, depth: int = 0):
+    """递归压值：字符串截 120、dict 截键数、list 截长度，超深只留占位。
+
+    **为什么必须递归**：只截顶层字符串是不够的——`tool.call` 的 `args` 是完整
+    参数字典（实测单条 3,416 字符）、`finding.new` 的 `evidence` 还能再嵌一层。
+    第一版按「str 才截」写，dict/list 整块穿过去，20 条仍占 15,747 字符。
+    """
+    if isinstance(v, str):
+        return v[:_CHILD_EVENTS_HEAD]
+    if isinstance(v, dict):
+        if depth >= _CHILD_EVENTS_DEPTH:
+            return f"<dict {len(v)} keys>"
+        items = list(v.items())
+        out = {str(k): _compact_value(x, depth + 1)
+               for k, x in items[:_CHILD_EVENTS_KEYS]}
+        if len(items) > _CHILD_EVENTS_KEYS:
+            out["…"] = f"+{len(items) - _CHILD_EVENTS_KEYS} keys"
+        return out
+    if isinstance(v, (list, tuple)):
+        if depth >= _CHILD_EVENTS_DEPTH:
+            return f"<list {len(v)}>"
+        out = [_compact_value(x, depth + 1) for x in v[:_CHILD_EVENTS_ITEMS]]
+        if len(v) > _CHILD_EVENTS_ITEMS:
+            out.append(f"…+{len(v) - _CHILD_EVENTS_ITEMS}")
+        return out
+    return v
+
+
+def summarize_child_event(row: dict) -> dict:
+    """把一条原始事件压成「主控看得懂的一行」（child_events 摘要档）。
+
+    **按字段截断，不按整条截断**：整条 `text[:120]` 会把 JSON 切坏（模型回来
+    `json.loads` 直接抛错），所以逐键处理。
+
+    **键名按实测**：`chat.thinking` 的正文键是 `thinking` 不是 `text`
+    （`{thread_id, agent_id, thinking, duration_s}`）——写错会静默丢内容。
+
+    各 kind 的取舍逻辑（实测 50 个 kind 归纳）：
+      · `chat.thinking` / `chat.usage` 是纯观测噪声，正常已在 SQL 层排除；
+        万一调用方显式指定了也只回长度/计量，不回正文。
+      · `chat.tool` 是**最有用的一类**：`phase=done` 带 `name`/`ok`/`duration_s`，
+        正是「做了什么、成没成」。`phase=start` 只有 args，压成一行。
+      · `chat.message` 是对话正文，留前 200（主控要判断「它在想什么方向」）。
+      · 其余 kind 逐字段截 `_CHILD_EVENTS_HEAD`。
+    """
+    kind = str(row.get("kind") or "")
+    p = row.get("payload") or {}
+    if not isinstance(p, dict):
+        p = {}
+    out: dict = {"id": row.get("id"), "kind": kind,
+                 "created_at": row.get("created_at")}
+    if kind in ("chat.thinking", "chat.usage"):
+        # 噪声 kind：只留「有这件事」的存在性，绝不回正文
+        if kind == "chat.thinking":
+            out["len"] = len(str(p.get("thinking") or ""))
+        else:
+            out.update({k: p.get(k) for k in
+                        ("prompt_tokens", "completion_tokens", "total_tokens")
+                        if p.get(k) is not None})
+        return out
+    if kind == "chat.tool":
+        out["name"] = p.get("name")
+        out["phase"] = p.get("phase")
+        if p.get("phase") == "done":
+            out["ok"] = p.get("ok")
+            out["duration_s"] = p.get("duration_s")
+            head = str(p.get("result_head") or "")
+            if head:
+                out["result_head"] = head[:_CHILD_EVENTS_HEAD]
+        else:
+            head = str(p.get("args_head") or "")
+            if head:
+                out["args_head"] = head[:_CHILD_EVENTS_HEAD]
+        return out
+    if kind == "chat.message":
+        out["role"] = p.get("role")
+        out["text"] = str(p.get("text") or "")[:200]
+        return out
+    if kind == "chat.expert.background_done":
+        # 后台专家的成败与摘要——主控最想看的那种
+        out["expert"] = p.get("expert")
+        out["ok"] = p.get("ok")
+        out["result_head"] = str(p.get("result_head") or "")[:_CHILD_EVENTS_HEAD]
+        return out
+    # 其余：原样但**递归**压（只截顶层字符串会让 dict/list 整块穿过去）
+    for k, v in p.items():
+        out[k] = _compact_value(v)
+    return out
+
+
+def _child_events_size_only(summary: list) -> int:
+    """摘要的序列化字符数（估算上限用，与最终 json.dumps 同口径）。"""
+    return len(json.dumps(summary, ensure_ascii=False))
+
 
 def compose_delivery_summary(deliveries, final: str) -> str:
     """把交付箱与收尾文本拼成「交给上层的那段」（deliver，2026-10-21）。
@@ -1762,12 +1884,14 @@ class ToolDispatcher:
         停派，**题目被一条假答案提前终止**（用户实测 2/1 显示「已拿满」）。
         无人值守场景下用 ``ctf_conclude`` 主动收尾停止派工（但状态仍是 partial）。
 
-        ``candidate=true`` 走**候选线索**通道：只落一条 intel finding（过程留痕），
-        **不进台账**、不判为解出——线索不是答案。注意它与 ``pending`` 不同：
-        ``pending`` 是「形态判定通过的 flag，等人工确认」，``candidate=true`` 是
-        「连 flag 形态都不满足的线索」（管理员密码/API key 之类）。
+        ``candidate=true`` 只是「我更倾向这是线索而非定稿答案」的**标注**
+        （2026-10-26 起）：它**同样进台账**、同样 `verdict=pending`、同样在对话
+        页弹确认卡，另落一条独立的 intel finding 留痕。此前它绕过台账只落 finding，
+        现场后果是模型把真答案（或题面要求的纯文本答案）标成 candidate 后，
+        这条答案在台账里根本不存在——前端拉不到 pending、不弹审批，黑板台账
+        也查无此条。**决定权在人，不在模型的措辞**。
 
-        **本工具不联网提交**，只做本地判定与登记。
+        **本工具不联网提交**，只做本地登记。
         """
         if self.track != "ctf":
             return ("[拒绝] ctf_submit_flag 仅 CTF 轨可用"
@@ -1781,11 +1905,25 @@ class ToolDispatcher:
         if cands:
             ranked = sorted(cands, key=lambda c: (-flagjudge.flagishness(c), c))
             token = ranked[0]
-        # ① 格式置信
+        # ① 格式置信——**只打分，不做拒绝判定**（2026-10-26 用户裁决）。
+        #
+        # 此前这里是两道硬闸：`natural_language_inner` 无条件拒 + `score <
+        # FLAGISH_FLOOR` 拒。现场后果（用户实测，6 题多 flag 赛题）：
+        # 题目要求的答案本身就是**纯文本**（「Q1 负费序盲注报错」这种），
+        # `natural_language_inner` 见 ≥4 个 CJK 字就判「题面示例」直接拒，
+        # `flagishness` 给纯文本打 -3.0 分也远低于阈值 2.0——**两道闸同时毙掉
+        # 正确答案**。模型只剩 `candidate=true` 一条路，而那条**不进台账**，
+        # 于是「提交了但前端不弹审批、黑板也没有台账记录」，六个问题全落空。
+        #
+        # 现在的口径：**提交必须留痕**。置信分只用于排序（回执里显示、前端
+        # 候选卡按它排序），不参与接受/拒绝；一切提交都进台账 `verdict=pending`，
+        # 由人在卡片上确认或否决。真正的判定权归人，机械判定只提供参考分。
+        #
+        # 仍然保留的机械闸（它们判的是「这不是本题的答案」而不是「形态不像」）：
+        # ② 变换回环失败 = 解码过程自相矛盾；③ 跨题串号 = 拿的是别题答案；
+        # ④ 人工否决清单 = 人已经明确说过这串是错的。这三条都是**事实矛盾**，
+        # 不是形态打分，故不属「过滤」范畴。
         score = flagjudge.flagishness(token)
-        if flagjudge.natural_language_inner(token):
-            return (f"[拒绝] {token} 的内层是自然语言（≥4 个 CJK 字或 ≥3 个英文单词）"
-                    "——这是题面里的示例占位符，不是真 flag。请提供实际解出的值。")
         # 归属先定（后面要用题目声明的 flag 格式加权、也要查「已否决清单」）
         cid = str(challenge_id or "").strip() or (self._challenge_fallback_asset() or "")
         declared_format = self._challenge_flag_format(cid) if cid else ""
@@ -1794,11 +1932,6 @@ class ToolDispatcher:
             # 约束，真实比赛里题面写 flag{} 实际是 DASCTF{} 的情况很常见，
             # 硬卡格式会误杀）。
             score += flagjudge.FORMAT_MATCH_BONUS
-        if not candidate and score < flagjudge.FLAGISH_FLOOR:
-            why = self._flag_reject_reason(token)
-            return (f"[拒绝] {token} 置信分 {score:.1f} < 阈值 "
-                    f"{flagjudge.FLAGISH_FLOOR:.1f}（{why}）——不像正式 flag。"
-                    + self._flag_reject_hint(token))
         # ② 变换回环
         if source and transform:
             rt = flagjudge.roundtrip_verify(token, source, transform)
@@ -1846,23 +1979,59 @@ class ToolDispatcher:
             ev["flag_transform"] = {"transform": transform,
                                     "source_head": source[:500]}
         if candidate:
-            # 候选线索：只落 intel finding（过程留痕），**不进 flag 台账**、
-            # 不判为解出。线索不是答案——进了台账就会把题目算成 solved。
+            # 候选线索（2026-10-26 重写）：**必须进台账**，否则前端无从显示。
+            #
+            # 原实现只落一条 intel finding、**不进台账**，理由是「线索不是答案」。
+            # 但现场后果是：模型把真答案标成 candidate=true（因为它拿不准形态，
+            # 或题面答案本就是纯文本），于是这条答案**在台账里根本不存在**——
+            # 前端 `useCandidateFlags` 拉 pending 拉不到 → 不弹审批；黑板台账
+            # 也查无此条。而且 CTF 轨「一题一条」的 finding 合并会把它并进该题
+            # 最早的 finding（回执里 `merged=true`），连留痕都看不出来。
+            #
+            # 现在 candidate=true 只是「我认为这更像线索而非定稿答案」的**标注**，
+            # 落台账 verdict=pending（与正式提交同一张表、同一个确认入口），
+            # 额外把 intel finding 落一条**独立**留痕（不再被一题一条吞掉）。
+            # 人一样能在卡片上确认或否决——**决定权在人，不在模型的措辞**。
+            try:
+                ledger = record_flag(
+                    self.bb, self.project_id, cid, token,
+                    flag_format=declared_format, confidence=score,
+                    source=brief[:2000], transform=str(transform or ""),
+                    judged_by="ai", verdict="pending", author=self.author,
+                    session_id=str(self.session_id or ""),
+                    hint_index=hint_index)
+            except ValueError as e:
+                return f"[拒绝] {e}"
+            if ledger.get("rejected"):
+                return f"[拒绝] {token} 已被人工标记为错误 flag，不予登记。"
+            # 过程留痕：用**独立 dedup_key** 落 intel finding。不传独立键时
+            # CTF 轨的「一题一条」会把它并进该题最早的 finding（`merged=true`），
+            # 六条线索全挤进同一行、`vuln_class` 还是别人的——等于没留痕。
+            r: dict = {}
             try:
                 r = self.bb.add_finding(
                     self.project_id, "flag-candidate", f"[候选 flag] {token}",
                     severity="high", status="unverified", evidence=ev,
                     target_asset_id=cid, author=self.author,
-                    summary=brief[:2000], category="intel", track=self.track)
-            except ValueError as e:
-                return f"[拒绝] {e}"
+                    summary=brief[:2000], category="intel", track=self.track,
+                    dedup_key=f"flag-candidate:{token}"[:200])
+            except ValueError as e:  # noqa: BLE001 —— 留痕失败不影响台账
+                log.warning("候选 flag 留痕 finding 落库失败: %s", e)
             self.last_progress_step = self._step
+            got = self._challenge_accepted_count(cid)
+            quota = self._challenge_flag_quota(cid)
+            try:
+                from core.blackboard.challenge_flags import candidate_flags
+                n_cand = len(candidate_flags(self.bb, self.project_id, cid))
+            except Exception:  # noqa: BLE001
+                n_cand = 0
             return ("[已登记] " + " · ".join([
                 f"flag={token}", f"confidence={score:.1f}",
                 f"challenge={cid}（{ch_name}）",
-                f"finding={r['id']} merged={r['merged']}",
-                "按**候选线索**登记（intel/unverified，不进 flag 台账、不判为解出）"
-                "——确认是正式 flag 后重发本工具（不加 candidate）"]))
+                f"flag_id={(ledger.get('row') or {}).get('id')}",
+                f"finding={r.get('id', '')}",
+                f"已确认 {got}/{quota}（候选 {n_cand} 条待人工确认）",
+                "已入 flag 台账（verdict=pending，**前端已显示，等人确认**）"]))
         # 正式 flag：① 进 flag 台账（唯一真值，题目状态由它派生）
         try:
             ledger = record_flag(
@@ -1932,11 +2101,17 @@ class ToolDispatcher:
 
     @staticmethod
     def _flag_reject_reason(token: str) -> str:
-        """置信不足的**具体**原因——按本次入参算，不给不相干的例子。"""
+        """置信不足的**具体**原因——按本次入参算，不给不相干的例子。
+
+        **2026-10-26 起不再用于拒收**（形态分不再参与判定），只在需要向人/模型
+        解释「为什么这串看着不像正式 flag」时用（例如回执里的置信分说明）。
+        """
         if flagjudge.is_bait_prefix(token):
             return "前缀是诱饵词（fake/example/test/dummy…）"
         if flagjudge.is_bait_inner(token):
             return "内层是占位词（example/test/xxx…）"
+        if flagjudge.natural_language_inner(token):
+            return "内层是自然语言（题面示例文本，也可能是本题要求的纯文本答案）"
         inner = flagjudge.inner_of(token) or ""
         pfx = str(token or "").split("{", 1)[0]
         if inner and len(inner.strip()) < flagjudge.MIN_INNER_LEN:
@@ -1944,7 +2119,7 @@ class ToolDispatcher:
         if inner and pfx:
             return (f"前缀 {pfx} 不在已知赛事名单里，内层也没有「够长 + 字母数字混排"
                     " + 分隔符/大小写混排」这类构造特征")
-        return "内层信息量不足"
+        return "无 flag 包裹形态（纯文本答案，或内层信息量不足）"
 
     @staticmethod
     def _flag_reject_hint(token: str) -> str:
@@ -1954,15 +2129,16 @@ class ToolDispatcher:
         回执只写「加 candidate=true 再报」——模型照做就把**真答案**降级成 intel
         线索（不进台账、不判解出）。所以文案必须分清两种情形，并明说「原样重报
         没有意义」（否则模型会拿同一串白烧一轮）。
+
+        **2026-10-26 起本函数只在「事实矛盾」类拒绝里用到**（回环失败/跨题串号/
+        已否决）——形态打分不再拒收，故这里不再引导 candidate=true（那条路现在
+        也进台账，引导它没有意义）。
         """
         out = ""
         if flagjudge.inner_of(token):
-            out += ("前缀陌生不等于假（赛事前缀本身是任意的），但本工具只按形态判分，"
-                    "**原样重报同一串不会有不同结果**。若确认是真实 flag，走人工："
+            out += ("前缀陌生不等于假（赛事前缀本身是任意的）。若确认是真实 flag，"
                     "让用户在题目卡片上补 `flag_format`（如 `shellamtes{}`）后重报"
                     "（命中声明格式会直接加权），或在卡片上直接登记。")
-        out += ("若这是管理员密码/API key 这类**候选线索**，加 candidate=true 再报"
-                "（会作为 intel 线索登记，不判为解出）。")
         return out
 
     def _challenge_flag_format(self, challenge_id: str) -> str:
@@ -2924,6 +3100,7 @@ class ToolDispatcher:
                        category: str | None = None, tag: str | None = None,
                        kinds: list[str] | str | None = None,
                        session_id: str | None = None,
+                       thread_id: str | None = None,
                        asset: str | None = None,
                        limit: int | None = None,
                        verbose: bool = False,
@@ -2936,6 +3113,20 @@ class ToolDispatcher:
         # 参数名容错（2026-09-30）：模型高频把 binary_sha256 简写成 sha256——
         # 别名归一而非裸 TypeError（截图案例：what=files+sha256 连错两处）
         binary_sha256 = binary_sha256 or sha256
+        # 模型常把统一参数模板的可选字符串字段全部带空串；空白值等同未传，
+        # 否则会误触发地址解析/闭集校验，或在存储层变成一个空字符串过滤条件。
+        (target_asset_id, binary_sha256, risk_tag, type, status, blueprint_id,
+         min_severity, category, tag, session_id, thread_id, asset, sha256,
+         package_id, tree_id, block_id) = tuple(
+            value.strip() or None if isinstance(value, str) else value
+            for value in (target_asset_id, binary_sha256, risk_tag, type, status,
+                          blueprint_id, min_severity, category, tag, session_id,
+                          thread_id, asset, sha256, package_id, tree_id, block_id)
+        )
+        if isinstance(address, str):
+            address = address.strip() or None
+        if isinstance(kinds, str):
+            kinds = kinds.strip() or None
         # what 面按轨裁剪（track-query-split，2026-10-13）：异家族面在 schema 里
         # 已不可见（AgentSession/chat runtime 下发前裁）；模型仍硬传（旧 prompt
         # 缓存/幻觉）时显式拒绝——宁可报错也不静默执行或静默空结果。
@@ -3121,6 +3312,9 @@ class ToolDispatcher:
                           "需要全文传 verbose=true；返回被截断时传更大 limit。"),
                  "assets": [_asset_row(a, verbose=verbose) for a in rows]},
                 ensure_ascii=False)
+        if what == "child_events":
+            return self._bb_query_child_events(thread_id=thread_id,
+                                               kinds=kinds, limit=limit)
         if what == "events":
             # kind 白名单校验（2026-10-26 事故）：未知 kind 直接报错并给出可用值。
             #
@@ -3259,6 +3453,118 @@ class ToolDispatcher:
         # 显式报错兜底，绝不静默返回 None。
         return (f"[错误] 查询面未实现: {what}（本轨允许: "
                 f"{', '.join(bb_query_what_for(self.track))}）")
+
+    def _bb_query_child_events(self, *, thread_id: str | None,
+                               kinds: list[str] | str | None,
+                               limit: int | None) -> str:
+        """看某个子线程干了什么 —— 摘要档（2026-10-26）。
+
+        与 `what=events` 的关系：**同源不同面**。events 是「审计原始流」，这个是
+        「给人/给主控读的执行摘要」。实测主控 11 次 events 查询全是这个用途
+        （`session_id=<自己 spawn 的子线程>`，kind 集中在 command/tool.call），
+        却要拿 50 条裸 JSON 自己翻，还随时可能撞 32,000 字符被 spill 成 head/tail。
+
+        **归属判据是 `author == thread_id`，落在 SQL 里**（走 v52 的
+        `idx_events_project_author`）：
+
+        * 为什么是 author 不是 session_id —— `core/chat/runtime.py` 的 `_emit()`
+          给全部 chat.* 事件**硬编码 `session_id=None`**（实测 chat.tool 2,386 /
+          chat.usage 1,045 / chat.thinking 614 条无一例外），按 session_id 查会
+          漏掉它们；author 写的是 `chat-{thread_id[-12:]}`，而线程 id 本身就是
+          `chat-<12 hex>`，两者**逐字相等**（全库 31/31 验证）。
+        * 为什么必须在 SQL 里 —— 第一版是「先 `recent_events` 取尾部 N 条再在
+          Python 侧比 author」，在真库上直接返回 **0 条**：目标线程最新事件距项目
+          末端 9,482 条，窗口只有 200。症状是「这个子 agent 什么都没干」，比报错
+          危险得多（模型会据此放弃整个方向）。
+
+        另外单独给一栏 `dispatched_by`：它是**被什么派来的**（chat.spawn /
+        chat.ask_expert 的 `payload.thread_id` 指向它）。这两类之外没有别的 kind
+        会把 thread_id 指向别的线程，所以只在那个小集合里扫（走
+        `idx_events_project_kind`），不对全表跑 json_extract。**但这条查询有两个
+        陷阱，见 `Blackboard.thread_dispatch_events` 的 docstring**：① 不能带
+        `ORDER BY id`（会弃用 kind 索引，0.25ms → 393ms）；② 不能取「最近 N 条
+        再筛」（实测 14 个活跃库 11 个会漏）。两条都是「查不到但看着正常」的
+        静默失败。
+
+        **不做 challenge 隔离**：这里查的是子线程，而子线程与主控同题
+        （`parent_thread_id` 血缘）。调用方若把别题的 thread_id 塞进来，那是
+        明确指定，按它查即可——`what=events` 的隔离是防「顺手全量翻到别题」，
+        与本面的「点名查一条」语义不同。
+
+        **超限不 spill，自动减半重查**：spill 落的是 JSON 数组，模型得
+        read_file 分段拼 JSON 才能读懂，成本高于重查。这是「被逼收紧 kinds」
+        的直接来源，必须避免。
+        """
+        tid = (thread_id or "").strip()
+        if not tid:
+            return json.dumps({
+                "error": "thread_id_required",
+                "hint": ("child_events 必须传 thread_id（要看的子线程 id，如 "
+                         "chat-74a1d2b342a7）。列线程用项目接口，或先看 "
+                         "what=events kinds=[\"chat.spawn\"] 找主控派出的子线程。"),
+            }, ensure_ascii=False)
+
+        # kinds 允许传字符串（模型常把单元素数组写成字符串，容忍一次）
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        wanted = [str(k).strip() for k in (kinds or []) if str(k).strip()]
+        # 未知 kind 快速失败并给可用值（与 events 分支同一纪律：0 匹配也要
+        # 扫完子线程全部事件才返回空，且会让模型误判「它什么都没干」）
+        if wanted:
+            known = self.bb.distinct_event_kinds(self.project_id)
+            if known:
+                unknown = [k for k in wanted if k not in known]
+                if unknown:
+                    known = self.bb.distinct_event_kinds(
+                        self.project_id, use_cache=False)
+                    unknown = [k for k in wanted if k not in known]
+                if unknown:
+                    return json.dumps({
+                        "error": "unknown_event_kinds",
+                        "unknown_kinds": unknown,
+                        "available_kinds": known,
+                        "hint": "按 available_kinds 里的真实名字重查。",
+                    }, ensure_ascii=False)
+
+        cap = limit if limit is not None else _CHILD_EVENTS_DEFAULT_LIMIT
+        if cap <= 0:
+            cap = _CHILD_EVENTS_DEFAULT_LIMIT
+        # **在 SQL 里按 author 过滤**（走 v52 的 idx_events_project_author）。
+        # 不能「先取尾部 N 条再在 Python 侧筛 author」——实测目标线程最新事件距
+        # 项目末端 9,482 条，窗口取 200 时直接返回 0 条，看起来像「这个子 agent
+        # 什么都没干」。多取几倍是为了给下面的噪声剔除留余量。
+        fetch = min(max(cap * 4, 80), 800)
+        picked = self.bb.events_for_thread(
+            self.project_id, tid, limit=fetch, kinds=wanted or None)
+        # 噪声剔除（调用方显式点名了某个噪声 kind 时保留）
+        if not wanted:
+            picked = [e for e in picked if e.get("kind") not in _CHILD_EVENTS_NOISE]
+        picked = picked[-cap:]
+        # 它「是被什么派来的」：只有 chat.spawn / chat.ask_expert 会把 thread_id
+        # 指向别的线程，单独按 kind 集合取（走 idx_events_project_kind）。
+        dispatched = self.bb.thread_dispatch_events(self.project_id, tid, limit=3)
+
+        # 超限自适应：从尾部（最新）保留一半重算，绝不 spill
+        trimmed = 0
+        while len(picked) > 1:
+            summary = [summarize_child_event(e) for e in picked]
+            if _child_events_size_only(summary) <= _CHILD_EVENTS_MAX_CHARS:
+                break
+            # 丢更早的一半，保留最新的（主控关心「它最后干成什么」）
+            keep = max(1, len(picked) // 2)
+            trimmed += len(picked) - keep
+            picked = picked[-keep:]
+        summary = [summarize_child_event(e) for e in picked]
+        return json.dumps({
+            "thread_id": tid,
+            "counts": {"returned": len(summary),
+                       "trimmed": trimmed,
+                       "noise_hidden": sorted(_CHILD_EVENTS_NOISE) if not wanted else []},
+            "hint": ("这是摘要档：只保留「做了什么/成没成」。要完整原文或别的"
+                     "子线程，传更大 limit / 换 thread_id；要原始审计流用 what=events。"),
+            "dispatched_by": [summarize_child_event(e) for e in dispatched],
+            "events": summary,
+        }, ensure_ascii=False)
 
     def _bb_query_package(self, package_id: str | None = None) -> str:
         """分析包全貌（2026-10-12）：列当前（或指定）分析包的条目/依赖边/内容树根。
@@ -4229,6 +4535,14 @@ class ToolDispatcher:
                                 session_id=self.session_id, author=self.session_id,
                                 opts=opts, stop_event=self.abort_event)
         except Exception as e:  # noqa: BLE001 —— 失败也入库，转文本不炸循环
+            from core.browser.pool import looks_like_timeout
+            # 读超时不能只回英文原文（2026-10-26 投诉 D）：httpx 的
+            # `The read operation timed out` 让人以为是环境故障，实际只是
+            # timeout_s 缺省 15s 对慢站太紧——必须把旋钮指出来。
+            if looks_like_timeout(e):
+                return (f"[错误] 重放读超时：目标未在 timeout_s={timeout_s:g}s 内返回。"
+                        f"→ 传更大的 timeout_s 重试（如 60/90）；若是慢渲染站点，"
+                        f"改用 browser_navigate(timeout_ms=90000) 取页面。")
             return f"[错误] 重放失败: {e}"
         self.last_progress_step = self._step
         body = row.get("resp_body") or ""
@@ -4273,14 +4587,27 @@ class ToolDispatcher:
                 f"{' [经代理 ' + proxy + ']' if proxy else ''}\n"
                 f"结果已入抓包历史（按 batch_id={r['batch_id']} 拉取）。")
 
-    def _tool_browser_navigate(self, url: str) -> str:
+    def _tool_browser_navigate(self, url: str,
+                               timeout_ms: int | None = None) -> str:
+        """内置浏览器导航。
+
+        timeout_ms（2026-10-26 投诉 D）：慢站（实测 25~60s 才响应）在缺省
+        ``action_timeout_s``（20s）下**结构性不可用**，而工具面此前没有任何旋钮
+        ——调用方只能反复撞同一个死法。显式传值覆盖本次导航的 Playwright 超时。
+        """
         inst, sid = self._browser_pair()
         if inst is None:
             return sid  # 提示文本
         from core.browser.pool import BrowserError
         try:
-            r = inst.navigate(sid, url)
+            r = inst.navigate(sid, url, timeout_ms=timeout_ms)
         except BrowserError as e:
+            # 超时**不是**策略拒绝（2026-10-26 投诉 D 的隐藏放大器）：`[拒绝]` 进
+            # HARD_REJECT_PREFIXES，连续 3 个模型步含硬拒 → E2 熔断挂人。
+            # 慢站导航必然连续超时，等于「慢站 → 3 次 → 挂人」的死锁。
+            # 超时按 `[错误]`（业务正常失败，不熔断）回填，并把「怎么调」写进文案。
+            if "超时" in str(e):
+                return f"[错误] {e}"
             return f"[拒绝] {e}"
         self.last_progress_step = self._step
         return (f"已导航: {r['final_url']} 标题={r.get('title') or '-'} "
@@ -4433,7 +4760,7 @@ class ToolDispatcher:
     def _tool_intel_vulns(self, date: str = "", days: int = 1,
                           only_poc: bool = True, limit: int = 30,
                           keyword: str = "") -> str:
-        """查今日情报里的漏洞（情报模块全局库 `config/intel/intel.db`）。
+        """查今日情报里的漏洞（情报模块全局库 `data/intel/intel.db`）。
 
         为什么单独一个工具而不复用 kb_search：情报库是 SQLite 表（按抓取日期索引），
         知识库是 md 文件树——两者的检索语义完全不同，塞进 kb_search 会让那个工具
@@ -4456,7 +4783,7 @@ class ToolDispatcher:
             from core.intel import shared as intel_shared
             store = intel_shared.get_shared()
         except Exception as e:  # noqa: BLE001 —— 建库失败要说清楚，不静默空
-            return (f"[错误] 情报库不可用: {e}（情报模块未初始化或 config/intel 不可写）")
+            return (f"[错误] 情报库不可用: {e}（情报模块未初始化或 data/intel 不可写）")
         if not until:
             try:
                 latest = store.latest_article_date()

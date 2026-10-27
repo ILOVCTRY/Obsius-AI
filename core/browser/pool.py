@@ -55,6 +55,23 @@ class BrowserError(RuntimeError):
     """浏览器操作失败（并发上限/超时/缺依赖）。调用方转文本回填。"""
 
 
+def looks_like_timeout(exc: BaseException) -> bool:
+    """超时异常识别（**不 import playwright**，守住本模块的 import 红线）。
+
+    覆盖三类：Playwright 的 ``TimeoutError``（文案 `Timeout 20000ms exceeded`，
+    它继承 playwright 自己的 Error、**不是**内置 TimeoutError）、内置
+    ``TimeoutError`` / ``asyncio.TimeoutError``（3.11+ 同名）、以及 httpx 的
+    ``ReadTimeout``（文案 `The read operation timed out`）。
+    """
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__
+    if "Timeout" in name:
+        return True
+    text = str(exc)
+    return "Timeout" in text and "exceeded" in text
+
+
 def browser_available() -> bool:
     """playwright 包是否已安装（不实际 import playwright 顶层模块）。"""
     try:
@@ -419,7 +436,10 @@ class BrowserInstance:
             return fut.result(timeout or self.config.action_timeout_s + 10)
         except concurrent.futures.TimeoutError:
             fut.cancel()
-            raise BrowserError("浏览器操作超时") from None
+            raise BrowserError(
+                "浏览器操作超时（动作未在预算内完成）。导航类动作可显式传 "
+                "timeout_ms 放宽（browser_navigate），其余动作调大 "
+                "config/browser.json 的 action_timeout_s。") from None
         except BrowserError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -584,12 +604,36 @@ class BrowserInstance:
 
     # ---- 动作（同步；浏览器允许访问任意 URL） ----
 
-    def navigate(self, sid: str, url: str) -> dict:
-        """导航到任意 URL；AI 页面在人工接管期间等待恢复。"""
+    def nav_timeout_ms(self, timeout_ms: int | None) -> int:
+        """本次导航的 Playwright 超时（毫秒）。
+
+        显式值优先（非法/非正回落到配置）；未传时用 ``action_timeout_s``。
+        慢站（实测 25~60s 才响应）在缺省 20s 下**结构性不可用**，而工具面此前
+        没有任何旋钮——本方法就是那个旋钮的落点（2026-10-26 投诉 D）。
+        """
+        if timeout_ms is not None:
+            try:
+                val = int(timeout_ms)
+            except (TypeError, ValueError):
+                val = 0
+            if val > 0:
+                return val
+        return max(1, int(self.config.action_timeout_s * 1000))
+
+    def navigate(self, sid: str, url: str, timeout_ms: int | None = None) -> dict:
+        """导航到任意 URL；AI 页面在人工接管期间等待恢复。
+
+        timeout_ms（可选，毫秒）：覆盖本次导航的 Playwright 超时。**必须同时把它
+        折算进 ``_submit`` 的预算**——``_submit`` 缺省兜底是 ``action_timeout_s + 10``
+        （当前 30s），只调 ``goto`` 不调它，future 会先被 ``fut.cancel()`` 砍掉，
+        报出来的仍是「浏览器操作超时」——改了等于没改。
+        """
         entry = self._entry(sid)
         self._wait_for_input(sid)
         t0 = time.monotonic()
-        result = self._submit(self._nav_coro(entry, url))
+        budget_ms = self.nav_timeout_ms(timeout_ms)
+        result = self._submit(self._nav_coro(entry, url, budget_ms),
+                              timeout=budget_ms / 1000.0 + 10.0)
         duration_ms = int((time.monotonic() - t0) * 1000)
         self._audit(entry, "navigate", url=url,
                     final_url=result["final_url"], status=result["status"],
@@ -597,15 +641,28 @@ class BrowserInstance:
         parsed = urlsplit(result.get("final_url") or url)
         return {**result, "target_host": parsed.hostname or "", "duration_ms": duration_ms}
 
-    async def _nav_coro(self, entry: _PageEntry, url: str) -> dict:
+    async def _nav_coro(self, entry: _PageEntry, url: str,
+                        timeout_ms: int | None = None) -> dict:
         ctx = await self._ensure_ctx()
         page = entry.page
         if page is None or page.is_closed():
             page = entry.page = await ctx.new_page()
             page.on("download", self._on_download)
             page.on("close", lambda _p: self._pages.pop(entry.info.sid, None))
-        resp = await page.goto(url, timeout=self.config.action_timeout_s * 1000,
-                               wait_until="domcontentloaded")
+        budget_ms = timeout_ms or self.nav_timeout_ms(None)
+        try:
+            resp = await page.goto(url, timeout=budget_ms,
+                                   wait_until="domcontentloaded")
+        except Exception as e:  # noqa: BLE001
+            # 超时报错必须自带旋钮（2026-10-26 投诉 D）：原文案
+            # `Timeout 20000ms exceeded` 让人以为这是不可调的硬边界，
+            # 实际只要传 timeout_ms 就能过——不写清楚，调用方只会反复重试同一个死法。
+            if looks_like_timeout(e):
+                raise BrowserError(
+                    f"导航超时：{url} 未在 {budget_ms}ms 内返回（慢站常见 25~60s）。"
+                    f"→ 显式传 timeout_ms=90000 重试，或调大 config/browser.json "
+                    f"的 action_timeout_s。") from e
+            raise
         entry.url = page.url
         try:
             entry.title = await page.title()

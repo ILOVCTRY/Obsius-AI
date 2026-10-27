@@ -38,6 +38,30 @@ HEAVY_MCP_TOOLS: dict[str, int] = {"survey_binary": 30 * 1024 * 1024}
 # 协议错误」。给 HEAVY_MCP_TOOLS 里的工具放宽到 180s；其余工具维持 _CALL_TIMEOUT。
 HEAVY_CALL_TIMEOUT = 180.0
 
+# 自带**长轮询**的 MCP 工具 → 调用预算（秒）。值必须 ≥ 工具内部的轮询上限，否则桥先
+# 超时 → `_rpc()` 回 None → 翻成「server 离线或协议错误」，而服务端其实还在正常跑。
+# 2026-10-26 事故：fir-proxy 的 `proxy_check_url` 提交 Job 后 `_poll_job(cap_s=900)`
+# 等终态，桥只给默认 60s，于是**每一次**调用都在 60.00s 被判离线；更糟的是当时
+# fir_proxy_mcp.py 的工具是同步函数、直接在事件循环里跑，被卡住的是整个 server，
+# 同 server 的 `proxy_status`/`proxy_list`/`proxy_start`/`proxy_stop` 一起 60s 超时，
+# 会话内再没恢复过一次。（工具侧已改 async + 工作线程；这里补上预算对齐。）
+# 值 = 工具轮询上限 + 30s 余量（提交 Job + 网络往返）。
+MCP_TOOL_CALL_TIMEOUT: dict[str, float] = {
+    "proxy_check_url": 930.0,
+}
+
+
+def _call_timeout_for(tool: str) -> float | None:
+    """解析单个 MCP 工具的调用预算（None = 走 `_CALL_TIMEOUT` 缺省）。
+
+    优先级：显式长轮询表 > 重活工具 180s > 缺省 60s。
+    """
+    if tool in MCP_TOOL_CALL_TIMEOUT:
+        return MCP_TOOL_CALL_TIMEOUT[tool]
+    if tool in HEAVY_MCP_TOOLS:
+        return HEAVY_CALL_TIMEOUT
+    return None
+
 # FOFA 密钥单一真相源 = 测绘配置 config/fofa.json（前端「网络空间测绘」设置写的就是它）。
 # fofa MCP server（外部仓库）自己读的是 mcp-servers/fofa_MCP/.env——两份会漂移，故平台
 # 起它时注入来自 fofa.json 的 FOFA_* env（fofa.py 优先取进程 env，自身 .env 不覆盖已存在
@@ -235,8 +259,55 @@ class _StdioConn:
         return True
 
     def is_alive(self) -> bool:
-        """连接是否可用：未起过（懒启动，待用）或进程运行中 → True；已退出 → False。"""
+        """连接是否可用：未起过（懒启动，待用）或进程运行中 → True；已退出 → False。
+
+        **注意：这只说明「进程还在」，不等于「能干活」。** 子进程若卡在事件循环里
+        （同步工具里的阻塞 IO），`poll()` 照样返回 None、这里照样 True，于是永不重启、
+        会话内不可恢复（2026-10-26 事故）。要判「能干活」用 `_probe_responsive()`。
+        """
         return self._proc is None or self._proc.poll() is None
+
+    def _probe_responsive(self) -> bool:
+        """进程活着**且**对 `tools/list` 有响应 → True。**不重拉进程**（探活专用）。
+
+        与 `is_alive()` 的区别正是「卡死」这一态：进程在、事件循环不动。探活本身
+        用轻量 RPC + `_PROBE_TIMEOUT`，不碰 `_ensure_ready()`——否则进程已死时会顺手
+        重拉，把「探活」变成「重启」，掩盖真实状态。
+        """
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        if not self._ready:
+            return False      # 握手都没做过：交给 _ensure_ready 走正常路径
+        with self._lock:
+            self._next_id += 1
+            mid = self._next_id
+            waiter: dict[str, Any] = {"event": threading.Event(), "resp": None}
+            self._pending[mid] = waiter
+            if not self._write_raw({"jsonrpc": "2.0", "method": "tools/list",
+                                    "params": {}, "id": mid}):
+                self._pending.pop(mid, None)
+                return False
+        if not waiter["event"].wait(_PROBE_TIMEOUT):
+            self._pending.pop(mid, None)
+            return False
+        msg = waiter.get("resp")
+        return isinstance(msg, dict) and msg.get("error") is None
+
+    def _reap_if_wedged(self) -> bool:
+        """调用超时后判断子进程是否**真卡死**，是则回收，让下次调用自动重拉。
+
+        只在「进程活着但探活无响应」时动手：
+        * 进程已死 → `_ensure()` 本来就会重拉，不必在这里做；
+        * 工具只是慢（事件循环还活着）→ 不能误杀，探活会正常回包。
+
+        返回是否执行了回收。
+        """
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        if self._probe_responsive():
+            return False
+        self._reap_proc()
+        return True
 
     def _reap_proc(self) -> None:
         """回收子进程：kill → 关三条流 → wait，唤醒等待者并让 reader 线程退出。
@@ -357,6 +428,10 @@ class _StdioConn:
                 return None
         if not waiter["event"].wait(timeout or _CALL_TIMEOUT):
             self._pending.pop(mid, None)
+            # 超时后探活：进程活着但事件循环卡死 → 回收，让下次调用自动重拉。
+            # 少了这一步，卡死的子进程进程仍在、`is_alive()` 恒 True，bridge 永不重启，
+            # 会话内不可能恢复（2026-10-26 事故：整个会话 fir-proxy 12 个工具全废）。
+            self._reap_if_wedged()
             return None
         msg = waiter["resp"]
         if not isinstance(msg, dict) or msg.get("error") is not None:
@@ -673,8 +748,9 @@ class MCPBridge:
         blocked = self._heavy_mcp_blocked(rt, tool)
         if blocked is not None:
             return blocked
-        # 重活工具放宽调用超时（默认 60s 对全量工具不够，见 HEAVY_CALL_TIMEOUT）
-        timeout = HEAVY_CALL_TIMEOUT if tool in HEAVY_MCP_TOOLS else None
+        # 调用预算按工具解析：长轮询工具（MCP_TOOL_CALL_TIMEOUT）> 重活工具 180s
+        # > 缺省 60s。**预算必须 ≥ 工具自身的轮询上限**，否则桥先超时、误报「离线」。
+        timeout = _call_timeout_for(tool)
         try:
             return rt.call(tool, args, timeout=timeout)
         except Exception as e:  # noqa: BLE001 —— 工具崩溃回文本，不断轮
