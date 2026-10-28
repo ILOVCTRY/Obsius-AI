@@ -10,10 +10,12 @@ import type {
   DecideApprovalResult, DoctorReport, DiscoveredModel, Finding, FindingPatchBody, FuncCreateBody, FuncEntry,
   FuncPatchBody, HistoryList, InboxMessage, Job, KbRead, KbRefHit, KbRenameResult,
   KbSearchHit, KbSourceTree,
-  KbWriteResult, LlmProvider, McpServer, ModelInfo, ExecutorLlmView,
+  KbWriteResult, LlmDeliveryCheck, LlmDeliveryMode, LlmDeliverySummary,
+  LlmProvider, McpServer, ModelInfo, ExecutorLlmView,
   IntelArticle, IntelBrief, IntelBriefMeta,
   IntelFeed, IntelOverview, IntelProfile, IntelSearchHistoryItem, IntelVaultConfig, IntelVaultInfo, VaultNode,
   VaultSearchHit, IntelLearningProfile, IntelPlan, IntelPlanMeta,
+  IntelReadResult, IntelReadAction,
   Expert, ExpertBody, GatewayConfig, CapabilityInventory, OrchPersona, OwnerRule, PackRole, PhaseGoal, PhaseInfo, ProjectDetail, ProjectMeta, RatingRule,
   AgentToolsResponse,
   Proposal, ProposalOrigin, RoleInfo, RouteHit,
@@ -1071,14 +1073,25 @@ export const api = {
   // LLM 供应商（DESIGN.md §8）
   llmProviders: () =>
     http<{ providers: LlmProvider[]; default: { provider: string; model: string } | null;
-           default_provider: string | null }>(
+           default_provider: string | null;
+           system_delivery_default: LlmDeliveryMode;
+           delivery_summary: LlmDeliverySummary[] }>(
       "/api/llm/providers"),
-  saveLlmProviders: (providers: LlmProvider[], defaultProvider?: string) =>
+  saveLlmProviders: (providers: LlmProvider[], defaultProvider?: string,
+                     systemDeliveryDefault?: LlmDeliveryMode) =>
     http<{ providers: LlmProvider[]; default: { provider: string; model: string } | null;
-           default_provider: string | null }>(
+           default_provider: string | null;
+           system_delivery_default: LlmDeliveryMode;
+           delivery_summary: LlmDeliverySummary[];
+           delivery_checks: LlmDeliveryCheck[] }>(
       "/api/llm/providers", {
-        method: "PUT", body: JSON.stringify(
-          defaultProvider !== undefined ? { providers, default_provider: defaultProvider } : { providers }),
+        method: "PUT", body: JSON.stringify({
+          providers,
+          ...(defaultProvider !== undefined ? { default_provider: defaultProvider } : {}),
+          // 全局缺省送达方式：只在用户显式改过时带（缺省=不改，服务端保留原值）
+          ...(systemDeliveryDefault !== undefined
+            ? { system_delivery_default: systemDeliveryDefault } : {}),
+        }),
       }),
   discoverLlm: (body: { name?: string; base_url?: string; api_key?: string; format?: LlmProvider["format"]; proxy?: string | null }) =>
     http<{ listed: boolean; models: DiscoveredModel[]; probed?: string[] }>(
@@ -1158,6 +1171,62 @@ export const api = {
     http<IntelPlan>(`/api/intel/learning/plan${week ? `?week=${encodeURIComponent(week)}` : ""}`),
   intelLearningPlans: () =>
     http<{ plans: IntelPlanMeta[] }>("/api/intel/learning/plans"),
+
+  // ---------- 阅读器（2026-10-27）：正文提取 + 划词 AI ----------
+  /** 取正文。首次可能走 Playwright 渲染兜底（20~35 秒），refresh 强制重抓。 */
+  intelRead: (url: string, refresh = false) => {
+    const q = new URLSearchParams({ url })
+    if (refresh) q.set("refresh", "true")
+    return http<IntelReadResult>(`/api/intel/read?${q.toString()}`)
+  },
+  intelReadActions: () =>
+    http<{ actions: IntelReadAction[] }>("/api/intel/read/actions"),
+
+  /** 阅读器 AI 问答（SSE）。用 fetch 手写流解析：EventSource 只能 GET 且
+   *  不能带 body，这里要 POST 整篇文章上下文。返回的 Promise 在流结束时
+   *  resolve；`signal` 供「停止」按钮中断。 */
+  intelReadAsk: async (body: {
+    url: string; question: string; selection?: string
+    selection_action?: string; history?: { role: string; content: string }[]
+    text?: string; title?: string; site?: string; published?: string
+  }, handlers: {
+    onDelta?: (text: string) => void
+    onFinal?: (text: string, usage?: Record<string, number>) => void
+    onError?: (message: string) => void
+  } = {}, signal?: AbortSignal): Promise<void> => {
+    const r = await fetch("/api/intel/read/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    })
+    if (!r.ok) return raise(r)
+    if (!r.body) throw new Error("服务端未返回流式响应")
+    const reader = r.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      // SSE 帧以空行分隔；注释帧（": ping"）跳过即可
+      let idx: number
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, idx)
+        buffer = buffer.slice(idx + 2)
+        const dataLine = frame.split("\n").find((l) => l.startsWith("data:"))
+        if (!dataLine) continue
+        try {
+          const evt = JSON.parse(dataLine.slice(5).trim()) as {
+            type: string; text?: string; message?: string; usage?: Record<string, number>
+          }
+          if (evt.type === "delta" && evt.text) handlers.onDelta?.(evt.text)
+          else if (evt.type === "final") handlers.onFinal?.(evt.text ?? "", evt.usage)
+          else if (evt.type === "error") handlers.onError?.(evt.message ?? "模型调用失败")
+        } catch { /* 半帧/坏 JSON：跳过，不中断整轮回答 */ }
+      }
+    }
+  },
 
   // ---------- F6 内置浏览器（pentest/redteam 轨；F6-v3 去会话化——后端自动
   // human-main 隐式会话，前端零会话 UI；爆破/重发为人类 UI 专属） ----------

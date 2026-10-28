@@ -24,6 +24,8 @@ import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,7 +33,7 @@ from typing import Any, Callable, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.websockets import WebSocketState
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -65,6 +67,8 @@ from core.integrations import feishu as feishu_mod
 from core.integrations.ctf_agent import make_runner as make_ctf_agent_runner
 from core.intel import config as intel_config
 from core.intel import vault as intel_vault
+from core.intel import reader as reader_mod
+from core.intel import reader_ai as reader_ai_mod
 from core.intel.intel_service import (
     compose_weekly_plan as intel_weekly_plan,
     learning_profile as intel_learning_profile,
@@ -189,6 +193,55 @@ FOFA_CONFIG_PATH = fofa_mod.CONFIG_PATH
 # `intel_dir` 的父目录派生——否则 settings 会被拖到 `data/searxng/`，与
 # `scripts/serve.py` 里的同一常量分叉（两处必须指向同一份文件）。
 SEARXNG_SETTINGS_PATH = Path("config") / "searxng" / "settings.yml"
+
+#: 阅读器正文缓存有效期（秒）。7 天：技术文章的正文基本不变，重抓一次要
+#: 走 20~35 秒的渲染兜底路径，缓存过期太快就退化回「每点一次等半分钟」。
+#: 用户仍可用 `refresh=true` 强制重抓。
+READER_CACHE_TTL_S = 7 * 24 * 3600
+
+#: 阅读器配图代理的体积上限（字节）。正文配图通常几百 KB，8MB 足够覆盖
+#: 长文里的大截图，同时挡住「拿这个端点当大文件转发器」的用法。
+READER_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+
+#: 配图代理路径。前端 markdown 里的图片会被改写成 `<该路径>?url=<原文地址>`。
+READER_IMAGE_PATH = "/api/intel/read/image"
+
+
+def proxy_reader_images(markdown: str) -> str:
+    """把正文里的图片地址改写成走本平台代理。
+
+    只改图片（`![...](...)`），普通链接保持原样——链接是给用户点开看原文的，
+    走代理反而看不到站点上下文。`data:` 内联图与已经代理过的地址原样保留
+    （幂等：响应层会对缓存命中与刚抓取两条路径都调用一次）。
+    """
+    if not markdown or "![" not in markdown:
+        return markdown
+
+    def _sub(m: re.Match) -> str:
+        alt, src = m.group(1), m.group(2).strip()
+        if not src or src.startswith(("data:", READER_IMAGE_PATH)):
+            return m.group(0)
+        return f"![{alt}]({READER_IMAGE_PATH}?url={quote(src, safe='')})"
+
+    return re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", _sub, markdown)
+
+
+def _sse(payload: dict) -> str:
+    """SSE 单帧（data-only，无 id 游标——阅读器问答是一次性流，不需要续传）。"""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _usage_dict(usage: object) -> dict:
+    """把 Usage 归一化成可 JSON 化的 dict；None/异常一律空 dict（不影响正文）。"""
+    if usage is None:
+        return {}
+    out = {}
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens",
+                "cache_write_tokens"):
+        value = getattr(usage, key, None)
+        if isinstance(value, (int, float)):
+            out[key] = value
+    return out
 
 # ---- 附件上传配额（2026-10-25 提到模块级） ----
 #
@@ -1585,14 +1638,24 @@ class LlmProviderIn(BaseModel):
     # base_url 含 ark 默认开，其余默认关）；True/False=显式写入 thinking 字段。
     # 此前该字段被本模型白名单抹掉（设置页保存一次即丢），思考链静默消失
     thinking: bool | None = None
+    # 思考强度（七档）：设置页下拉会带上；此前本模型漏声明 → 请求体被静默丢弃，
+    # 用户选完强度下次打开又变回 high（与 system_delivery 同一类白名单坑）。
+    thinking_effort: str | None = None
     proxy: str | None = None  # 供应商专属 HTTP/HTTPS 代理；缺省沿用系统代理环境
     # 视觉能力（vision 通道）：None=未声明，True/False=显式支持/不支持。
     vision: bool | None = None
+    # system 送达方式（system-delivery，2026-10-28）：auto/field/inline；None=不改。
+    # 少声明一个字段 = 设置页保存一次即抹掉（后端 _validate 是白名单），
+    # thinking/system_in_user/vision 都栽过同一坑——这里必须显式接住。
+    system_delivery: str | None = None
+    system_in_user: bool | None = None    # 历史兼容开关（等价 inline/field）
 
 
 class ProvidersIn(BaseModel):
     providers: list[LlmProviderIn]
     default_provider: str | None = None  # 用户可选的全局默认供应商（须为启用中的供应商）
+    # 全局缺省送达方式（providers.json 顶层 system_delivery_default）：None=不改。
+    system_delivery_default: str | None = None
 
 
 class DiscoverIn(BaseModel):
@@ -1871,6 +1934,7 @@ def create_app(
     static_dir: str | Path | None = None,
     session_containers: bool = True,
     proxy_maintenance: bool = True,
+    delivery_probe: bool = True,
     proxy_config_path: str = "config/proxy.json",
 ) -> FastAPI:
     """executor_llm / planner_llm 缺省时按供应商配置（config/providers.json）+
@@ -1882,9 +1946,13 @@ def create_app(
     static_dir：vite build 产物目录（webui/dist）——非 None 时挂 SPA 同源静态托管
     （desktop-app-shell M2，DESIGN §1）：真实文件直出、其余 GET 回 index.html
     （history fallback）；/api、/docs、/openapi.json 不受兜底影响。
-    proxy_maintenance：代理池自动巡检线程开关（2026-10-11，默认开；测试关）。"""
+    proxy_maintenance：代理池自动巡检线程开关（2026-10-11，默认开；测试关）。
+    delivery_probe：保存供应商后自动跑 system 送达探测（system-delivery，默认开）。
+      它会**真发一次** canary 请求（单家 8s、整批上限 24s），故测试必须关——
+      否则每个 save 用例都在等网络超时。"""
 
     app = FastAPI(title="obsius core API", version="0.1")
+    app.state.delivery_probe = bool(delivery_probe)
 
     def _add_shutdown_handler(handler) -> None:
         """兼容当前 Starlette/FastAPI：旧版提供 add_event_handler，新版仅暴露 router 生命周期列表。"""
@@ -2289,6 +2357,13 @@ def create_app(
     app.state.intel_getter = None
     app.state.intel_llm = None
     app.state.intel_search_cache: dict[str, dict] = {}
+    # 阅读器（2026-10-27）：fetch/render/llm 三个注入口（None = 真抓 / 真渲染 /
+    # executor 路由）。`intel_reader_render_enabled=False` 可整体关掉 Playwright
+    # 兜底——打包环境不带 playwright 时靠它避免每次阅读都白等 35 秒超时。
+    app.state.intel_reader_fetch = None
+    app.state.intel_reader_render = None
+    app.state.intel_reader_llm = None
+    app.state.intel_reader_render_enabled = browser_available()
     # C2 mission 自动派生：per-pid 防空转状态（{pid: {tip, empty}}）+ 判据模板目录
     app.state.mission_derive: dict[str, dict[str, Any]] = {}
     # llm.error 事件节流记账（"{pid}:{错误文案}" -> monotonic 时间，2026-09-18）
@@ -4401,6 +4476,11 @@ def create_app(
         sid: str
         owner: str = "human"
 
+    class MobileStateIn(BaseModel):
+        connected: bool
+        serial: str = ""
+        model: str = ""
+
     def _browser_inst(pid: str):
         """浏览器实例（缺 playwright → 503 结构化，不 500）。"""
         if not browser_available():
@@ -4414,6 +4494,22 @@ def create_app(
         msg = str(e)
         code = 409 if "上限" in msg else 422
         return HTTPException(code, msg)
+
+    @app.put("/api/projects/{pid}/mobile/state")
+    def update_mobile_state(pid: str, body: MobileStateIn):
+        """Accept a loopback desktop-shell device snapshot for this project."""
+        proj = _project(pid)
+        # 只认逆向轨：`Project.capabilities` 走 API 建项目时可能为空（轨默认方向
+        # 在 `directions_effective` 里补），拿 capabilities 判会把合法项目挡在
+        # 门外——track 才是「这台设备属于哪条工作台」的唯一稳定判据。
+        if proj.track != "research":
+            raise HTTPException(404, "Android 设备状态仅适用于逆向项目")
+        from core.chat.mobile import update_mobile_state as record_mobile_state
+        try:
+            return record_mobile_state(pid, connected=body.connected,
+                                       serial=body.serial, model=body.model)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.get("/api/browser/status")
     def browser_status():
@@ -8165,17 +8261,76 @@ def create_app(
         except ProviderError:
             default = None
         return {"providers": llm_store.masked(), "default": default,
-                "default_provider": llm_store.default_provider_name()}
+                "default_provider": llm_store.default_provider_name(),
+                "system_delivery_default": llm_store.delivery_default(),
+                "delivery_summary": _delivery_summary(llm_store)}
 
     @app.put("/api/llm/providers")
     def save_llm_providers(body: ProvidersIn):
         llm_store: ProviderStore = app.state.llm_store
         try:
             llm_store.save([m.model_dump() for m in body.providers],
-                           default_provider=body.default_provider)
+                           default_provider=body.default_provider,
+                           system_delivery_default=body.system_delivery_default)
         except ProviderError as e:
             raise HTTPException(422, str(e))
-        return list_llm_providers()
+        # system 送达自检（system-delivery，2026-10-28）：新加的供应商默认 "auto"，
+        # 保存时替用户探一次「这个网关到底收不收 system/instructions」并落库判定。
+        # **放在保存之后**：探测失败绝不能让保存失败（用户改配置的权利优先）。
+        checks = _probe_delivery_after_save(llm_store)
+        out = list_llm_providers()
+        out["delivery_checks"] = checks
+        return out
+
+    def _delivery_summary(llm_store: ProviderStore) -> list[dict]:
+        """每个启用供应商「实际怎么发 system」的只读摘要（设置页角标用）。
+
+        只读落库判定、不发请求：判定过期（指纹变了）也会明确标 stale，
+        免得用户看见一个旧的"原生字段"以为万事大吉。
+        """
+        from core.llm import system_delivery as delivery
+        out: list[dict] = []
+        for p in llm_store.load():
+            if not p.get("enabled", True):
+                continue
+            fp = delivery.fingerprint(p)
+            verdict = str(p.get("system_delivery_verdict") or "").strip().lower()
+            out.append({
+                "name": p.get("name"),
+                "mode": str(p.get("system_delivery") or "auto"),
+                "resolved": llm_store.resolve_delivery(p),
+                "verdict": verdict or None,
+                "stale": bool(verdict) and p.get("system_delivery_verdict_for") != fp,
+                "checked_at": p.get("system_delivery_checked_at") or None,
+            })
+        return out
+
+    def _probe_delivery_after_save(llm_store: ProviderStore) -> list[dict]:
+        """对「auto 且无同指纹判定」的供应商跑送达探测 → 落库 → 返回明细。
+
+        预算：逐个串行、单个 8s、整批最多 3 家 / 24s。保存是人在等的动作，
+        宁可少探几家（其余等下次保存/诊断页），也不能把这一下拖成半分钟。
+        `app.state.delivery_probe=False`（测试默认）时整段短路，保证不触网。
+        """
+        if not getattr(app.state, "delivery_probe", True):
+            return []
+        from core.llm import system_delivery as delivery
+        checks: list[dict] = []
+        budget = time.monotonic() + 24.0
+        for p in llm_store.load():
+            if len(checks) >= 3 or time.monotonic() > budget:
+                break
+            try:
+                if not llm_store.needs_delivery_probe(p):
+                    continue
+                r = delivery.check_provider(llm_store, str(p.get("name") or ""),
+                                            timeout=8.0)
+            except Exception as e:  # noqa: BLE001 —— 自检是附加项，不阻断保存
+                log.exception("system_delivery 自检失败 name=%s", p.get("name"))
+                r = {"name": str(p.get("name") or ""), "verdict": "error",
+                     "detail": str(e)[:200], "elapsed_ms": 0}
+            checks.append(r)
+        return checks
 
     @app.post("/api/llm/discover")
     def discover_llm_models(body: DiscoverIn):
@@ -12293,6 +12448,236 @@ def create_app(
     @app.get("/api/intel/learning/plans")
     def intel_learning_plans_ep():
         return {"plans": _intel().list_plans()}
+
+    # ---------- 阅读器（2026-10-27）：正文提取 + AI 侧栏 ----------
+    # 设计意图：点文章不再交给系统浏览器（那必然撞上广告/弹窗/登录墙），
+    # 而由平台自己把正文剥出来渲染，广告与弹窗在这种渲染方式下**根本不存在**。
+
+    def _intel_reader():
+        """阅读器依赖的注入点：测试可换成不触网的假 getter / renderer。"""
+        return (getattr(app.state, "intel_reader_fetch", None),
+                getattr(app.state, "intel_reader_render", None))
+
+    def _reader_payload(result: reader_mod.ReadResult) -> dict:
+        """阅读器响应统一出口：把正文配图换成走本平台代理的地址。
+
+        **为什么必须代理**（2026-10-27 实测）：媒体站的图片有防盗链，直连
+        `<img src>` 从 localhost 打开一律挂掉（先知社区的图返回 302 + 需要
+        Referer/Cookie，实测 naturalWidth=0，正文里 7 张图全是空的）。
+        由后端带 UA/Referer 取回再转给前端，既不依赖目标站的防盗链策略，
+        也不把用户的 IP 与页面来源暴露给图床。原文 URL 仍留在 `?url=` 参数里，
+        要复制原图链接不受影响。
+        """
+        data = result.to_dict()
+        data["markdown"] = proxy_reader_images(data.get("markdown") or "")
+        return data
+
+    @app.get("/api/intel/read")
+    def intel_read(url: str, refresh: bool = False):
+        """取文章正文。缓存优先；`refresh=true` 强制重抓。
+
+        返回 `cached` 让前端能区分「秒开」与「真去抓了」——抓取有 20~35 秒
+        的渲染兜底路径，没有这个标记用户会以为界面卡住了。
+
+        两条分支都要过 `proxy_reader_images`：正文图普遍有防盗链，直连
+        `<img src>` 从 localhost 打开必挂（实测先知社区 7 张图全 0 宽）。
+        """
+        target = reader_mod.normalize_url(url)
+        if not target:
+            raise HTTPException(422, "只支持 http/https 链接")
+        store = _intel()
+        if not refresh:
+            hit = store.get_read(target, max_age_s=READER_CACHE_TTL_S)
+            if hit is not None:
+                hit = dict(hit)
+                hit["markdown"] = proxy_reader_images(hit.get("markdown") or "")
+                return {**hit, "cached": True}
+        fetch, render = _intel_reader()
+        result = reader_mod.read_article(
+            target, fetch=fetch, render=render,
+            allow_render=getattr(app.state, "intel_reader_render_enabled", True))
+        store.save_read(result.to_dict())
+        return {**_reader_payload(result), "cached": False}
+
+    @app.post("/api/intel/read/refresh")
+    def intel_read_refresh(body: dict | None = None):
+        """强制重抓（失败后重试用）。与 GET+refresh 等价，单独给前端按钮用。"""
+        target = reader_mod.normalize_url(str((body or {}).get("url") or ""))
+        if not target:
+            raise HTTPException(422, "只支持 http/https 链接")
+        fetch, render = _intel_reader()
+        result = reader_mod.read_article(
+            target, fetch=fetch, render=render,
+            allow_render=getattr(app.state, "intel_reader_render_enabled", True))
+        _intel().save_read(result.to_dict())
+        return {**_reader_payload(result), "cached": False}
+
+    @app.get("/api/intel/read/image")
+    def intel_read_image(url: str):
+        """正文配图代理：带 UA/Referer 取回图片字节流。
+
+        只放行 http/https，**且目标必须是公网主机**（`is_public_host`：防这个
+        端点被当成内网探测器），限制体积与类型（只回 `image/*`）。
+        跟随重定向——媒体站基本都把图片 302 到对象存储。
+        """
+        target = reader_mod.normalize_url(url)
+        if not target:
+            raise HTTPException(422, "只支持 http/https 链接")
+        if not reader_mod.is_public_host(target):
+            raise HTTPException(403, "不允许访问内网/本机地址")
+        parts = urllib.parse.urlsplit(target)
+        try:
+            req = urllib.request.Request(target, headers={
+                "User-Agent": reader_mod.UA_DESKTOP,
+                "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                # 防盗链普遍校验 Referer：用它自己的站点根做来源最稳
+                "Referer": f"{parts.scheme}://{parts.netloc}/",
+            })
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                ctype = (resp.headers.get_content_type() or "").lower()
+                if not ctype.startswith("image/"):
+                    raise HTTPException(415, f"不是图片（{ctype or '未知类型'}）")
+                body = resp.read(READER_IMAGE_MAX_BYTES + 1)
+        except HTTPException:
+            raise
+        except Exception as e:                       # noqa: BLE001 —— 图片挂了不该 500
+            raise HTTPException(502, f"图片获取失败：{type(e).__name__}") from e
+        if len(body) > READER_IMAGE_MAX_BYTES:
+            raise HTTPException(413, "图片过大")
+        return Response(content=body, media_type=ctype, headers={
+            "Cache-Control": "public, max-age=86400",
+            # 图床内容不可信：禁掉嗅探与脚本，避免 SVG 之类在本站源下被执行
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        })
+
+    def _intel_chat_llm():
+        """阅读器问答用的模型：优先 executor 角色（对话质量要够），
+        缺配置时退 classifier，最终 None → 端点回可读错误而不是 503。"""
+        if getattr(app.state, "intel_reader_llm", None) is not None:
+            return app.state.intel_reader_llm
+        try:
+            router = ModelRouter()
+            store: ProviderStore = app.state.llm_store
+            for role in ("executor", "classifier"):
+                try:
+                    target = router.target_for(role)
+                    return store.build(*target) if target else store.build()
+                except Exception:  # noqa: BLE001 —— 换下一个角色试
+                    continue
+            return store.build()
+        except Exception:  # noqa: BLE001 —— 无 key/无供应商
+            return None
+
+    @app.post("/api/intel/read/ask")
+    async def intel_read_ask(request: Request, body: dict):
+        """阅读器 AI 问答（SSE 流式）。
+
+        body: {url, question, selection?, selection_action?, history?, text?}
+        - `text` 由前端带上当前正文，避免后端为一次提问再抓一遍页面
+          （抓取要 20 秒以上，提问等不起）；后端仍会在缺失时按 url 取缓存。
+        """
+        data = body or {}
+        question = str(data.get("question") or "").strip()[:4000]
+        selection = str(data.get("selection") or "").strip()[:reader_ai_mod.MAX_SELECTION]
+        action = str(data.get("selection_action") or "").strip()
+        if action and not question:
+            question = reader_ai_mod.selection_action_prompt(action)
+        if not question and not selection:
+            raise HTTPException(422, "问题不能为空")
+
+        article_text = str(data.get("text") or "").strip()
+        title = str(data.get("title") or "").strip()
+        if not article_text:
+            # 前端没带正文 → 退回缓存（绝不在这个路径里现抓：用户已经点过阅读，
+            # 正文必然刚取过，缓存是热的；冷缓存说明客户端状态异常）
+            target = reader_mod.normalize_url(str(data.get("url") or ""))
+            hit = _intel().get_read(target) if target else None
+            if hit is not None:
+                article_text = str(hit.get("text") or "")
+                title = title or str(hit.get("title") or "")
+        article = reader_ai_mod.ArticleContext(
+            title=title, url=str(data.get("url") or ""),
+            site=str(data.get("site") or ""), published=str(data.get("published") or ""),
+            text=article_text)
+        history = data.get("history") if isinstance(data.get("history"), list) else []
+        messages = reader_ai_mod.build_messages(
+            article, question, selection=selection, history=history)
+
+        llm = _intel_chat_llm()
+
+        async def generate():
+            if llm is None:
+                yield _sse({"type": "error",
+                            "message": "未配置可用的模型供应商，无法使用 AI 提问"})
+                yield _sse({"type": "done"})
+                return
+            queue: asyncio.Queue = asyncio.Queue()
+            loop = asyncio.get_running_loop()
+            cancelled = threading.Event()
+
+            def _emit(kind: str, payload: dict) -> None:
+                loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
+
+            def _worker() -> None:
+                try:
+                    resp = llm.chat(
+                        messages, system=reader_ai_mod.SYSTEM_PROMPT,
+                        max_tokens=4096, temperature=0.3,
+                        on_text=lambda chunk: _emit("delta", {"text": chunk}),
+                        should_cancel=lambda: cancelled.is_set() or loop.is_closed())
+                    full = getattr(resp, "text", "") or ""
+                    _emit("final", {"text": full,
+                                    "usage": _usage_dict(getattr(resp, "usage", None))})
+                except Exception as e:  # noqa: BLE001 —— 失败必须传回前端而不是静默断流
+                    _emit("error", {"message": f"{type(e).__name__}: {e}"})
+                finally:
+                    _emit("done", {})
+
+            threading.Thread(target=_worker, name="intel-read-ask", daemon=True).start()
+
+            # 流式增量与最终全文可能重复（有的供应商只回一次性全文、不回调
+            # on_text）；前端按 `type` 区分，此处原样转发两者。
+            streamed: list[str] = []
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancelled.set()
+                        break
+                    try:
+                        kind, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"      # 保活：长模型思考时防代理层掐连接
+                        continue
+                    if kind == "delta":
+                        streamed.append(str(payload.get("text") or ""))
+                        yield _sse({"type": "delta", "text": payload.get("text") or ""})
+                    elif kind == "final":
+                        text = str(payload.get("text") or "")
+                        if not streamed and text:
+                            # 供应商不支持逐字增量 → 一次性补发，前端体验一致
+                            yield _sse({"type": "delta", "text": text})
+                        yield _sse({"type": "final", "text": text,
+                                    "usage": payload.get("usage")})
+                    elif kind == "error":
+                        yield _sse({"type": "error", "message": payload.get("message")})
+                    elif kind == "done":
+                        yield _sse({"type": "done"})
+                        break
+            finally:
+                cancelled.set()
+
+        return StreamingResponse(generate(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "Connection": "keep-alive",
+                                          "X-Accel-Buffering": "no"})
+
+    @app.get("/api/intel/read/actions")
+    def intel_read_actions():
+        """划线浮动菜单的固定动作（前端按钮与 prompt 单一来源）。"""
+        return {"actions": [{"key": k, "label": v[0], "prompt": v[1]}
+                            for k, v in reader_ai_mod.SELECTION_ACTIONS.items()]}
 
     # ---------- Job 轮询 ----------
 

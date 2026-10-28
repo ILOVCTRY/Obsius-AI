@@ -21,6 +21,11 @@ browser = ["playwright>=1.45"]
 # ddgs 免 Key 直连 DuckDuckGo 备用后端。缺失时 web_search 仅 SearXNG 可用/或回填
 # 安装指引，import 不炸、绝不 500。
 websearch = ["ddgs>=9.0"]
+# 阅读器正文提取（core/intel/reader.py）：trafilatura 在多个开源正文提取评测
+# （ScrapingHub article-extraction benchmark / Bevendorff 2023 ROUGE-LSum）里是
+# 最佳单工具，自带 jusText 与 readability-lxml 作 fallback。缺失时 reader 降级为
+# 标签剥离（质量差但绝不 500）。JS 渲染兜底复用上面的 playwright（browser extra）。
+reader = ["trafilatura>=1.8"]
 # 桌面窗口壳（desktop-app-shell，DESIGN.md §1）：serve.py --window 的 pywebview 依赖，
 # 仅 --window 分支 import；未安装时回退无窗模式（打印安装指引）
 window = ["pywebview>=5.0"]

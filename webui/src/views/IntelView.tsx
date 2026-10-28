@@ -10,6 +10,7 @@ import { MarkdownView } from "@/components/settings/MarkdownView"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { fmtDateTimeMin } from "@/lib/datetime"
 import { cn } from "@/lib/utils"
+import { ReaderView } from "@/views/intel/ReaderView"
 
 // 情报面板（E9/E10，DESIGN.md §16.4/§16.3）：全局模块，与项目无关。
 // 三 tab = 简报（每日中文简报 + 归档）/ 文章（高分文章池）/ 学习（三来源档案 + 当周周计划）。
@@ -36,9 +37,10 @@ async function fetchOnce(): Promise<boolean> {
   finally { inflightFetch = null }
 }
 
-function ArticleRow({ a, onToggle }: {
+function ArticleRow({ a, onToggle, onRead }: {
   a: IntelArticle
   onToggle: (id: string, patch: { read?: boolean; starred?: boolean }) => void
+  onRead: (article: IntelArticle) => void
 }) {
   let hot = false
   try { hot = !!JSON.parse(a.score_detail || "{}").hot } catch { /* 坏 JSON 不显热点 */ }
@@ -64,8 +66,14 @@ function ArticleRow({ a, onToggle }: {
           {a.read ? "↩" : "✓"}
         </button>
       </div>
-      <a href={a.url} target="_blank" rel="noreferrer"
-         className="mt-1 block font-medium hover:text-primary" onClick={() => !a.read && onToggle(a.id, { read: true })}>
+      {/* 改为在内置阅读器打开（阅读器模块）：直接跳系统浏览器必然撞广告/弹窗/登录墙。
+          href 保留真实 URL，中键/右键「新标签打开」仍然可用。 */}
+      <a href={a.url} onClick={(event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return
+          event.preventDefault()
+          onRead(a)
+        }}
+         className="mt-1 block font-medium hover:text-primary">
         {a.title}
       </a>
       {a.summary && <p className="mt-0.5 line-clamp-2 text-[10px] text-muted-foreground">{a.summary}</p>}
@@ -101,6 +109,23 @@ export function IntelView() {
   const [planWeek, setPlanWeek] = useState<string>("")
   const [planBusy, setPlanBusy] = useState(false)
   const [copied, setCopied] = useState(false)
+  // 阅读器（阅读器模块）：非空时整页切成阅读器视图。存 url+title 而非整条
+  // article，是因为检索结果（IntelArticle 子集）与文章池的字段不完全一致。
+  const [reading, setReading] = useState<{ url: string; title: string } | null>(null)
+
+  const openReader = useCallback((article: { url: string; title?: string }) => {
+    setReading({ url: article.url, title: article.title ?? "" })
+    // 打开即标已读：标记失败不影响阅读（这是体验细节，不是正确性）
+    const id = (article as IntelArticle).id
+    if (id) api.intelMarkArticle(id, { read: true }).catch(() => {})
+  }, [])
+
+  // 系统浏览器出口：桌面壳有原生通道才用，纯浏览器环境回落到新标签页。
+  const openExternal = useCallback((target: string) => {
+    const nativeOpen = window.desktopBrowser?.openExternal
+    if (nativeOpen) { void nativeOpen(target).catch(() => {}) ; return }
+    window.open(target, "_blank", "noopener,noreferrer")
+  }, [])
 
   // 把「为什么结果少」讲清楚：引擎被限流/部分不可用、以及丢弃了多少垃圾页。
   // 不给解释的话，用户只会看到数量变少却不知道是代码问题还是外部限流。
@@ -269,37 +294,32 @@ export function IntelView() {
   }
 
   const openSearchResult = async (event: MouseEvent<HTMLAnchorElement>, article: IntelArticle) => {
-    if (event.button !== 0 && event.button !== 1) return
-    let source: URL
-    try { source = new URL(article.url) } catch { return }
-    if (source.hostname !== "news.google.com" || !/^\/(?:rss\/)?articles\/[A-Za-z0-9_-]+\/?$/.test(source.pathname)) return
+    if (event.button !== 0) return
+    // 带修饰键 → 尊重浏览器的「新标签打开」默认行为
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     setSearchError("")
-    // 桌面壳的 setWindowOpenHandler 对任何 window.open 一律 deny（返回 null），
-    // 所以不能靠「先开空白页再改 location」承接异步解析——那会被误报成弹窗拦截。
-    // 有原生通道就先解析、再交系统浏览器；纯浏览器环境才回落到新标签页。
-    const nativeOpen = window.desktopBrowser?.openExternal
-    const target = nativeOpen ? null : window.open("about:blank", "_blank")
-    if (!nativeOpen && !target) {
-      setSearchError("浏览器阻止了新窗口，请允许本站弹出窗口后重试")
+    let source: URL
+    try { source = new URL(article.url) } catch {
+      setSearchError("链接格式无效")
       return
     }
-    if (target) target.opener = null
+    // Google News 中转链接本身在浏览器里打不开（实测显示「无效重定向」），
+    // 必须先解析成发布方真实地址，再进阅读器。
+    const isGoogleRelay = source.hostname === "news.google.com" &&
+      /^\/(?:rss\/)?articles\/[A-Za-z0-9_-]+\/?$/.test(source.pathname)
+    if (!isGoogleRelay) {
+      openReader(article)
+      return
+    }
     try {
       const result = await api.intelResolveNewsUrl(article.url)
       const resolved = new URL(result.url)
       if (!["http:", "https:"].includes(resolved.protocol) || resolved.hostname === "news.google.com") {
         throw new Error("Google News 未返回有效的来源文章链接")
       }
-      if (nativeOpen) {
-        const opened = await nativeOpen(resolved.toString())
-        if (!opened) throw new Error("系统浏览器未能打开该地址")
-      } else {
-        target!.location.replace(resolved.toString())
-      }
+      openReader({ url: resolved.toString(), title: article.title })
     } catch (error) {
-      target?.close()
-      // Google 中转链接在浏览器里本身也打不开（实测显示「无效重定向」），
       // 解析被限流时唯一可靠的出口是 RSS 给出的发布方站点。
       const site = article.source_site?.trim()
       let hint = ""
@@ -337,6 +357,24 @@ export function IntelView() {
     navigator.clipboard.writeText(plan.content)
       .then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500) })
       .catch(() => {})
+  }
+
+  // 阅读器占满整个情报页（它是沉浸式视图，和 tab 布局不共存）。提前 return
+  // 而不是条件渲染在 Tabs 里，避免切回列表时 Tabs 状态被重建。
+  // `reader-shell` 是玻璃模式「只画一层底色」的承载层（2026-10-28 第四轮反馈）：
+  // 阅读器原本有三条各自画半透明底的横带 —— 上方 36px 拖动区透出 `.app-shell`
+  // 的 --background(@0.38)、顶栏(@0.94，上一轮单独加浓反而压出一条暗带)、
+  // 面板 bg-(--surface-0)(@0.40) —— 壁纸亮部一压就成「三条杠」。
+  // 现改为：底色只画在这一层（它的 pt-9 已让出拖动条那 36px，背景会铺进 padding），
+  // 面板与顶栏全透明。规则只挂 [data-glass="1"]，实色模式零变化。
+  if (reading) {
+    return (
+      <div className="reader-shell flex h-full min-h-0 flex-col pt-9">
+        <ReaderView url={reading.url} title={reading.title}
+                    onClose={() => { setReading(null); loadArticles(); loadOverview() }}
+                    onOpenExternal={openExternal} />
+      </div>
+    )
   }
 
   return (
@@ -399,7 +437,7 @@ export function IntelView() {
             {articles.length === 0 && (
               <p className="p-2 text-xs text-muted-foreground">无匹配内容——点「刷新」抓取或调整筛选</p>
             )}
-            {articles.map((a) => <ArticleRow key={a.id} a={a} onToggle={toggle} />)}
+            {articles.map((a) => <ArticleRow key={a.id} a={a} onToggle={toggle} onRead={openReader} />)}
           </div>
         </TabsContent>
         <TabsContent value="search" className="min-h-0 flex-1 overflow-y-auto p-3">

@@ -16,6 +16,16 @@ config/providers.json：
                                input_image）；未声明或 false → view_image 只回文本
                                摘要 + OCR 引导。**必须显式声明**——往不支持的网关
                                塞图片块会被 400 打死整轮，宁缺勿炸。
+- "system_delivery": "auto"      system 送达方式（2026-10-28，system-delivery）：
+                               "field"=原生 system/instructions（最优）；
+                               "inline"=前置于首条 user 内容（= 旧 "system_in_user"）；
+                               "auto"=**默认**，读落库判定，没有就按 inline（安全侧）。
+                               顶层 "system_delivery_default" 改全局缺省。
+                               动机：中转网关会按 UA 静默丢 instructions，而本地快照/
+                               请求体全显示"已注入"——新加供应商默认踩坑。
+- "system_delivery_verdict"     服务端写入的判定（field/inline/unknown），
+  "system_delivery_verdict_for" 连同指纹（base_url|format|model）与
+  "system_delivery_checked_at"  判定时间；指纹变了即视为过期重探。**勿手改**。
 
 约定：
 - models[] 有序，**第一个 = 该供应商默认模型**；全局默认 = 第一个启用供应商的第一个模型。
@@ -38,6 +48,7 @@ from urllib.parse import urlsplit
 from core.llm.anthropic_compat import AnthropicCompatProvider, CLIENT_USER_AGENT
 from core.llm.effort import GEARS as EFFORT_GEARS
 from core.llm.openai_compat import CHAT_COMPLETIONS, RESPONSES, OpenAICompatProvider
+from core.llm import system_delivery as delivery
 from core.llm.ark import resolve_api_key
 
 log = logging.getLogger(__name__)
@@ -144,11 +155,88 @@ class ProviderStore:
         """已设置的默认供应商名（UI 下拉用）；未设置返回 None。"""
         return self._read_default_provider()
 
+    def delivery_default(self) -> str:
+        """顶层 `system_delivery_default`（全局缺省送达方式）；未设置 → "auto"。
+
+        与 default_provider 同层：改一次对**所有没显式声明的供应商**生效，
+        新加的供应商天然继承——这就是「一劳永逸」的落点。
+        """
+        if not self.path.is_file():
+            return delivery.DEFAULT_MODE
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return delivery.DEFAULT_MODE
+        v = str(data.get("system_delivery_default") or "").strip().lower()
+        return v if v in delivery.MODES else delivery.DEFAULT_MODE
+
+    def resolve_delivery(self, p: dict[str, Any]) -> str:
+        """该供应商实际怎么发 system → "field" | "inline"（永不为 auto）。"""
+        return delivery.resolve_mode(p, self.delivery_default())
+
+    def needs_delivery_probe(self, p: dict[str, Any]) -> bool:
+        """该供应商现在要不要跑一次送达探测（→ 保存供应商时调用）。
+
+        只在「auto 且没有同指纹判定」时为真。显式 field/inline 是用户的决定，
+        不去打扰；unknown 也是**已探过的结论**（网关当时不通），重探留给人工
+        （诊断页红线自检 / 重新保存前改指纹），否则每次保存都白等超时。
+        """
+        mode = str(p.get("system_delivery") or "").strip().lower()
+        if mode not in delivery.MODES:
+            if p.get("system_in_user") is not None:
+                return False        # 历史显式开关 → 用户已表态
+            mode = self.delivery_default()
+        if mode != "auto":
+            return False
+        verdict = str(p.get("system_delivery_verdict") or "").strip().lower()
+        if verdict not in delivery.VERDICTS:
+            return True
+        return p.get("system_delivery_verdict_for") != delivery.fingerprint(p)
+
+    def record_verdicts(self, verdicts: dict[str, str]) -> int:
+        """把探测判定写回 providers.json（服务端写入）。返回写入条数。
+
+        **必须绕过 `save()`**：那是 UI 的整表 PUT 语义（带 key 掩码、默认供应商
+        校验），拿它写两个附加字段容易把用户刚编辑的内容覆盖掉。这里只做
+        "读原文 → 改指定供应商的三个字段 → 备份 → 写回"，其余字节原样保留。
+        """
+        if not verdicts or not self.path.is_file():
+            return 0
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.exception("system_delivery 判定写入：配置读取失败")
+            return 0
+        items = data.get("providers") or []
+        written = 0
+        for p in items:
+            name = str(p.get("name") or "")
+            verdict = str(verdicts.get(name) or "").strip().lower()
+            if verdict not in delivery.VERDICTS:
+                continue
+            p["system_delivery_verdict"] = verdict
+            p["system_delivery_verdict_for"] = delivery.fingerprint(p)
+            p["system_delivery_checked_at"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            written += 1
+        if not written:
+            return 0
+        try:
+            self._backup_before_write()
+            self.path.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            log.exception("system_delivery 判定写入失败")
+            return 0
+        return written
+
     def save(self, providers: list[dict[str, Any]],
-             default_provider: str | None = None) -> list[dict[str, Any]]:
+             default_provider: str | None = None,
+             system_delivery_default: str | None = None) -> list[dict[str, Any]]:
         """整表保存（PUT 语义）。api_key 空串=沿用库中同名供应商原 key。
         default_provider 给定时必须命中提交清单中的**启用**供应商（否则 ProviderError）；
-        缺省沿用已存设置。返回落库后的明文表。"""
+        缺省沿用已存设置。`system_delivery_default` 给定时写顶层全局送达方式
+        （auto/field/inline，非法值忽略）。返回落库后的明文表。"""
         normalized = [self._validate(p) for p in providers]
         if not any(p["enabled"] for p in normalized):
             raise ProviderError("至少保留一个启用供应商，否则 Agent 无模型可用")
@@ -162,12 +250,37 @@ class ProviderStore:
         for p in normalized:
             if not p.get("api_key") and p["name"] in old:
                 p["api_key"] = old[p["name"]].get("api_key", "")
+            # 判定回填（system-delivery）：UI 不暴露这三个字段，客户端也不会带；
+            # 只要指纹（base_url|format|model）没变就当同一通道，沿用旧判定。
+            # 指纹变了就**不**回填 —— 换通道后旧结论可能正好相反。
+            prev = old.get(p["name"])
+            if prev and delivery.fingerprint(prev) == delivery.fingerprint(p):
+                for k in ("system_delivery_verdict", "system_delivery_verdict_for",
+                          "system_delivery_checked_at"):
+                    if prev.get(k):
+                        p.setdefault(k, prev[k])
         if default_provider is None:
             default_provider = self._read_default_provider()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload: dict[str, Any] = {"providers": normalized}
+        # 顶层**附加键**原样保留（system_delivery_default 等）：save() 是 UI 的整表
+        # 保存，只认 providers/default_provider，顺手把别的顶层键写成默认值就等于
+        # 「保存一次即抹掉全局开关」——thinking/system_in_user 都栽过同一坑。
+        extra: dict[str, Any] = {}
+        if self.path.is_file():
+            try:
+                prev_data = json.loads(self.path.read_text(encoding="utf-8"))
+                extra = {k: v for k, v in prev_data.items()
+                         if k not in ("providers", "default_provider")}
+            except (OSError, ValueError):
+                extra = {}
+        payload: dict[str, Any] = dict(extra)
+        payload["providers"] = normalized
         if default_provider:
             payload["default_provider"] = default_provider
+        # 全局送达方式：显式给了才改（None=沿用原值），非法值忽略而不是打回 422
+        sd_default = str(system_delivery_default or "").strip().lower()
+        if sd_default in delivery.MODES:
+            payload["system_delivery_default"] = sd_default
         self._backup_before_write()
         self.path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -285,6 +398,22 @@ class ProviderStore:
         siu = p.get("system_in_user")
         if siu is not None:
             out["system_in_user"] = bool(siu)
+        # system 送达方式（2026-10-28，system-delivery）：三档，非法值静默丢弃
+        # （回落 auto/全局缺省），不让一个拼错的值把整份供应商配置打回 422。
+        sd = str(p.get("system_delivery") or "").strip().lower()
+        if sd in delivery.MODES:
+            out["system_delivery"] = sd
+        # 判定三元组：**服务端写入**，但必须原样留存——否则 UI 保存一次就把判定
+        # 抹掉，下次要重探（与 thinking/system_in_user 同一坑，别再踩）。
+        verdict = str(p.get("system_delivery_verdict") or "").strip().lower()
+        if verdict in delivery.VERDICTS:
+            out["system_delivery_verdict"] = verdict
+            fp = str(p.get("system_delivery_verdict_for") or "")
+            if fp:
+                out["system_delivery_verdict_for"] = fp
+            at = str(p.get("system_delivery_checked_at") or "")
+            if at:
+                out["system_delivery_checked_at"] = at
         # 视觉能力（vision 通道，2026-10-19）：同 thinking/system_in_user——显式才
         # 落字段，否则设置页保存一次即被白名单抹掉（这两个字段都栽过同一坑）。
         # True → view_image 出图；未声明/False → 只回文本 + OCR 引导（宁缺勿炸：
@@ -425,10 +554,13 @@ class ProviderStore:
             kwargs["timeout"] = float(timeout)
         if p.get("format", DEFAULT_FORMAT) == ANTHROPIC_MESSAGES:
             return AnthropicCompatProvider(**kwargs)
-        # system_in_user：该网关吞 system 时的兼容通道（详见 openai_compat 常量段）。
-        # anthropic 路径不走此开关（Anthropic 协议的 system 是顶层字段，另有降级先例）。
+        # system 送达方式（system-delivery，2026-10-28）：由 system_delivery 三档 →
+        # 具体开关；auto 的落库判定在这里生效，未判定按 inline（安全侧）。
+        # 历史 `system_in_user` 仍有效（等价 inline/field），由 resolve_mode 兼容。
+        # anthropic 路径不收此开关：该协议 system 是顶层字段，直连基本不丢。
         return OpenAICompatProvider(format=p.get("format", DEFAULT_FORMAT),
-                                    system_in_user=bool(p.get("system_in_user")),
+                                    system_in_user=(
+                                        self.resolve_delivery(p) == "inline"),
                                     **kwargs)
 
     # ---------- 发现 / 探活 ----------

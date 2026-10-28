@@ -2288,6 +2288,18 @@ class ChatTurn:
             log.exception("chat 工具面读取失败 thread=%s", self.thread_id)
             return True
 
+    def _mobile_context(self) -> str:
+        """Fresh read-only Android device state reported by the desktop shell."""
+        if getattr(self, "track", "") != "research":
+            return ""
+        try:
+            from core.chat.mobile import mobile_prompt_context
+            return mobile_prompt_context(getattr(self, "project_id", ""))
+        except Exception:  # noqa: BLE001 —— optional desktop state never blocks chat
+            log.exception("chat Android 状态读取失败 thread=%s",
+                          getattr(self, "thread_id", ""))
+            return ""
+
     def _challenge_context(self) -> str:
         """CTF 题目上下文（challenge-asset，2026-10-14）：把「本线程归属的题目」
         显式注入 system，并交代建题与归属纪律。非 CTF 轨返空串（不注入）。
@@ -4367,6 +4379,10 @@ class ChatTurn:
         vctx = self._vision_context()
         if vctx:
             parts.append(vctx)
+        # 桌面 Android 状态仅按项目注入、只读且短时有效。
+        mctx = self._mobile_context()
+        if mctx:
+            parts.append(mctx)
         # 技能清单**已前移到「工作方式」之前**（skill-first，2026-10-21），
         # 见 _skill_block()。这里不再追加。
         return "\n\n".join(parts)

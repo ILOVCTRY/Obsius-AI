@@ -10,6 +10,35 @@ summary: 按「哪些缓解开着」选提权原语：SMEP/SMAP 决定 ret2usr �
 **用法**：先读 QEMU 启动脚本，把开着的缓解列出来，再查下表决定**用哪个原语**。不要从第一条读到最后一条。
 拿到 bzImage + rootfs.cpio 之后先做 §0 侦察，侦察结论直接决定后面全部路线。
 
+## 0.0 容器里怎么把 VM 跑起来（pentest-box 0.3 起开箱可用）
+
+**真正的瓶颈不是「qemu 装没装」，是串口没人驱动。** agent 一次只发一条命令、没有
+交互终端；`-nographic` 下把命令直接 pipe 给 qemu，会在 guest shell 起来之前被
+16550 FIFO 吃掉（16 字节，且早于 `cttyhack`），表现为「有时执行、有时什么都没发生」。
+
+```bash
+kctf vmlinux ./bzImage -o vmlinux --symbolize   # 还原 vmlinux（带符号）
+kctf unpack ./rootfs.cpio.gz ./rootfs           # 要改 init / 塞 exploit 就解开
+kctf pack   ./rootfs ./rootfs2.cpio.gz          # 重打（保留设备节点，不会把自己打进去）
+kctf run -k ./bzImage -r ./rootfs2.cpio.gz --cmd 'id; /exp'   # 无人值守跑一遍
+```
+
+`--cmd` 是**自校正握手**（发探针 → 等回显 → 再发真命令），不靠 `sleep` 猜时间。
+要真交互就用 pwntools `process()` 驱动 `kctf run --print` 打印出来的命令行。
+
+| 想要 | 参数 |
+|---|---|
+| 硬件加速（起 VM 快 5~20×） | `--kvm`；容器没有 `/dev/kvm` 时自动回落 TCG 并提示 |
+| 复刻题目缓解 | `--append "..."`（原样覆盖缺省）／`--cpu kvm64,+smep,+smap`／`--kaslr` |
+| 只要命令行自己改 | `--print` |
+| 后台起 + gdb 连 | `--gdb --stop --bg`，再 `gdb ./vmlinux -ex 'target remote :1234'` |
+
+缺省走 **TCG**（`-cpu max`）而不是 KVM：题目自带的 boot.sh 一般不开 KVM，本地与
+远端 CPU 特性不一致时最难察觉。缺省 `nokaslr` 只为调试；打点时记得 `--kaslr`。
+
+`/opt/kernel-pwn/lab/` 有一份**能真启动**的 Debian 6.1 靶（默认开 KASLR/SMEP/SMAP/
+KPTI，附 System.map）。新题跑不起来时先跑它 —— 能区分「环境坏了」和「题目没配对」。
+
 ## 0. 三十秒侦察（决定全部后续路线）
 
 ### 0.1 读启动脚本
@@ -40,10 +69,15 @@ qemu-system-x86_64 -kernel ./bzImage -initrd ./rootfs.cpio \
 ### 0.2 提取 vmlinux 与 gadget
 
 ```bash
-# extract-vmlinux 在 Linux 源码 scripts/ 下
-./extract-vmlinux ./bzImage > vmlinux
-ropr --no-uniq -R "^pop rdi; ret;|^mov rdi, rax|^swapgs|^iretq" ./vmlinux
-# ROPgadget 在内核这种大镜像上明显更慢，优先 ropr
+# 镜像里直接有 extract-vmlinux（不用去翻内核源码树）
+extract-vmlinux ./bzImage > vmlinux
+# 只给了 bzImage、没给 vmlinux 时，再从 kallsyms 还原一份**带符号**的
+kctf vmlinux ./bzImage -o vmlinux --symbolize
+
+# gadget 一遍导出再反复 grep。内核映像 30MB 起：rp++ 几秒，ROPgadget 要跑几分钟
+rp++ -f ./vmlinux --rop=6 --unique > /tmp/gadgets.txt
+grep -E "pop rdi ; ret" /tmp/gadgets.txt
+grep -E "swapgs|iretq" /tmp/gadgets.txt
 ```
 
 ### 0.3 配置项判据表

@@ -18,6 +18,12 @@ class ProbeResult:
     name: str
     available: bool
     detail: str = ""
+    # tool-path（2026-10-28）：binary 工具的可执行绝对路径。原先只有工具名进
+    # 能力清单，模型知道「有 adb」却不知道在哪，于是自己猜路径、猜错就卡住
+    # （实测：adb 明明在 PATH 里，模型仍在试 D:\platform-tools\adb.exe）。
+    # 只有 kind=binary 才填——python-tool/runtime 的路径对模型无意义，写进
+    # 提示只是噪声。
+    path: str = ""
 
 
 @dataclass
@@ -35,7 +41,9 @@ class CapabilityInventory:
             ok = [t for t in self.tools if t.available]
             miss = [t for t in self.tools if not t.available]
             if ok:
-                lines.append("- 可用工具: " + ", ".join(t.name for t in ok))
+                # 有 path 的（binary）带上绝对路径：模型不必猜，也不会猜错。
+                lines.append("- 可用工具: " + ", ".join(
+                    f"{t.name}({t.path})" if t.path else t.name for t in ok))
             if miss:
                 lines.append("- 缺失工具: " + ", ".join(f"{t.name}({t.detail})" for t in miss if t.detail))
         else:
@@ -103,7 +111,10 @@ class HostDetector:
             ProbeResult(
                 r["name"], r["status"] == "ready",
                 (f"{r['source']}: {r['path']}" if r["status"] == "ready"
-                 else (r["detail"] or "缺失")))
+                 else (r["detail"] or "缺失")),
+                # 只有 binary 给路径（见 ProbeResult.path 注释）。
+                str(r["path"] or "") if (r["status"] == "ready"
+                                         and r.get("kind") == "binary") else "")
             for r in rows
         ]
 

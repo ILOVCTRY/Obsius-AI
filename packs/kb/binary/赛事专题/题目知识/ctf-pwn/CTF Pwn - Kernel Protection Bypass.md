@@ -57,9 +57,10 @@ FGKASLR (Function Granular KASLR) randomizes individual functions, but the early
 **Method 1: Use only unaffected `.text` gadgets**
 
 ```bash
-# Find gadgets only in the non-randomized range
-ropr --no-uniq -R "^pop rdi; ret;|^swapgs" ./vmlinux | \
-    awk -F: '{if (strtonum("0x"$1) < 0xffffffff81400dc6) print}'
+# rp++ prints virtual addresses (vmlinux base 0xffffffff81000000), so address filtering works directly
+rp++ -f ./vmlinux --rop=6 --unique | \
+    awk -F: '{if (strtonum("0x"$1) < 0xffffffff81400dc6) print}' | \
+    grep -E "pop rdi ; ret|swapgs"
 ```
 
 `swapgs_restore_regs_and_return_to_usermode` is located in the unaffected `.text` section and can be used with only the KASLR base offset.

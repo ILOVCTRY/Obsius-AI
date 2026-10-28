@@ -1,5 +1,5 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, Menu, session, shell, nativeTheme, dialog } = require("electron")
-const { spawn } = require("child_process")
+const { app, BrowserWindow, WebContentsView, ipcMain, Menu, session, shell, nativeTheme, dialog, nativeImage } = require("electron")
+const { spawn, execFile } = require("child_process")
 const path = require("path")
 const fs = require("fs")
 
@@ -9,6 +9,8 @@ const CDP_PORT = Number(process.env.CS_ELECTRON_CDP_PORT || 9222)
 const API_BASE = `http://127.0.0.1:${API_PORT}`
 const UI_URL = process.env.CS_UI_URL || `${API_BASE}/`
 const tabs = new Map()
+const mobileSessions = new Map()
+let mobileHeartbeat = null
 let mainWindow = null
 let pythonProcess = null
 let pythonOwner = false
@@ -365,6 +367,428 @@ async function closeTab(id) {
 
 function getTab(id) { return tabs.get(id) }
 
+// Mobile operations stay in the trusted desktop main process. The renderer only
+// receives structured device metadata, screenshots, and bounded touch actions.
+const ADB = process.env.CS_ADB_PATH || path.join(process.env.ANDROID_HOME || "D:\\AndroidSdk", "platform-tools", "adb.exe")
+const ADB_TIMEOUT_MS = 10000
+const MOBILE_HEARTBEAT_MS = 5000
+const MOBILE_STATE_TTL_MS = 15000
+
+function runAdb(args, { timeout = ADB_TIMEOUT_MS, encoding = "utf8" } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(ADB, args, { windowsHide: true, timeout, encoding, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        const detail = String(stderr || error.message || "ADB 命令失败").trim()
+        reject(new Error(detail.slice(0, 600)))
+        return
+      }
+      resolve(stdout)
+    })
+  })
+}
+
+function mobileDeviceArg(serial) {
+  const value = String(serial || "").trim()
+  if (!value || value.length > 128 || /[\s\0]/.test(value)) throw new Error("设备序列号无效")
+  return value
+}
+
+function parseAdbDevices(output) {
+  return String(output || "").split(/\r?\n/).slice(1).flatMap((line) => {
+    const match = /^([^\s]+)\s+(device|unauthorized|offline)(?:\s+(.*))?$/.exec(line.trim())
+    if (!match) return []
+    const [, serial, status, details = ""] = match
+    const model = /(?:^|\s)model:([^\s]+)/.exec(details)?.[1]?.replace(/_/g, " ") || ""
+    return [{ serial, status, model }]
+  })
+}
+
+async function syncMobileState(projectId, state) {
+  const pid = String(projectId || "").trim()
+  if (!pid) return
+  try {
+    await fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/mobile/state`, {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify(state), signal: AbortSignal.timeout(3000),
+    })
+  } catch (error) { logLine(`Android 状态同步失败 pid=${pid} ${error}`) }
+}
+
+async function refreshMobileDevice(projectId, serial, { publish = true } = {}) {
+  const pid = String(projectId || "").trim()
+  const device = mobileSessions.get(pid)
+  if (!device || device.serial !== serial) return null
+  try {
+    const [stateOut, modelOut] = await Promise.all([
+      runAdb(["-s", serial, "get-state"], { timeout: 4000 }),
+      runAdb(["-s", serial, "shell", "getprop", "ro.product.model"], { timeout: 4000 }),
+    ])
+    if (String(stateOut).trim() !== "device") throw new Error("设备已离线或未授权")
+    device.connected = true
+    device.lastSeen = Date.now()
+    device.model = String(modelOut || device.model || "").trim().slice(0, 80)
+    if (publish) void syncMobileState(pid, { connected: true, serial, model: device.model })
+    return { projectId: pid, serial, model: device.model, connected: true }
+  } catch (error) {
+    device.connected = false
+    mobileSessions.delete(pid)
+    if (publish) void syncMobileState(pid, { connected: false })
+    mainWindow?.webContents.send("mobile:disconnected", { projectId: pid, serial, error: String(error.message || error) })
+    return null
+  }
+}
+
+async function discoverMobileDevices() {
+  const output = await runAdb(["devices", "-l"])
+  return parseAdbDevices(output)
+}
+
+async function connectMobileDevice(projectId, serial) {
+  const pid = String(projectId || "").trim()
+  const selected = mobileDeviceArg(serial)
+  if (!pid) throw new Error("缺少项目 ID")
+  const devices = await discoverMobileDevices()
+  const device = devices.find((item) => item.serial === selected)
+  if (!device || device.status !== "device") {
+    throw new Error(device?.status === "unauthorized" ? "设备未授权，请在手机上确认 USB 调试授权" : "所选设备不可用，请重新查询")
+  }
+  const session = { serial: selected, model: device.model, connected: true, lastSeen: Date.now() }
+  mobileSessions.set(pid, session)
+  try {
+    const current = await refreshMobileDevice(pid, selected, { publish: false })
+    if (!current) throw new Error("设备连接校验失败")
+    await syncMobileState(pid, { connected: true, serial: selected, model: current.model })
+    return current
+  } catch (error) {
+    mobileSessions.delete(pid)
+    await syncMobileState(pid, { connected: false })
+    throw error
+  }
+}
+
+// 截图降采样（mobile-frame-budget，2026-10-28）：1080×2158 的 PNG 有 137KB，
+// base64 后 182KB 要过 IPC、再被渲染进程按全尺寸解码。实测同一帧：
+//   PNG 1080      136860 B  base64 182480 B  解码 7ms
+//   JPEG 540/q70   29984 B  base64  39978 B  解码 2ms
+// 载荷降到 1/4.5、解码降到 1/3，而控制面板里 540 宽视觉上够用。
+// 用 Electron 内置 nativeImage，零新依赖；转换失败就原样回 PNG（功能不受影响）。
+const MOBILE_FRAME_WIDTH = Number(process.env.CS_MOBILE_FRAME_WIDTH || 540)
+const MOBILE_FRAME_QUALITY = Number(process.env.CS_MOBILE_FRAME_QUALITY || 70)
+
+function encodeMobileFrame(pngBuffer) {
+  const fallback = { data: Buffer.from(pngBuffer).toString("base64"), mimeType: "image/png" }
+  try {
+    const image = nativeImage.createFromBuffer(pngBuffer)
+    if (image.isEmpty()) return fallback
+    const size = image.getSize()
+    if (!size.width || !size.height) return fallback
+    const resized = size.width > MOBILE_FRAME_WIDTH
+      ? image.resize({ width: MOBILE_FRAME_WIDTH, quality: "good" })
+      : image
+    const jpeg = resized.toJPEG(MOBILE_FRAME_QUALITY)
+    if (!jpeg || !jpeg.length) return fallback
+    return { data: jpeg.toString("base64"), mimeType: "image/jpeg" }
+  } catch (error) {
+    logLine(`截图转码失败，回落 PNG: ${error}`)
+    return fallback
+  }
+}
+
+async function mobileScreenshot(projectId) {
+  const device = mobileSessions.get(String(projectId || ""))
+  if (!device?.connected || Date.now() - device.lastSeen > MOBILE_STATE_TTL_MS) throw new Error("设备连接已过期，请重新连接")
+  // 不再每次取帧都跑 refreshMobileDevice（mobile-frame-budget，2026-10-28）：
+  // 那是一次并发的 get-state + getprop，稳态也要 ~110ms，而 5s 心跳 + 15s TTL
+  // 已经覆盖了断连判定——重复检查只是给每帧白加延迟。截图自己失败时报的错
+  // 也比「健康检查失败」更准（原先两种错混在一条消息里）。
+  const data = await runAdb(["-s", device.serial, "exec-out", "screencap", "-p"], { timeout: 8000, encoding: "buffer" })
+  device.lastSeen = Date.now()
+  const frame = encodeMobileFrame(data)
+  return { ...frame, model: device.model }
+}
+
+async function mobileTouch(projectId, action) {
+  const device = mobileSessions.get(String(projectId || ""))
+  if (!device?.connected || Date.now() - device.lastSeen > MOBILE_STATE_TTL_MS) throw new Error("设备连接已过期，请重新连接")
+  // 同上：健康检查交给心跳，触控只做触控（省 ~110ms，点击响应更快）。
+  const int = (value, name) => {
+    const n = Number(value)
+    if (!Number.isInteger(n) || n < 0 || n > 10000) throw new Error(`${name} 坐标无效`)
+    return n
+  }
+  if (action?.type === "tap") {
+    await runAdb(["-s", device.serial, "shell", "input", "tap", String(int(action.x, "X")), String(int(action.y, "Y"))])
+  } else if (action?.type === "swipe") {
+    const x1 = int(action.x1, "起点 X"), y1 = int(action.y1, "起点 Y")
+    const x2 = int(action.x2, "终点 X"), y2 = int(action.y2, "终点 Y")
+    const duration = Math.max(80, Math.min(1500, Number(action.duration) || 300))
+    await runAdb(["-s", device.serial, "shell", "input", "swipe", String(x1), String(y1), String(x2), String(y2), String(duration)])
+  } else if (action?.type === "back") {
+    await runAdb(["-s", device.serial, "shell", "input", "keyevent", "4"])
+  } else if (action?.type === "home") {
+    await runAdb(["-s", device.serial, "shell", "input", "keyevent", "3"])
+  } else {
+    throw new Error("不支持的手机操作")
+  }
+  return { ok: true }
+}
+
+async function disconnectMobileDevice(projectId) {
+  const pid = String(projectId || "").trim()
+  stopMobileStream(pid)
+  const device = mobileSessions.get(pid)
+  mobileSessions.delete(pid)
+  await syncMobileState(pid, { connected: false })
+  return { disconnected: Boolean(device) }
+}
+
+// ---------------- 实时投屏（scrcpy-server，2026-10-28） ----------------
+//
+// 为什么不用 screencap 逐帧：实测 1080×2158 一次 456–549ms，吞吐硬顶 2.3fps。
+// 为什么不用 screenrecord：`--time-limit` 上限 180s，到点自退，循环重启每次约
+//   400ms 黑屏（实测逐帧亮度会掉到 0），调参无解。
+// scrcpy-server 实测：动态 25.9fps、连续 21.4s 共 423 帧**零黑帧**、无时间限制。
+//
+// 协议（3.3.4，实测确认，改动前务必重测）：
+//   dummy(1B) → device name(64B, NUL 补齐) → codec(4B)+width(4B)+height(4B)
+//   → 循环 { pts_flags(8B, big-endian) + size(4B) + payload(size) }
+//   pts_flags 高位是标志位：bit63=CONFIG(SPS/PPS)、bit62=KEY(关键帧)。
+//   注意 `max_size=1080` 是**按长边缩放**，1080×2158 会变成 544×1080 —— 坐标换算
+//   必须用流里的 width/height，不能用 `wm size`。
+const SCRCPY_SERVER_VERSION = "3.3.4"
+const SCRCPY_SERVER_JAR = path.join(ROOT, "tools", "android", "scrcpy-server")
+const SCRCPY_DEVICE_JAR = "/data/local/tmp/scrcpy-server.jar"
+const SCRCPY_PACKET_FLAG_CONFIG = 1n << 63n
+const SCRCPY_PACKET_FLAG_KEY = 1n << 62n
+// 单包上限：一帧 544×1080 的 H.264 关键帧实测 < 200KB，8MB 是「明显不对」的闸。
+// 没有这道闸时，一个错位的 size 字段会让缓冲区无限增长直到进程 OOM。
+const SCRCPY_MAX_PACKET_BYTES = 8 * 1024 * 1024
+const MOBILE_STREAM_MAX_FPS = Number(process.env.CS_MOBILE_MAX_FPS || 30)
+const MOBILE_STREAM_BITRATE = Number(process.env.CS_MOBILE_BITRATE || 8000000)
+
+const mobileStreams = new Map()
+
+function freeTcpPort() {
+  return new Promise((resolve, reject) => {
+    const server = require("net").createServer()
+    server.unref()
+    server.on("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address()
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+function readExact(socket, length) {
+  return new Promise((resolve, reject) => {
+    let buffer = Buffer.alloc(0)
+    const onData = (chunk) => {
+      buffer = Buffer.concat([buffer, chunk])
+      if (buffer.length >= length) {
+        cleanup()
+        // **不能 pause()**：后续的 readExact 依赖 socket 处于 flowing 模式，
+        // pause 之后 data 事件不再触发，下一个 readExact 会永久挂住（握手卡死）。
+        // 多读到的字节 unshift 回去，交给下一次读取。
+        if (buffer.length > length) socket.unshift(buffer.subarray(length))
+        resolve(buffer.subarray(0, length))
+      }
+    }
+    const onError = (error) => { cleanup(); reject(error) }
+    const onClose = () => { cleanup(); reject(new Error("视频流已关闭")) }
+    const cleanup = () => {
+      socket.off("data", onData)
+      socket.off("error", onError)
+      socket.off("close", onClose)
+    }
+    socket.on("data", onData)
+    socket.on("error", onError)
+    socket.on("close", onClose)
+  })
+}
+
+async function startMobileStream(projectId) {
+  const pid = String(projectId || "").trim()
+  const device = mobileSessions.get(pid)
+  if (!device?.connected) throw new Error("设备未连接")
+  if (mobileStreams.has(pid)) return mobileStreams.get(pid).info
+  if (!fs.existsSync(SCRCPY_SERVER_JAR)) throw new Error("缺少 scrcpy-server（tools/android/scrcpy-server）")
+
+  const serial = device.serial
+  await runAdb(["-s", serial, "push", SCRCPY_SERVER_JAR, SCRCPY_DEVICE_JAR], { timeout: 20000 })
+
+  const server = spawn(ADB, ["-s", serial, "shell",
+    `CLASSPATH=${SCRCPY_DEVICE_JAR} app_process / com.genymobile.scrcpy.Server ${SCRCPY_SERVER_VERSION}`,
+    `log_level=error max_size=1080 max_fps=${MOBILE_STREAM_MAX_FPS}`,
+    `video_bit_rate=${MOBILE_STREAM_BITRATE} tunnel_forward=true audio=false control=false`,
+  ], { windowsHide: true })
+  server.on("error", () => {})
+  // server 的输出只用于判启动失败；正常路径不解析它（协议走 socket）。
+  let serverLog = ""
+  server.stdout?.on("data", (d) => { serverLog = (serverLog + d).slice(-800) })
+  server.stderr?.on("data", (d) => { serverLog = (serverLog + d).slice(-800) })
+
+  const port = await freeTcpPort()
+  const forward = () => runAdb(["-s", serial, "forward", `tcp:${port}`, "localabstract:scrcpy"], { timeout: 8000 })
+  // server 起来要 ~400ms，forward 目标不存在会立刻失败，故重试。
+  let forwarded = false
+  for (let attempt = 0; attempt < 20 && !forwarded; attempt += 1) {
+    try {
+      await forward()
+      forwarded = true
+    } catch (error) {
+      if (server.exitCode !== null) throw new Error(`scrcpy-server 启动失败: ${serverLog.trim() || error.message}`)
+      await new Promise((r) => setTimeout(r, 150))
+    }
+  }
+  if (!forwarded) {
+    server.kill()
+    throw new Error(`scrcpy-server 端口转发失败: ${serverLog.trim()}`)
+  }
+
+  // 连 server 并完成握手，整段重试（mobile-stream-retry，2026-10-28）。
+  //
+  // 为什么整段重试而不是只重试 connect：`adb forward` 对**尚未 listen** 的
+  // abstract socket 也会成功（它只登记转发规则），所以 connect 也可能「成功」，
+  // 随后 server 才真正起来 —— 表现为连上后立刻 close（实测 "视频流已关闭"）。
+  // 判据是**握手完成**（读到 12 字节 codec 头），不是 connect 成功。
+  const HANDSHAKE_ATTEMPTS = 20
+  let socket = null
+  let deviceName = ""
+  let codec = ""
+  let width = 0
+  let height = 0
+  let lastError = null
+
+  for (let attempt = 0; attempt < HANDSHAKE_ATTEMPTS && !socket; attempt += 1) {
+    const conn = await new Promise((resolve) => {
+      const c = require("net").createConnection({ port, host: "127.0.0.1" })
+      let settled = false
+      const done = (value) => { if (!settled) { settled = true; resolve(value) } }
+      c.once("connect", () => done(c))
+      c.once("error", (error) => { lastError = error; c.destroy(); done(null) })
+      c.setTimeout(2000, () => { lastError = new Error("连接超时"); c.destroy(); done(null) })
+    })
+    if (!conn) {
+      await new Promise((r) => setTimeout(r, 200))
+      continue
+    }
+    try {
+      conn.setTimeout(3000)
+      await readExact(conn, 1)  // dummy 字节
+      const nameBuf = await readExact(conn, 64)
+      const meta = await readExact(conn, 12)
+      conn.setTimeout(0)
+      deviceName = nameBuf.toString("utf8").split("\x00")[0]
+      codec = meta.subarray(0, 4).toString("latin1")
+      width = meta.readUInt32BE(4)
+      height = meta.readUInt32BE(8)
+      socket = conn
+    } catch (error) {
+      lastError = error
+      try { conn.destroy() } catch (_) {}
+      await new Promise((r) => setTimeout(r, 200))
+    }
+  }
+
+  if (!socket) {
+    server.kill()
+    throw new Error(`scrcpy-server 握手失败: ${lastError?.message || serverLog.trim() || "超时"}`)
+  }
+
+  try {
+    const info = { projectId: pid, codec, width, height, deviceName, mode: "scrcpy" }
+    const state = { server, socket, port, serial, info, stopped: false }
+    mobileStreams.set(pid, state)
+    pumpMobileStream(pid, state)
+    logLine(`投屏已启动 pid=${pid} ${width}x${height} codec=${codec}`)
+    return info
+  } catch (error) {
+    try { socket.destroy() } catch (_) {}
+    server.kill()
+    throw error
+  }
+}
+
+// 持续把包转发给渲染进程。config 包（SPS/PPS）单独带出去——WebCodecs 的
+// VideoDecoder.configure({description}) 需要它，丢掉就解不出画面。
+//
+// 切包逻辑抽成 drainScrcpyPackets 纯函数（不碰 socket），这样协议头解析可以被
+// 判据测试直接驱动——否则只能靠「真机跑起来看有没有画面」，一旦 size 字段的
+// 偏移写错，症状是花屏/黑屏，从现象倒推不出是哪 4 个字节错了。
+function drainScrcpyPackets(pending, onPacket) {
+  let offset = 0
+  while (pending.length - offset >= 12) {
+    const flags = pending.readBigUInt64BE(offset)
+    const size = pending.readUInt32BE(offset + 8)
+    if (size > SCRCPY_MAX_PACKET_BYTES) {
+      return { pending: Buffer.alloc(0), error: `帧长度异常: ${size}` }
+    }
+    if (pending.length - offset < 12 + size) break
+    const payload = pending.subarray(offset + 12, offset + 12 + size)
+    onPacket(payload, (flags & SCRCPY_PACKET_FLAG_CONFIG) === SCRCPY_PACKET_FLAG_CONFIG,
+      (flags & SCRCPY_PACKET_FLAG_KEY) === SCRCPY_PACKET_FLAG_KEY)
+    offset += 12 + size
+  }
+  // 已消费的字节必须切掉：Buffer.subarray 只是视图，不切会让 pending 一直指向
+  // 整条累积缓冲，几秒后就变成几百 MB 的常驻内存。
+  return { pending: offset ? pending.subarray(offset) : pending, error: null }
+}
+
+function pumpMobileStream(pid, state) {
+  const { socket } = state
+  let pending = Buffer.alloc(0)
+  let frames = 0
+  let lastReport = Date.now()
+
+  const fail = (reason) => {
+    if (state.stopped) return
+    stopMobileStream(pid)
+    mainWindow?.webContents.send("mobile:stream-error", { projectId: pid, error: String(reason) })
+  }
+
+  socket.on("data", (chunk) => {
+    if (state.stopped) return
+    pending = pending.length ? Buffer.concat([pending, chunk]) : chunk
+    const result = drainScrcpyPackets(pending, (payload, isConfig, isKey) => {
+      if (isConfig) {
+        mainWindow?.webContents.send("mobile:stream-config", {
+          projectId: pid, data: new Uint8Array(payload), codec: state.info.codec,
+        })
+      } else {
+        frames += 1
+        mainWindow?.webContents.send("mobile:stream-frame", {
+          projectId: pid, data: new Uint8Array(payload), key: isKey,
+        })
+      }
+    })
+    pending = result.pending
+    if (result.error) fail(result.error)
+    if (Date.now() - lastReport > 5000) {
+      lastReport = Date.now()
+      logLine(`投屏 pid=${pid} 帧数=${frames}`)
+    }
+  })
+  socket.on("close", () => fail("视频流已关闭"))
+  socket.on("error", (error) => fail(error))
+}
+
+function stopMobileStream(projectId) {
+  const pid = String(projectId || "").trim()
+  const state = mobileStreams.get(pid)
+  if (!state) return { stopped: false }
+  state.stopped = true
+  mobileStreams.delete(pid)
+  try { state.socket.destroy() } catch (_) {}
+  try { state.server.kill() } catch (_) {}
+  if (state.port) {
+    void runAdb(["-s", state.serial, "forward", "--remove", `tcp:${state.port}`], { timeout: 5000 })
+      .catch(() => {})
+  }
+  logLine(`投屏已停止 pid=${pid}`)
+  return { stopped: true }
+}
+
 async function createWindow() {
   await ensurePython()
   mainWindow = new BrowserWindow({
@@ -438,6 +862,23 @@ app.whenReady().then(async () => {
   // application menu out of the content area on every desktop platform.
   Menu.setApplicationMenu(null)
   ipcMain.handle("tabs:list", () => Array.from(tabs.values()).map((tab) => ({ id: tab.id, sid: tab.sid, pid: tab.pid || "", type: tab.type, title: tab.title, url: tab.url })))
+  ipcMain.handle("mobile:discover", async () => ({ devices: await discoverMobileDevices() }))
+  ipcMain.handle("mobile:status", async (_event, projectId) => {
+    const device = mobileSessions.get(String(projectId || ""))
+    return device ? await refreshMobileDevice(projectId, device.serial) : null
+  })
+  ipcMain.handle("mobile:connect", (_event, { projectId, serial }) => connectMobileDevice(projectId, serial))
+  ipcMain.handle("mobile:disconnect", (_event, projectId) => disconnectMobileDevice(projectId))
+  ipcMain.handle("mobile:screenshot", (_event, projectId) => mobileScreenshot(projectId))
+  ipcMain.handle("mobile:action", (_event, { projectId, action }) => mobileTouch(projectId, action))
+  ipcMain.handle("mobile:stream-start", (_event, projectId) => startMobileStream(projectId))
+  ipcMain.handle("mobile:stream-stop", (_event, projectId) => stopMobileStream(projectId))
+  mobileHeartbeat = setInterval(() => {
+    for (const [pid, device] of mobileSessions) {
+      if (device.connected) void refreshMobileDevice(pid, device.serial)
+    }
+  }, MOBILE_HEARTBEAT_MS)
+  mobileHeartbeat.unref?.()
   // 系统配色切换（亮/暗）时重算标签页画布，见 syncTabCanvas 注释。
   nativeTheme.on("updated", () => {
     logLine(`系统配色变化 shouldUseDark=${nativeTheme.shouldUseDarkColors} → 重算标签页画布`)
@@ -506,6 +947,9 @@ app.whenReady().then(async () => {
 })
 
 app.on("window-all-closed", async () => {
+  // 先停投屏：screenrecord/scrcpy 的 server 进程与 adb forward 都是外部资源，
+  // 不显式收掉会留在设备与 adb server 里。
+  for (const pid of Array.from(mobileStreams.keys())) stopMobileStream(pid)
   for (const id of Array.from(tabs.keys())) await closeTab(id)
   if (pythonOwner) { try { await fetch(`${API_BASE}/api/admin/shutdown`, { method: "POST" }) } catch (_) {} }
   if (process.platform !== "darwin") app.quit()

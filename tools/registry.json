@@ -63,9 +63,15 @@
     "kind": "binary",
     "domains": ["binary", "research"],
     "search": ["adb.exe", "adb"],
+    "fallback": [
+      "?:/AndroidSdk/platform-tools/adb.exe",
+      "?:/Android/android-sdk/platform-tools/adb.exe",
+      "?:/platform-tools/adb.exe",
+      "?:/Android/Sdk/platform-tools/adb"
+    ],
     "download": "https://developer.android.com/tools/releases/platform-tools",
-    "guide": "platform-tools 解压后 adb 可达；设备连接策略另议（方案 §4.7）",
-    "note": "Android 设备/模拟器桥（二进制可纳管，设备来源属宿主硬件环境）"
+    "guide": "platform-tools 解压后 adb 可达；Windows 下 adb.exe 需与 AdbWinApi.dll / AdbWinUsbApi.dll / libwinpthread-1.dll 同目录，单拷 adb.exe 会报 STATUS_DLL_NOT_FOUND",
+    "note": "Android 设备/模拟器桥；宿主 PATH 可用时直接用 run_cmd(runtime=host) 调用，如 adb devices -l"
   },
   "nmap": {
     "kind": "binary",

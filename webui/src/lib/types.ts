@@ -484,6 +484,31 @@ export interface TraceEffect {
 
 export type LlmProviderFormat = "openai-chat-completions" | "openai-responses" | "anthropic-messages"
 
+/** system 送达方式三档（providers.json system_delivery） */
+export type LlmDeliveryMode = "auto" | "field" | "inline"
+/** 探测判定：field/inline 是结论，unknown=两个方向都探不通（网关当时不通） */
+export type LlmDeliveryVerdict = "field" | "inline" | "unknown"
+
+/** 设置页每个供应商「实际怎么发 system」的只读摘要（GET /api/llm/providers） */
+export interface LlmDeliverySummary {
+  name: string
+  mode: LlmDeliveryMode
+  /** 实际生效档位（永不为 auto） */
+  resolved: "field" | "inline"
+  verdict: LlmDeliveryVerdict | null
+  /** 判定指纹已变（换过地址/模型/协议）→ 结论作废，等下次保存重探 */
+  stale: boolean
+  checked_at: string | null
+}
+
+/** 保存供应商后自动探测的结果（PUT /api/llm/providers 的 delivery_checks） */
+export interface LlmDeliveryCheck {
+  name: string
+  verdict: LlmDeliveryVerdict | "skipped" | "error"
+  detail?: unknown
+  elapsed_ms?: number
+}
+
 export interface LlmProvider {
   name: string
   base_url: string
@@ -502,6 +527,15 @@ export interface LlmProvider {
   proxy?: string | null
   /** system 兼容通道（2026-10-17）：该网关丢弃 system 字段时，system 前置于首条 user 消息 */
   system_in_user?: boolean
+  /**
+   * system 送达方式（system-delivery，2026-10-28）：auto=按落库判定（无判定走 inline
+   * 安全侧）/ field=原生 system 字段 / inline=前置于首条 user。缺省 auto。
+   */
+  system_delivery?: LlmDeliveryMode
+  /** 服务端写入的探测判定（**勿手改**，设置页只读展示） */
+  system_delivery_verdict?: LlmDeliveryVerdict
+  system_delivery_verdict_for?: string
+  system_delivery_checked_at?: string
   /**
    * 视觉能力（vision 通道，2026-10-19）：勾选=该供应商的模型支持图片输入。
    * 决定 `view_image` 是出图还是只回文本 + OCR 引导；未声明=不支持（宁缺勿炸，
@@ -1891,6 +1925,32 @@ export interface IntelSearchHistoryItem {
   total: number
   created_at: string
   meta: { backend?: string; window_label?: string; errors?: string[] }
+}
+
+/** 阅读器正文（GET /api/intel/read）。status=failed 时 markdown 可能是验证页
+ *  片段，前端必须据此显示「用浏览器打开」出口而不是当正文渲染。 */
+export interface IntelReadResult {
+  url: string
+  final_url: string
+  title: string
+  markdown: string
+  text: string
+  site: string
+  author: string
+  published: string
+  engine: "http" | "render" | "failed" | string
+  status: "ok" | "partial" | "failed" | string
+  chars: number
+  errors: string[]
+  warnings: string[]
+  cached: boolean
+}
+
+/** 划线浮动菜单动作（GET /api/intel/read/actions） */
+export interface IntelReadAction {
+  key: string
+  label: string
+  prompt: string
 }
 
 export interface IntelProfile {

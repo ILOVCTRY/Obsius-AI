@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import type { EffortGearName, LlmProvider, LlmProviderFormat } from "@/lib/types"
+import type { EffortGearName, LlmDeliveryMode, LlmProvider, LlmProviderFormat } from "@/lib/types"
 import { EFFORT_GEARS, EFFORT_HINT, EFFORT_LABEL, normalizeGear } from "@/lib/effort"
 import { FORMAT_LABEL, PROVIDER_PRESETS, type ProviderPreset } from "@/lib/providerPresets"
 import { cn } from "@/lib/utils"
@@ -19,6 +19,17 @@ import { cn } from "@/lib/utils"
 // （core/llm/openai_compat.py、anthropic_compat.py）。
 
 type DiscState = { ids: string[]; checked: string[]; listed: boolean; msg?: string }
+
+const DELIVERY_LABEL: Record<LlmDeliveryMode, string> = {
+  auto: "自动（推荐）",
+  field: "原生 system 字段",
+  inline: "兼容通道（前置于对话）",
+}
+const DELIVERY_HINT: Record<LlmDeliveryMode, string> = {
+  auto: "保存时自动探测这个网关收不收 system；探不到就按兼容通道发（安全侧）",
+  field: "始终用原生 system/instructions 字段；确定该网关不丢 system 时选这个",
+  inline: "始终把 system 前置于首条用户消息；网关静默丢弃 system 时选这个",
+}
 
 const SELECT_CLS =
   "h-9 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
@@ -42,6 +53,10 @@ export function ProviderDialog({ open, onOpenChange, initial, onSave }: {
   // 视觉能力（vision 通道，2026-10-19）：勾选=该供应商的模型能看图 → 附件/截图
   // 走 image 块真送进模型，`view_image` 才出图。不勾则只回元信息 + OCR 引导。
   const [vision, setVision] = useState(false)
+  // system 送达方式（system-delivery，2026-10-28）：auto=按探测结论（探不到走 inline
+  // 安全侧）/ field=原生 system 字段 / inline=前置于首条 user。默认 auto —— 用户不
+  // 需要知道网关的怪癖，平台自己探、自己兜底；只有探测结论不对时才手动钉一档。
+  const [delivery, setDelivery] = useState<LlmDeliveryMode>("auto")
   const [models, setModels] = useState<string[]>([])
   const [ctx, setCtx] = useState<Record<string, number>>({})
   const [hasKey, setHasKey] = useState(false)
@@ -72,6 +87,7 @@ export function ProviderDialog({ open, onOpenChange, initial, onSave }: {
       setThinking(initial.thinking === true)
       setThinkingEffort(normalizeGear(initial.thinking_effort))
       setVision(initial.vision === true)
+      setDelivery(initial.system_delivery ?? "auto")
       setModels(initial.models); setCtx(initial.model_context ?? {})
       setHasKey(!!initial.has_key)
     } else {
@@ -79,6 +95,7 @@ export function ProviderDialog({ open, onOpenChange, initial, onSave }: {
       setPresetId(p.id); setName(""); setBaseUrl(p.baseUrl); setFormat(p.format)
       setApiKey(""); setProxy(""); setThinking(false); setThinkingEffort("high"); setModels([]); setCtx({}); setHasKey(false)
       setVision(false)
+      setDelivery("auto")
     }
     setNewModel(""); setShowKey(false); setBusy(false)
     setDisc(null); setTestRes({}); setConnTest(null); setErr(null)
@@ -176,6 +193,9 @@ export function ProviderDialog({ open, onOpenChange, initial, onSave }: {
       proxy: proxy.trim() || null,
       // 视觉能力：显式布尔（false 也要落，否则取消勾选后旧 true 永远改不回来）
       vision,
+      // system 送达方式：显式三档（auto 也要落，否则从 inline 改回自动改不回来）。
+      // 服务端写的判定三元组随 ...initial 一起带回，指纹不变时后端会沿用。
+      system_delivery: delivery,
     })
     onOpenChange(false)
   }
@@ -257,6 +277,22 @@ export function ProviderDialog({ open, onOpenChange, initial, onSave }: {
                    title="勾选=该供应商的模型支持图片输入（多模态），附件与截图会以 image 块真正送进模型；不勾=只给文件路径与 OCR 引导，绝不往不支持看图的上游塞图片（会 400 打死整轮）">
               <input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} />
               <span>图片输入</span></label>
+            <label title={DELIVERY_HINT[delivery]}>
+              <span>system 送达 <i className="ml-1 not-italic text-muted-foreground/70">留「自动」即可</i></span>
+              <select value={delivery} className={SELECT_CLS}
+                      onChange={(e) => setDelivery(e.target.value as LlmDeliveryMode)}>
+                {(Object.keys(DELIVERY_LABEL) as LlmDeliveryMode[]).map((m) => (
+                  <option key={m} value={m} title={DELIVERY_HINT[m]}>{DELIVERY_LABEL[m]}</option>
+                ))}
+              </select>
+              {initial?.system_delivery_verdict && (
+                <i className="not-italic text-[10.5px] text-muted-foreground">
+                  上次探测：{DELIVERY_LABEL[initial.system_delivery_verdict as LlmDeliveryMode]
+                    ?? initial.system_delivery_verdict}
+                  {initial.system_delivery_checked_at ? `（${initial.system_delivery_checked_at}）` : ""}
+                </i>
+              )}
+            </label>
           </div>
 
           {!isEdit && preset.keyUrl && (

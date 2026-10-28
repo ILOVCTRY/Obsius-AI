@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { api } from "@/lib/api"
 import type {
-  AgentTool, Expert, ExpertBody, LlmProvider, McpServer, SkillDef,
+  AgentTool, Expert, ExpertBody, LlmDeliveryMode, LlmDeliverySummary, LlmProvider,
+  McpServer, SkillDef,
 } from "@/lib/types"
 import { capLabel, trackLabel, type Taxonomy } from "@/lib/taxonomy"
 import { Badge } from "@/components/ui/badge"
@@ -819,6 +820,25 @@ function ExpertsPane({ tax, focus }: { tax: Taxonomy | null; focus: ExpertFocus 
  *  - `idle`   ：无待写改动（徽标文案回落「改动即存」） */
 type SaveState = "idle" | "pending" | "saving" | "saved"
 
+// system 送达方式（system-delivery，2026-10-28）文案：三档 + 探测结论 → 人话。
+// 全局缺省只对「没单独指定」的供应商生效；新加供应商天然继承 = 一劳永逸。
+const DELIVERY_MODE_LABEL: Record<LlmDeliveryMode, string> = {
+  auto: "自动判定（推荐）",
+  field: "原生 system 字段",
+  inline: "兼容通道（前置于对话）",
+}
+const DELIVERY_RESOLVED_LABEL: Record<"field" | "inline", string> = {
+  field: "原生 system",
+  inline: "兼容通道",
+}
+const DELIVERY_RESULT: Record<string, string> = {
+  field: "该网关收原生 system ✓",
+  inline: "该网关丢 system，已自动改走兼容通道 ✓",
+  unknown: "探测没通过（网关暂时不可用？）→ 先按兼容通道发",
+  skipped: "已跳过（协议不支持或未启用）",
+  error: "探测出错（不影响保存）",
+}
+
 function LlmPane() {
   const [providers, setProviders] = useState<LlmProvider[]>([])
   const [def, setDef] = useState<{ provider: string; model: string } | null>(null)
@@ -831,16 +851,35 @@ function LlmPane() {
   const [editIdx, setEditIdx] = useState<number | null>(null)
   // 行内「测试」结果（按供应商索引）：测该供应商首个模型是否可用
   const [rowTest, setRowTest] = useState<Record<number, string>>({})
+  // system 送达方式（system-delivery，2026-10-28）：全局缺省 + 每家的只读摘要。
+  // 摘要来自后端（已解析成 field/inline，并标出判定是否过期），前端只显示不算。
+  const [deliveryDefault, setDeliveryDefault] = useState<LlmDeliveryMode>("auto")
+  const [deliverySummary, setDeliverySummary] = useState<Record<string, LlmDeliverySummary>>({})
+  const [deliveryNote, setDeliveryNote] = useState<string | null>(null)
+  // persist 在 useCallback 里、可能晚于 state 更新才执行 → 读 ref，避免写回旧值
+  const deliveryDefaultRef = useRef<LlmDeliveryMode>("auto")
 
   const saveChain = useRef<Promise<void>>(Promise.resolve())
   const saveSeq = useRef(0)
   const savedTimer = useRef<number | null>(null)
+
+  const applyDelivery = (r: { system_delivery_default?: LlmDeliveryMode
+                               delivery_summary?: LlmDeliverySummary[] }) => {
+    if (r.system_delivery_default) {
+      deliveryDefaultRef.current = r.system_delivery_default
+      setDeliveryDefault(r.system_delivery_default)
+    }
+    if (r.delivery_summary) {
+      setDeliverySummary(Object.fromEntries(r.delivery_summary.map((d) => [d.name, d])))
+    }
+  }
 
   useEffect(() => {
     api.llmProviders().then((r) => {
       setProviders(r.providers)
       setDef(r.default)
       setDefaultProvider(r.default_provider ?? null)
+      applyDelivery(r)
     }).catch(() => {})
     return () => { if (savedTimer.current != null) window.clearTimeout(savedTimer.current) }
   }, [])
@@ -855,9 +894,17 @@ function LlmPane() {
       try {
         const r = await api.saveLlmProviders(
           next.map(({ has_key: _h, ...rest }) => rest),
-          defProvider ?? undefined)
+          defProvider ?? undefined,
+          deliveryDefaultRef.current)
         if (seq !== saveSeq.current) return
         setDef(r.default)
+        applyDelivery(r)
+        // 保存后自动探了一次「这个网关收不收 system」→ 直接把结论说人话。
+        // 探测失败（skipped/error/unknown）只提示，不打扰（保存已经成功了）。
+        const checks = r.delivery_checks ?? []
+        setDeliveryNote(checks.length
+          ? checks.map((d) => `${d.name}：${DELIVERY_RESULT[d.verdict] ?? d.verdict}`).join("；")
+          : null)
         setSaveState("saved")
         if (savedTimer.current != null) window.clearTimeout(savedTimer.current)
         savedTimer.current = window.setTimeout(() => setSaveState("idle"), 1600)
@@ -955,7 +1002,8 @@ function LlmPane() {
           </span>
         </div>
       </div>
-      <div className="llm-default-card"><div className="llm-default-mark">◎</div><div><span className="llm-kicker">全局默认模型</span><strong>{defaultModel}</strong><small>用于新建会话、编排器和分类器</small></div><label className="llm-default-select"><span>默认供应商</span><select value={defaultProvider ?? ""} onChange={(e) => { const v = e.target.value || null; setDefaultProvider(v); persist(providers, v) }}><option value="">自动选择</option>{providers.filter((p) => p.enabled).map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}</select></label></div>
+      <div className="llm-default-card"><div className="llm-default-mark">◎</div><div><span className="llm-kicker">全局默认模型</span><strong>{defaultModel}</strong><small>用于新建会话、编排器和分类器</small></div><label className="llm-default-select"><span>默认供应商</span><select value={defaultProvider ?? ""} onChange={(e) => { const v = e.target.value || null; setDefaultProvider(v); persist(providers, v) }}><option value="">自动选择</option>{providers.filter((p) => p.enabled).map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}</select></label><label className="llm-default-select" title="system/instructions 怎么送到模型。网关静默丢弃 system 时（模型答「我的提示词里没有…」）就靠这一项兜底；留「自动」即可，保存供应商时会自动探测"><span>system 送达</span><select value={deliveryDefault} onChange={(e) => { const v = e.target.value as LlmDeliveryMode; deliveryDefaultRef.current = v; setDeliveryDefault(v); persist(providers, defaultProvider) }}>{(Object.keys(DELIVERY_MODE_LABEL) as LlmDeliveryMode[]).map((m) => <option key={m} value={m}>{DELIVERY_MODE_LABEL[m]}</option>)}</select></label></div>
+      {deliveryNote && <div className="llm-note">system 送达自检：{deliveryNote}</div>}
       {error && <div className="llm-error">{error}</div>}
       <ScrollArea className="llm-scroll"><div className="llm-provider-list">
         {providers.map((p, i) => <div key={i} className={cn("llm-provider-card", !p.enabled && "is-disabled", p.name === defaultProvider && "is-default")}>
@@ -975,6 +1023,16 @@ function LlmPane() {
             {/* 视觉能力（vision 通道）：勾了「图片输入」才有此标——让用户一眼看出
                 为什么模型不调 view_image（未声明的供应商按「不支持」处理）。 */}
             {p.vision && <Badge variant="outline" className="shrink-0 text-[9px]">视觉</Badge>}
+            {/* system 送达（system-delivery）：显式钉了档位或判定过期才出标——
+                自动且判定正常时是常态，不占视觉噪音。 */}
+            {deliverySummary[p.name] && (p.system_delivery && p.system_delivery !== "auto"
+              || deliverySummary[p.name].stale) && (
+              <Badge variant="outline" className="shrink-0 text-[9px]"
+                     title={`实际生效：${DELIVERY_RESOLVED_LABEL[deliverySummary[p.name].resolved]}`}>
+                {deliverySummary[p.name].stale ? "system 待重探"
+                  : DELIVERY_RESOLVED_LABEL[deliverySummary[p.name].resolved]}
+              </Badge>
+            )}
             {!p.enabled && <span className="llm-status shrink-0">已停用</span>}
             {rowTest[i] && (
               <span className={cn("llm-test-state shrink-0", rowTest[i].startsWith("✓") && "is-ok",

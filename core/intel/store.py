@@ -21,7 +21,7 @@ from core.intel.ranking import normalize_day
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 #: 情报全局目录（运行数据归口 data/；与 app.py 的 `intel_dir` 默认值同源）
 DEFAULT_INTEL_DIR = Path("data") / "intel"
@@ -121,10 +121,39 @@ CREATE TABLE IF NOT EXISTS resolved_urls (
     target_url TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reader_cache (        -- 阅读器正文缓存（2026-10-27）
+    url TEXT PRIMARY KEY,
+    final_url TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    markdown TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    site TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    published TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT '',     -- http | render | failed
+    status TEXT NOT NULL DEFAULT 'ok',   -- ok | partial | failed
+    chars INTEGER NOT NULL DEFAULT 0,
+    errors TEXT NOT NULL DEFAULT '[]',
+    warnings TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reader_cache_created ON reader_cache(created_at DESC);
 """
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _json_list(raw: object) -> list:
+    """把库里存的 JSON 数组解析回 list；坏数据/非数组一律回空列表。
+
+    绝不抛：库里的脏 JSON（历史写入 / 手改）不该让读取端点 500。
+    """
+    try:
+        value = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -240,6 +269,70 @@ class IntelStore:
                 "INSERT INTO resolved_urls(source_url,target_url,created_at) VALUES(?,?,?) "
                 "ON CONFLICT(source_url) DO UPDATE SET target_url=excluded.target_url, "
                 "created_at=excluded.created_at", (source_url, target_url, now()))
+            self._conn.commit()
+
+    # ---- 阅读器正文缓存（2026-10-27） ----
+
+    def get_read(self, url: str, *, max_age_s: int | None = None) -> dict | None:
+        """取缓存正文。`max_age_s` 为 None 时不判过期；给正整数则超龄返回 None 触发重抓。
+
+        **不用 0 当「不限」**：0 的直觉含义是「立刻过期」，拿它表示无限期是反直觉的
+        坑（调用方传 0 会意外拿到任意旧正文）。需要「不管多旧」时传 None。
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reader_cache WHERE url=?", (str(url),)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["errors"] = _json_list(item.get("errors"))
+        item["warnings"] = _json_list(item.get("warnings"))
+        if max_age_s is not None:
+            try:
+                age = (datetime.now(timezone.utc)
+                       - datetime.fromisoformat(item["created_at"])).total_seconds()
+            except (TypeError, ValueError):
+                return None
+            if age > max_age_s:
+                return None
+        return item
+
+    def save_read(self, item: dict) -> None:
+        """写入正文缓存。**失败结果存 0 秒语义**——即不落库。
+
+        「网页抓取失败」几乎都是暂态（风控窗口、站点抖动、渲染超时）。把一次
+        失败持久化下来，用户之后每次点同一篇都直接吃缓存里的失败，看起来像
+        「这个功能永远坏着」。故只有 ok/partial 才落库，failed 交由前端
+        「重试」按钮重新走一遍完整链路。
+        """
+        status = str(item.get("status") or "")
+        if status not in ("ok", "partial"):
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO reader_cache(url,final_url,title,markdown,text,site,"
+                "author,published,engine,status,chars,errors,warnings,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET final_url=excluded.final_url,"
+                "title=excluded.title,markdown=excluded.markdown,text=excluded.text,"
+                "site=excluded.site,author=excluded.author,published=excluded.published,"
+                "engine=excluded.engine,status=excluded.status,chars=excluded.chars,"
+                "errors=excluded.errors,warnings=excluded.warnings,"
+                "created_at=excluded.created_at",
+                (str(item.get("url") or ""), str(item.get("final_url") or ""),
+                 str(item.get("title") or ""), str(item.get("markdown") or ""),
+                 str(item.get("text") or ""), str(item.get("site") or ""),
+                 str(item.get("author") or ""), str(item.get("published") or ""),
+                 str(item.get("engine") or ""), status,
+                 int(item.get("chars") or 0),
+                 json.dumps(item.get("errors") or [], ensure_ascii=False),
+                 json.dumps(item.get("warnings") or [], ensure_ascii=False),
+                 now()))
+            # 缓存上限：400 篇（技术长文正文占空间，过量会拖慢库文件；
+            # 淘汰最旧的，阅读记录本身另有文章池兜底）
+            self._conn.execute(
+                "DELETE FROM reader_cache WHERE url NOT IN ("
+                "SELECT url FROM reader_cache ORDER BY created_at DESC LIMIT 400)")
             self._conn.commit()
 
     # ---- 文章池 ----

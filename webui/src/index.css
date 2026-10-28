@@ -1452,17 +1452,44 @@
      一族的 alpha）会把这条带透上来，于是形成上下都不是一族的断层。
      判据是「有没有拖动区要垫」而不是「是不是设置页」：故 selector 收窄到
      `.settings-shell.pt-9`，无 pt-9 时 shell 显式透明（否则会露出非玻璃模式那条
-     全不透的 135deg 渐变，玻璃直接失效）。 */
+     全不透的 135deg 渐变，玻璃直接失效）。
+
+   ---- 2026-10-28 第五轮（Nan：设置页顶栏也要同色）→ 方案 S6「整页只画一层」----
+   上一条 36px 实色带虽然解决了「拖动区裸壁纸」，但它与下面的 wash **不是一族**：
+   实测（同列比较）拖动带 12.0 / 内容区 44.4，同列差 **28.0** —— 用户红框圈住的
+   就是这条近黑横杠。历史注释里那套「定义明确的边 > 渐变更深的带」是对的，
+   但那条边只在**周围都是实色顶栏**时才成立；设置页没有顶栏，它下面直接是 wash。
+   现改为和阅读器同一条原则（**颜色只画一次**）：
+     · wash 从 `.settings-main` **上提到 shell**（同一串 radial + 135deg、同一块
+       画布），内容区转透明 → 拖动带就是这段渐变的第 0 行，物理上连续；
+     · 去掉 36px/37px 的 `--border` 发丝线（它正是「切一刀」的那道边）；
+     · 侧栏原本从 y=36 起，顶上那截只剩 wash，会与自身主体不同色（实测差 5）。
+       用负 margin 顶到最上、补等量 padding，内容位置不变。
+   实测：内容区同列差 28.0 → **1.5**，侧栏 3.7 → **0.0**。
+   **两条门控都不能省**：
+     ① `.pt-9` —— 项目内设置页带 `.topbar`(h-16)、shell 不带 pt-9、侧栏从 y=0 起，
+        无条件加负 margin 会把侧栏往上顶 36px（2026-10-21 已踩过）；
+     ② `main` 的 transparent 也必须挂在 `.pt-9` 下 —— 否则项目内设置页失去 wash，
+        直接透出 `.app-shell` 的 0.38。
+   走不通的路（别再试）：把同一串 135deg 渐变复制到 36px 高的画布上「只取前 36px」
+   —— 渐变按元素尺寸计算，缩完只取到左上角最深一小段，实测 31.7 vs 53.2。 */
 [data-glass="1"] .settings-shell {
   background: transparent;
 }
 [data-glass="1"] .settings-shell.pt-9 {
-  background: linear-gradient(180deg,
-    var(--theme-raw-8fcfcc3618) 0,
-    var(--theme-raw-8fcfcc3618) 36px,
-    var(--border) 36px,
-    var(--border) 37px,
-    transparent 37px);
+  background: radial-gradient(circle at 80% 0%, var(--theme-raw-97121a9cd1), transparent 34%),
+    linear-gradient(135deg,
+      color-mix(in oklab, var(--theme-raw-8fcfcc3618) calc(var(--glass-settings-a) * 100%), transparent),
+      color-mix(in oklab, var(--theme-raw-95d080f0ad) calc(var(--glass-settings-a) * 100%), transparent));
+}
+[data-glass="1"] .settings-shell.pt-9 .settings-main {
+  background: transparent;
+}
+[data-glass="1"] .settings-shell.pt-9 .settings-sidebar {
+  /* 负 margin 顶到窗口最上；padding 补回 36px，内容仍在原来的位置。
+     height 交给 flex 的 stretch（负 margin 会让可用高度 +36，正好铺满）。 */
+  margin-top: -36px;
+  padding-top: 36px;
 }
 [data-glass="1"] .settings-main {
   background: radial-gradient(circle at 80% 0%, var(--theme-raw-97121a9cd1), transparent 34%),
@@ -1519,6 +1546,31 @@
   .wallpaper-layer { transition: none !important; }
 }
 /* glass-mode:end */
+
+/* ---------- 阅读器：三条横带合成一整块（2026-10-28 Nan 反馈两轮）----------
+   现象：阅读器顶部有一块「颜色不一样」的区域，横跨窗口标题区到顶栏。
+   根因是**同一段竖向跨度里叠了三条各自画半透明底的横带**（玻璃模式把
+   --surface-0 换成 @0.4 之后才显形）：
+     ① y 0–36   `.app-shell` 的 --background ……………………… surface-0 @0.38
+     ② y 36–84  `.reader-topbar`（上一轮单独加浓到 @0.94，反而压出一条暗带）
+     ③ y 84–    `ReaderView` 根节点 bg-(--surface-0) ……………… @0.40
+   壁纸亮部一压在①上，实测三条带亮度 97 / 29 / 67，极差 68.9 —— 一眼「三条杠」。
+   上一轮只加浓②（想压平顶栏自身的明暗分界）确实解决了「一条上有两截」，但把②
+   变成了新的第三色。所以这次不是再调某个数，而是**颜色只画一次**：
+     底色画在 `.reader-shell`（IntelView 的 pt-9 容器，padding 会被铺到，
+     正好盖住①那 36px），`.reader-panel` 与 `.reader-topbar` 全透明。
+   浓度取 0.40（与原来正文一致）—— 只去掉分界，不改用户已习惯的画面亮度。
+   **只挂 [data-glass="1"]**：实色模式下 @0.4 会被换成实色，三条本来就同色，
+   钩子类不起作用，不能把整块压暗。
+   位置：必须放在 glass-mode:end 之后 —— 中间那段由 scripts/gen_glass_theme.py
+   重放（幂等），写进去会被覆盖。 */
+[data-glass="1"] .reader-shell {
+  background: oklch(var(--surface-0-lch) / 0.4);
+}
+[data-glass="1"] .reader-panel,
+[data-glass="1"] .reader-topbar {
+  background: transparent;
+}
 
 
 @theme inline {
@@ -1720,6 +1772,8 @@
 .llm-default-select { display: flex; align-items: center; gap: 8px; margin-left: auto; color: var(--muted-foreground); font-size: 10px; }
 .llm-default-select select { min-width: 150px; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; outline: 0; background: var(--background); color: var(--foreground); font-size: 11px; }
 .llm-error { padding: 8px 10px; border: 1px solid var(--theme-raw-fff2c92413); border-radius: 5px; color: var(--theme-raw-064fe55174); background: var(--theme-raw-a62bc70460); font-size: 11px; }
+/* system 送达自检结论（system-delivery）：中性提示，不是错误——保存已经成功了 */
+.llm-note { padding: 7px 10px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted-foreground); background: var(--theme-raw-feb831d565); font-size: 11px; }
 .llm-scroll { min-height: 0; flex: 1; }
 .llm-provider-list { display: grid; gap: 12px; padding-right: 8px; }
 .llm-provider-card { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--theme-raw-feb831d565); transition: border-color .16s, opacity .16s; }

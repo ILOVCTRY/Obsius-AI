@@ -11,6 +11,18 @@
 - `intel_service.py` — 打分与简报（E9）：`score_articles`（is_priority 恒满分；LLM 批量只喂标题+摘要 150 字符，**任何失败降级 `_rule_score`**）、`compose_brief`、`run_refresh` 管线。**简报漏洞板块只收 has_poc 条目（§16.1）**：`run_refresh` 里 `cves=[a for a in _top(...) if a["has_poc"]][:8]`；复现文章关联在选材层做（`_CVE_RE` 提 CVE 号 + `_REPRO_KWS` 判复现 → `cve_assoc` 挂子行、`repro_extra` 提进板块），`compose_brief`/`_llm_brief` 保持纯渲染（prompt 明令素材未给 POC 证据的 CVE 不得出现、板块空则整段省略）。E10 追加：`infer_direction`、`week_start`、`learning_profile`、`compose_weekly_plan`/`_llm_weekly_plan`（LLM 入参**仅元数据**；失败降级模板，stats.by 标 llm/template）。
 - `shared.py`（intel-pentest-link，2026-10-22）— 情报库的**进程级共享访问**：`get_shared()` 按解析后绝对路径缓存单实例、`set_shared()` 测试注入、`set_default_dir()` 供 `create_app(intel_dir=)` 对齐。**为什么需要**：`intel_vulns` 工具在 `ToolDispatcher` 里跑，而 dispatcher 每个会话线程一个——各建各的 `IntelStore` 会开出几十条连接（每条都跑 PRAGMA+DDL+迁移，且 `_lock` 是实例级不互斥）；工具层又拿不到 `app.state`。**`set_default_dir` 那条必须保留**：不对齐就是「情报面板看得到、Agent 查不到」。
 
+## 阅读器（reader，2026-10-27）
+
+点文章不再交系统浏览器（必然撞广告/弹窗/登录墙），改由平台剥出正文自己渲染——**广告在这种渲染方式下根本不存在**，不需要写屏蔽规则。
+
+- `reader.py` — `read_article(url, fetch=, render=, allow_render=) -> ReadResult`。三层策略，`engine` 回报实际生效层：`http`（urllib + trafilatura，覆盖多数技术站）→ `render`（正文 < 400 字或命中 WAF 特征时用 Playwright 渲染重取）→ `failed`（带可读原因）。`render` 依赖 playwright，缺席时 `app.state.intel_reader_render_enabled=browser_available()` 关掉整条兜底（否则每次阅读白等 35 秒超时）。
+- **正文提取用 `trafilatura`（Apache-2.0）**，不自己写密度算法。**两级提取**：先 `favor_precision`（默认平衡档会把 PortSwigger 整条产品导航当正文前置段落），正文短于 400 字再用 `favor_recall` 重试（precision 会把先知社区的正文判成可疑块 → 0 字）。
+- **`status` 三态**：`ok`（≥400 字）/ `partial`（120–400 字，带 warnings）/ `failed`（<120 字、或**命中 WAF**）。**WAF 判据优先于字数**——验证页常带几百字说明文案（FreeBuf 渲染后 474 字全是 `CF_APP_WAF` 脚本片段），按字数会误判成读到正文交付给用户。
+- `normalize_url()` 只放行 http/https，**先判有无 `scheme:` 前缀再补 https**（否则 `javascript:alert(1)` 被补成 `https://javascript:alert(1)`，白名单被绕过）。`absolutize_links()` 把相对链接按最终 URL 补全（阅读器不在原站域下渲染，相对路径必然 404）。
+- `build_ai_context()` 截断**必须显式标注**省略了多少字——静默截断会让模型把「被剪掉」当成「文章没写」，进而错误地回答「文章未提及」。
+- `reader_ai.py` — prompt 组装（`ArticleContext` / `build_messages` / `answer_about_selection` / `SELECTION_ACTIONS`）。规则：只依据文章内容作答、文章没提的要明说；划线片段是焦点；代码与 CVE 号保持原样。历史只留最近 6 轮，文章正文放 **user 侧**（system 长度限制与缓存策略各供应商不一）。
+- 缓存：`IntelStore.get_read/save_read`（`reader_cache` 表，上限 400 篇，TTL 7 天）。**`status=failed` 一律不落库**——抓取失败多是暂态（风控窗口/抖动），持久化失败等于让用户之后每次都直接吃到「失败」。
+
 ## 工具层入口（intel-pentest-link，2026-10-22）
 
 `IntelStore.recent_vulns(since, until, only_poc, limit)` + `latest_article_date()` 是 `intel_vulns` 工具的数据源：
@@ -23,6 +35,8 @@
 
 - E9：`GET /api/intel/overview`、`GET|PUT /api/intel/feeds`、`GET|PUT /api/intel/profile`、`POST /api/intel/fetch`（Job intel-refresh）、`GET /api/intel/briefs[/ {date}]`、`GET /api/intel/articles`、`PATCH /api/intel/articles/{id}`。
 - E10 八端点：`GET|PUT /api/intel/vault`（写 profile.json 经 pack_write_lock+备份；**配置了路径 PUT 即返 index_job_id 自动索引**）、`POST /api/intel/vault/index`（Job vault-index，全量重建；未配置 422）、`GET /api/intel/vault/tree`、`GET /api/intel/vault/search?q=`、`GET /api/intel/learning/profile`、`POST /api/intel/learning/plan`（Job learning-plan：聚合→当周简报缺则最新→top15 文章→compose→save_plan）、`GET /api/intel/learning/plan[?week=]`（缺省 latest，无 404）、`GET /api/intel/learning/plans`。
+- 阅读器：`GET /api/intel/read?url=&refresh=`（缓存优先，返 `cached` 让前端区分秒开与真抓——渲染兜底要 20~35 秒）、`POST /api/intel/read/refresh`、`POST /api/intel/read/ask`（**SSE 流式**，帧 `{type: delta|final|error|done}`；`text` 由前端带上当前正文，避免为一次提问再抓一遍页面）、`GET /api/intel/read/actions`（划线菜单动作，标签与 prompt 单一来源）。
+- 注入口：`app.state.intel_reader_fetch / intel_reader_render / intel_reader_llm`（None = 真抓/真渲染/executor 路由），测试永不触网；`intel_reader_render_enabled` 关整条 Playwright 兜底。
 - 惰性建库：`app.state.intel` 首访问才落 config/intel/（测试传 `intel_dir=tmp`）；**测试注入口 `app.state.intel_getter` / `app.state.intel_llm`**。`_intel_classifier()` 构建失败返回 None 降级规则，**不 503**。
 
 ## 约定与坑

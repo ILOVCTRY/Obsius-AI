@@ -325,7 +325,7 @@ class WSLBackend(NativeBackend):
 #: L2 默认容器镜像（pentest-tools-container-m0）：Debian slim + CTF 全向工具箱。
 #: 构建脚本 scripts/build_pentest_box.py（tools/pentest-box/Dockerfile：apt 三层 →
 #: pip 六组 → gem → pwndbg/gef → GitHub release 二进制）。tag 改版两处同步。
-DEFAULT_PENTEST_IMAGE = "cyberstrike/pentest-box:0.2"
+DEFAULT_PENTEST_IMAGE = "cyberstrike/pentest-box:0.3"
 
 
 def docker_network(net: str) -> str:
@@ -362,6 +362,33 @@ SANDBOX_CAPABILITY_ARGS: list[str] = [
     "--ulimit", "core=-1",
     "--security-opt", "seccomp=unconfined",
 ]
+
+
+#: 内核 VM 硬件加速（2026-10-27：pentest-box 补内核 pwn 能力）。
+#: **只加设备，不加任何 capability**。实测（Docker Desktop/WSL2）：
+#: `--device /dev/kvm` 且 `--cap-drop ALL` 时 `KVM_GET_API_VERSION=12`、
+#: `KVM_CREATE_VM`/`KVM_CREATE_VCPU` 全通，`CapEff` 仍是 0000000000000000。
+#: 所以 `--privileged` 完全没必要 —— 它会把 mount/ptrace/sysctl 一起放开，
+#: 等于拆掉沙箱（对照表见 docker-env-vs-manual-2026-10-24.md §三）。
+KVM_DEVICE_ARGS: list[str] = ["--device", "/dev/kvm"]
+
+#: 这台宿主到底有没有 /dev/kvm。None=还没试过，False=确认没有（此后不再重试）。
+#: **不能用宿主 os.path.exists 判**：Windows 宿主根本没有这条路径，真正的设备在
+#: Docker 的 Linux VM 里；平台侧唯一的可靠判据就是「带参数真创建一次容器」。
+_KVM_STATE: bool | None = None
+
+#: 「这台宿主没有 KVM」的 docker 报错特征。设备缺失在 **create 阶段**就失败
+#: （`error gathering device information while adding custom device`），
+#: 容器根本没建出来，所以重试一次不会留下第二个容器。
+_DEVICE_ERROR_MARKERS = ("error gathering device information",
+                         "no such file or directory")
+
+
+def _is_kvm_device_error(outcome: "ExecOutcome") -> bool:
+    if outcome.exit_code == 0:
+        return False
+    err = (outcome.stderr or "").lower()
+    return "/dev/kvm" in err and any(m in err for m in _DEVICE_ERROR_MARKERS)
 
 
 def sandbox_docker_args(net: str) -> list[str]:
@@ -428,6 +455,32 @@ class DockerBackend:
             )
         return outcome
 
+    def _run_container(self, build, timeout: float,
+                       abort_event: threading.Event | None = None,
+                       kvm: bool = True) -> ExecOutcome:
+        """起容器；带 `--device /dev/kvm` 失败（宿主没有该设备）就裸跑一次并记住结论。
+
+        为什么「先探测再决定」不可行：设备在 Docker 的 Linux VM 里，而平台跑在
+        Windows 宿主上 —— `os.path.exists('/dev/kvm')` 永远是 False。唯一可靠判据
+        就是真创建一次容器。失败发生在 **create 阶段**，容器不会被建出来，
+        所以「一个会话一个容器」的语义不受影响。
+
+        KVM 只影响内核 VM 的速度（5~20×），**不是可用性前提**：拿不到就回落 TCG，
+        命令照跑。
+        """
+        global _KVM_STATE
+        if not kvm:
+            return self._docker(build(False), timeout, abort_event)
+        want = _KVM_STATE is not False
+        out = self._docker(build(want), timeout, abort_event)
+        if want and _is_kvm_device_error(out):
+            _KVM_STATE = False
+            out = self._docker(build(False), timeout, abort_event)
+        elif want and _KVM_STATE is None:
+            # 容器起来了（哪怕命令本身非 0）→ 设备确实可用。
+            _KVM_STATE = True
+        return out
+
     def run_once(self, image: str, cmd: str, *, net: str = "none", sandbox: bool = False,
                  timeout: float = 300.0, abort_event: threading.Event | None = None,
                  mounts: list[tuple[str, str]] | None = None,
@@ -442,26 +495,33 @@ class DockerBackend:
         （container-execution-architecture §2 已知小坑），每次 docker run 留一个 exited
         容器，累积上千拖垮 Docker Desktop 仪表盘。中断杀 docker CLI 客户端属已知局限，
         由 SessionContainerManager 的对账/reaper 兜底。"""
-        argv = ["run"]
-        if sandbox:
-            argv += sandbox_docker_args(net)
-        else:
-            argv += ["--rm", "--network", docker_network(net)]
-            argv += self._proxy_args(net)
-            for host_path, cpath in (mounts or []):
-                # 宿主路径转正斜杠：docker -v 在 Windows 上两种斜杠都收，正斜杠免转义
-                argv += ["-v", f"{str(host_path).replace(chr(92), '/')}:{cpath}"]
-            if cwd:
-                argv += ["-w", cwd]
-        if name:
-            argv += ["--name", name]
-        for k, v in (labels or {}).items():
-            argv += ["--label", f"{k}={v}"]
-        # pentest-box 提供 bash；常驻/普通 Docker 用 bash -lc 支持 CTF 脚本
-        # 的 pipefail 等语义。sandbox 默认镜像可能只有 sh，保留其兼容性。
-        shell = "sh" if sandbox else "bash"
-        argv += [image, shell, "-lc" if shell == "bash" else "-c", cmd]
-        return self._docker(argv, timeout, abort_event)
+        def build(with_kvm: bool) -> list[str]:
+            argv = ["run"]
+            if sandbox:
+                argv += sandbox_docker_args(net)
+            else:
+                argv += ["--rm", "--network", docker_network(net)]
+                argv += self._proxy_args(net)
+                # L3 沙箱不接 KVM：它零挂载、跑不到题目文件，多开一个设备只是
+                # 平白扩大攻击面（内核题一律跑会话容器，见 KVM_DEVICE_ARGS）。
+                if with_kvm:
+                    argv += KVM_DEVICE_ARGS
+                for host_path, cpath in (mounts or []):
+                    # 宿主路径转正斜杠：docker -v 在 Windows 上两种斜杠都收，正斜杠免转义
+                    argv += ["-v", f"{str(host_path).replace(chr(92), '/')}:{cpath}"]
+                if cwd:
+                    argv += ["-w", cwd]
+            if name:
+                argv += ["--name", name]
+            for k, v in (labels or {}).items():
+                argv += ["--label", f"{k}={v}"]
+            # pentest-box 提供 bash；常驻/普通 Docker 用 bash -lc 支持 CTF 脚本
+            # 的 pipefail 等语义。sandbox 默认镜像可能只有 sh，保留其兼容性。
+            shell = "sh" if sandbox else "bash"
+            argv += [image, shell, "-lc" if shell == "bash" else "-c", cmd]
+            return argv
+
+        return self._run_container(build, timeout, abort_event, kvm=not sandbox)
 
     def run_detached(self, image: str, cmd: str, *, name: str,
                      labels: dict[str, str], net: str = "none",
@@ -472,21 +532,29 @@ class DockerBackend:
         exec_in。与 run_once 的区别：detached（-d）、固定 name、必带 labels、
         **绝不带 --rm**（常驻容器自毁会毁掉复用语义）。生命周期由
         SessionContainerManager 管理（冻结/删除/对账/reap）。"""
-        argv = ["run", "-d", "--name", name,
-                "--network", docker_network(net)]
-        argv += self._proxy_args(net)
-        # 常驻容器是 CTF 实际跑题的那个，**必须**带能力参数（core dump / 可关 ASLR）。
-        # 与 sandbox_docker_args 共用同一常量，避免两条路径再次漂移 ——
-        # 曾出现「一次性沙箱加固了、常驻容器完全裸奔」的分叉。
-        argv += SANDBOX_CAPABILITY_ARGS
-        for k, v in labels.items():
-            argv += ["--label", f"{k}={v}"]
-        for host_path, cpath in (mounts or []):
-            argv += ["-v", f"{str(host_path).replace(chr(92), '/')}:{cpath}"]
-        if cwd:
-            argv += ["-w", cwd]
-        argv += [image, "bash", "-lc", cmd]
-        return self._docker(argv, timeout)
+
+        def build(with_kvm: bool) -> list[str]:
+            argv = ["run", "-d", "--name", name,
+                    "--network", docker_network(net)]
+            argv += self._proxy_args(net)
+            # 常驻容器是 CTF 实际跑题的那个，**必须**带能力参数（core dump / 可关 ASLR）。
+            # 与 sandbox_docker_args 共用同一常量，避免两条路径再次漂移 ——
+            # 曾出现「一次性沙箱加固了、常驻容器完全裸奔」的分叉。
+            argv += SANDBOX_CAPABILITY_ARGS
+            # 内核 pwn 的 qemu 就跑在这个容器里：KVM 设备只加在这里（会话容器
+            # 有 workspace 挂载，题目文件才进得来）。
+            if with_kvm:
+                argv += KVM_DEVICE_ARGS
+            for k, v in labels.items():
+                argv += ["--label", f"{k}={v}"]
+            for host_path, cpath in (mounts or []):
+                argv += ["-v", f"{str(host_path).replace(chr(92), '/')}:{cpath}"]
+            if cwd:
+                argv += ["-w", cwd]
+            argv += [image, "bash", "-lc", cmd]
+            return argv
+
+        return self._run_container(build, timeout, kvm=True)
 
     def exec_in(self, container: str, cmd: str, timeout: float = 120.0,
                 abort_event: threading.Event | None = None,
