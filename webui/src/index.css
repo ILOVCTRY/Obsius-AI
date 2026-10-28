@@ -2288,6 +2288,22 @@
 .wb-context-tree-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wb-context-tree-child { padding-left: 13px; }
 .wb-context-tree-busy { margin-left: 24px; color: var(--muted-foreground); font-size: 9px; }
+/* 「样本」页签（2026-10-28）：抽屉里只读地铺开分析包内容树。行样式复用
+   .wb-context-tree-row，这里只补三件事——树自己滚动、格式角标、可拖提示。 */
+.wb-sample-tree { flex: 1; min-height: 0; overflow: auto; align-content: start; scrollbar-width: thin; }
+.wb-sample-meta { margin-top: 6px; }
+.wb-sample-hint { margin-top: 8px; line-height: 1.5; }
+.wb-sample-fmt { flex: 0 0 auto; color: var(--muted-foreground); font-size: 9px; font-style: normal; }
+/* 抽屉默认 360px：五个页签 + 收起按钮在原来的 9px 内边距下会挤到换行边缘。
+   Electron 实测（padding 9 → 68/57×4，合计 320）：320/360 两档都会折行。
+   收到 6px + gap 4px 后页签合计 286px，360px（默认宽）保持一行；320px（拖拽
+   下限）折行是可接受降级——但**折行只许发生在页签之间**。
+   所以页签必须和收起按钮分开两个容器：同处一个 flex-wrap 时按钮会独自掉到
+   第二行，上面留一条空白带（实测 tabsHeight 49→83、按钮 top 差 34px）。 */
+.wb-drawer-tabs { display: flex; align-items: center; gap: 5px; }
+.wb-drawer-tab-list { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: 4px; }
+.wb-drawer-tabs > button:not(.wb-drawer-collapse),
+.wb-drawer-tab-list > button { padding: 6px; }
 .wb-context-terminal-wrap { display: flex; min-width: 0; min-height: 0; flex: 1; padding: 0; background: var(--viz-terminal); }
 .wb-context-terminal { min-width: 0; min-height: 0; flex: 1; overflow: hidden; padding: 6px 4px 4px; }
 .wb-context-terminal .xterm { height: 100%; }

@@ -4,37 +4,15 @@ import { api, pollJob } from "@/lib/api"
 import type { SamplePackage, SamplePackageEntry, SamplePackagePreview, SamplePackageTarget, SampleTargetAnalysis } from "@/lib/types"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
+import { buildTree, binaryFormats, sampleAbsPath, SAMPLE_PATH_MIME } from "@/lib/samples"
+import type { SampleTreeNode } from "@/lib/samples"
 import { DirectoryPickerDialog } from "@/views/reverse/DirectoryPickerDialog"
 
 type Filter = "all" | "candidate" | "analyzed" | "unanalyzed"
-type TreeNode = { name: string; path: string; directory: boolean; entry?: SamplePackageEntry; children: TreeNode[] }
-const binaryFormats = new Set(["pe", "elf", "mach-o"])
+// 内容树构造 / 绝对路径拼接 / 二进制格式集合统一在 lib/samples.ts——右侧抽屉的
+// 「样本」页拖出条目时用的是同一套口径，两处各写一份必然漂移。
+type TreeNode = SampleTreeNode
 const sizeText = (n: number) => n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB"
-// 绝对磁盘路径 = 内容树根（tree_ref，项目内 trees/ 绝对路径）+ 包内相对路径。
-// 分隔符跟随 tree_ref（Windows 反斜杠 / POSIX 斜杠），避免混合分隔符。
-const sampleAbsPath = (treeRef: string, relPath: string) => {
-  const sep = treeRef.includes("\\") ? "\\" : "/"
-  const base = treeRef.replace(/[\\/]+$/, "")
-  return base + sep + (sep === "\\" ? relPath.replace(/\//g, "\\") : relPath)
-}
-
-function buildTree(entries: SamplePackageEntry[]): TreeNode {
-  const root: TreeNode = { name: "分析包", path: "", directory: true, children: [] }
-  for (const entry of entries) {
-    let parent = root
-    const parts = entry.path.split("/").filter(Boolean)
-    parts.forEach((part, index) => {
-      const path = parts.slice(0, index + 1).join("/")
-      let child = parent.children.find((node) => node.name === part)
-      if (!child) { child = { name: part, path, directory: index < parts.length - 1, children: [] }; parent.children.push(child) }
-      if (index === parts.length - 1) { child.directory = false; child.entry = entry }
-      parent = child
-    })
-  }
-  const sort = (node: TreeNode) => { node.children.sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)); node.children.forEach(sort) }
-  sort(root)
-  return root
-}
 
 // 轨门控（2026-10-17，与 BrowserView 同款）：CTF 题面走对话附件 +
 // bb_add_asset（challenge-asset 流），没有分析包上传工作流——左导航已对 CTF
@@ -200,7 +178,7 @@ function SampleAnalysisBody({ pid, onOpenBinary }: { pid: string; onOpenBinary: 
     if (!matches(node)) return null
     const open = Boolean(query.trim()) || expanded.has(node.path)
     return <div key={node.path || "root"}>
-      <div draggable={node.path !== "" && !pkg?.linked} onDragStart={(event) => event.dataTransfer.setData("text/sample-path", node.path)} onDragOver={(event) => node.directory && event.preventDefault()} onDrop={(event) => { if (!node.directory) return; event.preventDefault(); const source = event.dataTransfer.getData("text/sample-path"); if (source) void move(source, node.path) }} onContextMenu={(event) => { if (!node.path) return; event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, path: node.path }) }} className={cn("flex items-center gap-1 rounded px-2 py-1 text-[11px] hover:bg-accent/40", selectedPath === node.path && "bg-primary/10 text-primary")} style={{ paddingLeft: 8 + depth * 14 }} onClick={() => node.directory ? toggle(node.path) : setSelectedPath(node.path)} onDoubleClick={() => { if (!node.entry || !binaryFormats.has(node.entry.format)) return; if (node.entry.sha256 && registered.has(node.entry.sha256)) onOpenBinary(node.entry.sha256) }}>
+      <div draggable={node.path !== "" && !pkg?.linked} onDragStart={(event) => event.dataTransfer.setData(SAMPLE_PATH_MIME, node.path)} onDragOver={(event) => node.directory && event.preventDefault()} onDrop={(event) => { if (!node.directory) return; event.preventDefault(); const source = event.dataTransfer.getData(SAMPLE_PATH_MIME); if (source) void move(source, node.path) }} onContextMenu={(event) => { if (!node.path) return; event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, path: node.path }) }} className={cn("flex items-center gap-1 rounded px-2 py-1 text-[11px] hover:bg-accent/40", selectedPath === node.path && "bg-primary/10 text-primary")} style={{ paddingLeft: 8 + depth * 14 }} onClick={() => node.directory ? toggle(node.path) : setSelectedPath(node.path)} onDoubleClick={() => { if (!node.entry || !binaryFormats.has(node.entry.format)) return; if (node.entry.sha256 && registered.has(node.entry.sha256)) onOpenBinary(node.entry.sha256) }}>
         {node.directory ? (open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />) : <span className="size-3" />} {node.directory ? <FolderOpen className="size-3.5 shrink-0" /> : node.entry?.candidate && binaryFormats.has(node.entry.format) ? <FileCode2 className="size-3.5 shrink-0" /> : <FileText className="size-3.5 shrink-0" />}<span className="min-w-0 flex-1 truncate">{node.name}</span>{node.entry && <span className="text-[9px] text-muted-foreground">{node.entry.format.toUpperCase()}</span>}{node.entry?.candidate && <span className={cn("size-1.5 rounded-full", (binaryFormats.has(node.entry.format) ? !!(node.entry.sha256 && registered.has(node.entry.sha256)) : !!reports[node.entry.path]?.analysis) ? "bg-primary" : "bg-muted-foreground/40")} />}
       </div>{node.directory && open && node.children.map((child) => renderNode(child, depth + 1))}
     </div>

@@ -11,6 +11,8 @@ import {
 } from "lucide-react"
 import { api, ApiError, errText } from "@/lib/api"
 import { MAX_DROPPED_FILES, collectDroppedFiles } from "@/lib/folderDrop"
+import { insertSampleRefText, readSampleDrop } from "@/lib/samples"
+import type { SampleDragRef } from "@/lib/samples"
 import { ORCHESTRATOR, isControllerAgent, pickAgent } from "@/lib/agents"
 import type {
   AttachmentInfo, ChatAgent, ChatMcpServer, ChatMessage, ChatThread, ChatThreadError,
@@ -862,10 +864,32 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
       uploadOne(key, f)
     }
   }
+  // 样本条目拖进输入框 = 插入一行引用文本（**不是**上传附件）：分析包里的文件
+  // 通常是成品固件/游戏（几十 GB），传一份副本既慢又没意义；agent 手上有宿主文件
+  // 工具，给它绝对路径就够了。按光标位置插入，连续拖多个样本是追加而非覆盖。
+  const insertSampleRef = (ref: SampleDragRef) => {
+    const el = inputRef.current
+    // 没聚焦时 selectionStart 往往是 0——那不是「用户把光标放在开头」，而是「没有
+    // 光标」。这种情况一律追加到末尾，否则拖进来的引用会悄悄跑到整段文字最前面。
+    const focused = !!el && document.activeElement === el
+    const { value: next, caret } = insertSampleRefText(
+      input, ref, focused ? el.selectionStart : input.length, focused ? el.selectionEnd : input.length)
+    setInput(next)
+    setErr(null)
+    requestAnimationFrame(() => {
+      el?.focus()
+      el?.setSelectionRange(caret, caret)
+    })
+  }
   // Directory entries must be consumed from the original drop event. Reconstructing a new
   // DataTransfer from its DataTransferItems is browser-dependent and silently drops entries.
   const dropFiles = async (dt: DataTransfer | null) => {
     if (!dt) return
+    // 样本引用（右侧抽屉「样本」页拖过来的文件）**必须在第一个 await 之前读**：
+    // DataTransfer 只在 drop 处理器的同步段内有效，一旦让出（collectDroppedFiles
+    // 要读目录项）再 getData 一律返回空串——表现为「拖了没反应」且不报错。
+    const sample = readSampleDrop(dt)
+    if (sample) { insertSampleRef(sample); return }
     setDropping("正在读取拖入内容…")
     try {
       const { files, skipped, overflow } = await collectDroppedFiles(dt, {

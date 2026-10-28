@@ -55,15 +55,28 @@ MAX_HTML_BYTES = 8 * 1024 * 1024
 #: 两者串起来 42 秒才失败。超预算就带着当前已有结果返回，把「再等等」变成「就这样」。
 TOTAL_BUDGET_S = 35.0
 
-# WAF / 反爬 / 验证页特征。命中即认为「拿到的不是正文」——这类页面往往
-# HTTP 200 + 十几 KB HTML，只看长度会误判成成功（FreeBuf 实测就返回阿里云
-# 滑块页 16KB，正文 0 字）。
+# WAF / 反爬 / 验证页特征 —— **挑战页独占**。命中即认为「拿到的不是正文」：
+# 这类页面往往 HTTP 200 + 十几 KB HTML，只看长度会误判成成功（FreeBuf 实测
+# 返回阿里云滑块页 16KB，正文 0 字）。这些词在正常内容页里不会出现。
 _WAF_MARKERS = (
     "aliyun_waf", "aliyunCaptcha", "CF_APP_WAF", "captcha-container",
     "acw_sc__v2", "cf-browser-verification", "challenge-platform",
     "Just a moment...", "Attention Required! | Cloudflare",
-    "Enable JavaScript and cookies to continue", "g-recaptcha",
-    "h-captcha", "geetest", "访问验证", "人机验证", "安全验证",
+    "Enable JavaScript and cookies to continue",
+)
+
+# 「可嵌入组件类」特征：**正常页面也会带**，不能单凭它判风控。
+#
+# 2026-10-28 FreeBuf 实测：每篇文章的页头都有 `<div id="geetest-button">`
+# （登录/注册的极验占位组件），原文里 `geetest` 命中一次 → 命中即判 failed，
+# 于是**正文已经完整拿到（2612 字 / 6 个标题 / 12 张图）也照样报「站点启用了
+# 人机验证」**。同理，「安全验证」这类中文短语在讲验证码/2FA 的文章里本就常见。
+#
+# 判据改成「命中 **且** 没取到正文」：真滑块页的正文恒为 0~474 字（实测 FreeBuf
+# 渲染后 474 字全是 CF_APP_WAF 脚本片段），而能拿到 400 字以上正文的页面不可能
+# 是它还停在挑战页。
+_WAF_SOFT_MARKERS = (
+    "g-recaptcha", "h-captcha", "geetest", "访问验证", "人机验证", "安全验证",
 )
 
 #: **交互式挑战**特征：必须真人点/拖才能过，或页面本身就是一层纯挑战壳。
@@ -204,6 +217,25 @@ def default_fetch(url: str, timeout: float = 25.0) -> tuple[int, str, str]:
     return resp.status, html, final
 
 
+def _client_hints(ua: str = UA_DESKTOP) -> dict[str, str]:
+    """按 UA 生成**自洽的** client hints 头。
+
+    **为什么必须有**（2026-10-28 FreeBuf 实测）：阿里云 WAF 会核对「UA 声称的浏览器」
+    与 `sec-ch-ua` 是否一致。只改 UA 而不发 client hints / 发的还是 HeadlessChrome
+    品牌 → 判定为伪装 → 返回 16KB 滑块壳页。无头 Chromium 的四组对照实验：
+    仅 UA = 拦；**UA + sec-ch-ua = 过**；仅 stealth 补丁（抹 `navigator.webdriver`）
+    = 拦；两者都加 = 过 —— 决定性变量是 client hints，不是 webdriver。
+    """
+    m = re.search(r"Chrome/(\d+)", ua or "")
+    major = m.group(1) if m else "124"
+    return {
+        "sec-ch-ua": f'"Chromium";v="{major}", "Google Chrome";v="{major}", '
+                     f'"Not-A.Brand";v="99"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+    }
+
+
 def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
     """Playwright 渲染 → (html, final_url)。仅兜底路径调用。
 
@@ -218,6 +250,11 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
     只有滚到可视区才挂载真实内容，否则 `<ne-card data-card-name="codeblock">`
     里只有一个带高度的空 div。实测同一篇文章：不滚动时 11 个代码块只挂载 1 个，
     滚动后 11/11 全部挂载。不滚就只能拿到一句「代码块在这里」的空壳。
+
+    **UA 必须配 client hints**（2026-10-28）：只改 UA 等于自报「UA 是 Chrome、
+    TLS/头部却没有 Chrome 的 client hints」——阿里云 WAF 直接判伪装。实测加
+    `sec-ch-ua` 三件套后同一篇文章从「滑块页 / 0 字」变成「正文 2612 字 / 6 个标题 /
+    12 张图」，成本 3.9 秒。详见 `_client_hints`。
     """
     import asyncio
 
@@ -231,6 +268,7 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
                     locale="zh-CN",
                     viewport={"width": 1280, "height": 900},
                     ignore_https_errors=True,
+                    extra_http_headers=_client_hints(UA_DESKTOP),
                 )
                 page = await ctx.new_page()
                 await page.goto(url, timeout=int(timeout * 1000),
@@ -265,22 +303,40 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
 
 # ---------- 质量判定 ----------
 
-def waf_marker_hit(html: str) -> str:
-    """返回命中的 WAF/验证特征词（'' = 未命中）。"""
+def waf_marker_hit(html: str, text: str = "") -> str:
+    """返回命中的 WAF/验证特征词（'' = 未命中）。
+
+    `text` 是同一页面已提取出的正文。**软特征（可嵌入组件类）只在没取到正文时
+    才算数**：FreeBuf 的每篇文章页头都有极验登录组件（`<div id="geetest-button">`），
+    按「命中词」判会把 2612 字的完整正文判成风控（2026-10-28 实测）。
+    默认 `text=""` 时软特征仍生效 —— 纯字符串调用（老测试、告警文案）语义不变。
+    """
     low = html[:60000].lower()      # 特征都在头部；不必扫全页
     for marker in _WAF_MARKERS:
+        if marker.lower() in low:
+            return marker
+    if len(text or "") >= MIN_CONTENT_CHARS:
+        # 正文已经到手，页面不可能还停在挑战壳上 → 软特征是页面自带的组件
+        return ""
+    for marker in _WAF_SOFT_MARKERS:
         if marker.lower() in low:
             return marker
     return ""
 
 
-def hard_challenge_hit(html: str) -> str:
+def hard_challenge_hit(html: str, text: str = "") -> str:
     """返回命中的**交互式**挑战特征（'' = 可救 / 未命中）。
 
     判据是「命中特征词 **且** 页面是纯挑战壳（体量小于阈值）」：
     真实内容页也常带 `acw_sc__v2` 这类算 cookie 的脚本，渲染一层就过；只有那种
     2~4KB、除了挑战脚本什么都没有的页面才是真过不去。单看特征词会白白丢掉能读的站。
+
+    **正文已到手时一律不算挑战壳**（2026-10-28）：`geetest` 也在软特征里，短文章
+    （原页 <8KB）配一个页头极验登录组件就会命中「体量小 + 特征词」→ 被判成
+    「渲染也没用」，明明正文就在手里。真挑战壳的正文恒为 0 字。
     """
+    if len(text or "") >= MIN_CONTENT_CHARS:
+        return ""
     low = html[:60000].lower()
     if len(html) > _HARD_CHALLENGE_MAX_CHARS:
         return ""
@@ -1007,9 +1063,9 @@ def read_article(url: str, *,
         md, text, meta = _extract(html, result.final_url)
         result.engine = "http"
 
-    waf = waf_marker_hit(html) if html else ""
+    waf = waf_marker_hit(html, text) if html else ""
     # 交互式挑战：渲染也过不去，**跳过兜底**把失败立刻说清楚（省 20 秒干等）
-    challenge = hard_challenge_hit(html) if html else ""
+    challenge = hard_challenge_hit(html, text) if html else ""
     if challenge:
         result.warnings.append(f"站点要求交互式验证（{challenge}），无头渲染无法通过")
     elif waf:
@@ -1038,7 +1094,8 @@ def read_article(url: str, *,
                     result.final_url = rfinal or result.final_url
                     # **重新判定**渲染后的页面是否仍是风控页（FreeBuf 渲染后
                     # 仍是阿里云滑块，只清旧告警就等于把验证页当正文交付）。
-                    rwaf = waf_marker_hit(rhtml)
+                    # 正文一并传进去：软特征（极验登录组件）只有正文不足时才算数。
+                    rwaf = waf_marker_hit(rhtml, text)
                     result.warnings = []
                     if rwaf:
                         waf = rwaf
