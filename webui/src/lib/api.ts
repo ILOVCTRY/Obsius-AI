@@ -15,7 +15,7 @@ import type {
   IntelArticle, IntelBrief, IntelBriefMeta,
   IntelFeed, IntelOverview, IntelProfile, IntelSearchHistoryItem, IntelVaultConfig, IntelVaultInfo, VaultNode,
   VaultSearchHit, IntelLearningProfile, IntelPlan, IntelPlanMeta,
-  IntelReadResult, IntelReadAction,
+  IntelReadResult, IntelReadAction, IntelLoginStart, IntelLoginStatus,
   Expert, ExpertBody, GatewayConfig, CapabilityInventory, OrchPersona, OwnerRule, PackRole, PhaseGoal, PhaseInfo, ProjectDetail, ProjectMeta, RatingRule,
   AgentToolsResponse,
   Proposal, ProposalOrigin, RoleInfo, RouteHit,
@@ -1181,6 +1181,14 @@ export const api = {
   },
   intelReadActions: () =>
     http<{ actions: IntelReadAction[] }>("/api/intel/read/actions"),
+
+  /** 「一键登录」：后端弹真实浏览器等人工扫码，返回登录 Job id。
+   *  created=false 表示已有登录 Job 在跑（复用，不重复弹窗）。 */
+  intelReadLogin: () =>
+    http<IntelLoginStart>("/api/intel/read/login", { method: "POST" }),
+  /** 登录态速查：决定失败卡片显示「一键登录」还是「重新登录」。 */
+  intelReadLoginStatus: () =>
+    http<IntelLoginStatus>("/api/intel/read/login/status"),
 
   /** 阅读器 AI 问答（SSE）。用 fetch 手写流解析：EventSource 只能 GET 且
    *  不能带 body，这里要 POST 整篇文章上下文。返回的 Promise 在流结束时

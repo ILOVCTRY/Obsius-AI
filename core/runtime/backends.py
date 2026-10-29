@@ -325,7 +325,7 @@ class WSLBackend(NativeBackend):
 #: L2 默认容器镜像（pentest-tools-container-m0）：Debian slim + CTF 全向工具箱。
 #: 构建脚本 scripts/build_pentest_box.py（tools/pentest-box/Dockerfile：apt 三层 →
 #: pip 六组 → gem → pwndbg/gef → GitHub release 二进制）。tag 改版两处同步。
-DEFAULT_PENTEST_IMAGE = "cyberstrike/pentest-box:0.3"
+DEFAULT_PENTEST_IMAGE = "cyberstrike/pentest-box:0.5"
 
 
 def docker_network(net: str) -> str:
@@ -384,6 +384,82 @@ _DEVICE_ERROR_MARKERS = ("error gathering device information",
                          "no such file or directory")
 
 
+# ---------------------------------------------------------------- daemon 熔断
+#
+# 2026-10-29：Docker Desktop 没启动时，**每次** docker 调用都要付一次
+# 「CLI 冷启 + 连不上 npipe」的代价 —— 实测 2.5~3.1s（3 次：3092/2901/2462ms）。
+# 这个开销发生在 `_docker` 里面，也就是**在 environment_recovery 之前**：
+# daemon 类是 recoverable=False（recovery.py），恢复器一个动作都不做，只回
+# 「不允许自动恢复」；但为走到那一步，调用方已经白等了 3s。
+#
+# 为什么这才是指标「12 次 / 整段时间无法执行命令」的真实成因：
+#   · recovery 侧 denied 时会 `_release()` 回滚计数 → 同一 key 永远不 exhausted，
+#     所以每次都会重新走一遍；
+#   · 而真正贵的不是 recovery 的判定（纯内存），是它前面那 3s 的 docker CLI。
+#
+# 修法：在 `_docker` 入口加**按 daemon 的短路窗口**——一旦确认 daemon 连不上，
+# 后续 N 秒内的 docker 调用直接抛同一类 BackendError，不再 fork CLI。
+#
+# 安全边界（这条必须守住）：熔断**不改变任何判定结果**，只是把「必然失败的
+# 结论」提前。它不禁用 docker、不降级到 host、不吞异常 —— 抛的还是同一个
+# BackendError，上层 classify 出来的还是 docker_daemon_unavailable。
+# 窗口有上限（默认 15s），且 `reset_docker_daemon_circuit()` 可在用户显式
+# 说「我起了 Docker」时立刻探测，不会一断就锁死。
+_DOCKER_DAEMON_OPEN_SECONDS = 15.0
+
+#: 熔断状态：(open_until_monotonic, 最后一条原始错误)。None=当前没有熔断。
+_DAEMON_BREAKER: tuple[float, str] | None = None
+_DAEMON_BREAKER_LOCK = threading.Lock()
+# 窗口过期后只允许一个请求试探，避免并发请求一起冷启 docker CLI。
+_DAEMON_PROBE_LOCK = threading.Lock()
+
+#: 判定「daemon 连不上」的 stderr 特征。`DockerBackend._docker` 直接复用这一份
+#: —— 判据与「开熔断」必须同源，否则会出现「熔断了但错误不匹配」这类静默错位。
+_DAEMON_DOWN_MARKERS = (
+    "failed to connect to the docker api",
+    "is the docker daemon running",
+    "dockerdesktoplinuxengine",
+    "cannot connect to the docker daemon",
+)
+
+
+def reset_docker_daemon_circuit() -> None:
+    """清掉 daemon 熔断（显式诊断/测试时调用）。"""
+    global _DAEMON_BREAKER
+    with _DAEMON_BREAKER_LOCK:
+        _DAEMON_BREAKER = None
+
+
+def docker_daemon_circuit_open() -> bool:
+    """只读探测：熔断当前是否开着（供诊断/测试断言，不产生副作用）。"""
+    with _DAEMON_BREAKER_LOCK:
+        if _DAEMON_BREAKER is None:
+            return False
+        return time.monotonic() < _DAEMON_BREAKER[0]
+
+
+def _daemon_down_message(detail: str) -> str:
+    # 文案与 DockerBackend._docker 里抛的保持完全一致：上层靠子串
+    # "docker daemon 不可用" 分类（classify_backend_error），不能分叉。
+    return ("Docker daemon 不可用：请启动 Docker Desktop（Linux engine），"
+            f"或在 threat_class 允许时改用 host/wsl；当前命令未执行。{detail}")
+
+
+def _mark_daemon_down(detail: str) -> None:
+    global _DAEMON_BREAKER
+    with _DAEMON_BREAKER_LOCK:
+        _DAEMON_BREAKER = (time.monotonic() + _DOCKER_DAEMON_OPEN_SECONDS, detail)
+
+
+def _clear_daemon_breaker(expected: tuple[float, str] | None) -> None:
+    """成功的 docker 探测清除同一代熔断，不覆盖探测期间新开的状态。"""
+    global _DAEMON_BREAKER
+    with _DAEMON_BREAKER_LOCK:
+        if _DAEMON_BREAKER == expected:
+            _DAEMON_BREAKER = None
+
+
+
 def _is_kvm_device_error(outcome: "ExecOutcome") -> bool:
     if outcome.exit_code == 0:
         return False
@@ -431,29 +507,45 @@ class DockerBackend:
 
     def _docker(self, argv: list[str], timeout: float,
                 abort_event: threading.Event | None = None) -> ExecOutcome:
+        # daemon 熔断（2026-10-29）：已知连不上就直接抛，不再 fork CLI 白等 2.5~3.1s。
+        # 抛的仍是同一个 BackendError，上层分类结果不变 —— 只省时间，不改语义。
+        with _DAEMON_BREAKER_LOCK:
+            breaker = _DAEMON_BREAKER
+        probe_owner = False
+        if breaker is not None:
+            now = time.monotonic()
+            if now < breaker[0]:
+                raise BackendError(_daemon_down_message(
+                    f"（{int(breaker[0] - now)}s 内不再重试 CLI）"))
+            # 半开窗口：一个请求持探测锁并重新连接；并发请求不再各 fork 一次。
+            probe_owner = _DAEMON_PROBE_LOCK.acquire(blocking=False)
+            if not probe_owner:
+                raise BackendError(_daemon_down_message("（daemon 恢复探测正在进行）"))
         try:
-            proc = subprocess.Popen(
-                [self.docker_cmd, *argv], stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                errors="replace", creationflags=NO_WINDOW_FLAGS,
-            )
-        except OSError as e:
-            raise BackendError(
-                f"Docker CLI 不可用: {e}。请启动 Docker Desktop，或改用允许的 host/wsl runtime"
-            ) from e
-        outcome = _execute_piped(proc, timeout, abort_event)
-        daemon_error = outcome.stderr.lower()
-        if outcome.exit_code != 0 and any(marker in daemon_error for marker in (
-                "failed to connect to the docker api",
-                "is the docker daemon running",
-                "dockerdesktoplinuxengine",
-                "cannot connect to the docker daemon",
-        )):
-            raise BackendError(
-                "Docker daemon 不可用：请启动 Docker Desktop（Linux engine），"
-                "或在 threat_class 允许时改用 host/wsl；当前命令未执行。"
-            )
-        return outcome
+            try:
+                proc = subprocess.Popen(
+                    [self.docker_cmd, *argv], stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    errors="replace", creationflags=NO_WINDOW_FLAGS,
+                )
+            except OSError as e:
+                raise BackendError(
+                    f"Docker CLI 不可用: {e}。请启动 Docker Desktop，或改用允许的 host/wsl runtime"
+                ) from e
+            outcome = _execute_piped(proc, timeout, abort_event)
+            daemon_error = (outcome.stderr or "").lower()
+            if outcome.exit_code != 0 and any(
+                    marker in daemon_error for marker in _DAEMON_DOWN_MARKERS):
+                detail = (outcome.stderr or "").strip().splitlines()
+                _mark_daemon_down(detail[0][:200] if detail else "")
+                raise BackendError(_daemon_down_message(""))
+            # 任何非 daemon-down 响应（包括容器命令自己的非零退出）说明
+            # CLI 已不再报告连接故障；只清除探测启动前见到的同一代状态。
+            _clear_daemon_breaker(breaker)
+            return outcome
+        finally:
+            if probe_owner:
+                _DAEMON_PROBE_LOCK.release()
 
     def _run_container(self, build, timeout: float,
                        abort_event: threading.Event | None = None,

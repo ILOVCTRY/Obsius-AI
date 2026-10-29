@@ -41,6 +41,9 @@ interface ChatTurn {
 
 type LoadState = "loading" | "ready" | "failed"
 
+/** 「一键登录」Job 的前端状态：idle=没在登录，polling=浏览器已弹出等扫码 */
+type LoginState = "idle" | "polling" | "success" | "failed"
+
 export function ReaderView({ url, title, onClose, onOpenExternal }: {
   url: string
   /** 列表里已知的标题：先显示，避免抓取期间空白 */
@@ -54,6 +57,9 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   const [error, setError] = useState("")
   const [anchor, setAnchor] = useState<SelectionAnchor | null>(null)
   const [actions, setActions] = useState<IntelReadAction[]>([])
+  const [loginState, setLoginState] = useState<LoginState>("idle")
+  const [loginMsg, setLoginMsg] = useState("")
+  const [alreadyLoggedIn, setAlreadyLoggedIn] = useState(false)
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [question, setQuestion] = useState("")
   const [busy, setBusy] = useState(false)
@@ -89,6 +95,60 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   useEffect(() => {
     api.intelReadActions().then((r) => setActions(r.actions)).catch(() => {})
   }, [])
+
+  // 「一键登录」（2026-10-29）：知乎这类站未登录访问专栏文章一律 40362，
+  // 界面上给「弹浏览器 → 人工扫码 → 成功自动重抓」的一条龙，而不是让用户
+  // 开终端跑脚本。
+  // 判据用后端返回的**结构化字段** `login_hint`，不匹配 errors 文案——
+  // 文案是可读的、会被改的，一旦改字按钮就悄悄消失且没有测试会红。
+  const needsLogin = state === "failed" && !!article?.login_hint
+
+  useEffect(() => {
+    if (!needsLogin) return
+    let gone = false
+    api.intelReadLoginStatus()
+      .then((r) => { if (!gone) setAlreadyLoggedIn(r.ready) })
+      .catch(() => {})
+    return () => { gone = true }
+  }, [needsLogin])
+
+  const startLogin = useCallback(async () => {
+    if (loginState === "polling") return
+    setLoginState("polling")
+    setLoginMsg("正在弹出浏览器…")
+    try {
+      const { job_id } = await api.intelReadLogin()
+      // 轮询登录 Job：登录要等真人扫码（最多 5 分钟），2s 一次足够。
+      const deadline = Date.now() + 6 * 60_000
+      for (;;) {
+        if (Date.now() > deadline) {
+          setLoginState("failed")
+          setLoginMsg("登录等待超时，请重试")
+          return
+        }
+        await new Promise((r) => setTimeout(r, 2000))
+        const job = await api.job(job_id)
+        if (job.status === "running") {
+          setLoginMsg("浏览器已弹出，请在窗口里登录…")
+          continue
+        }
+        const result = (job.result ?? {}) as { ok?: boolean; reason?: string }
+        if (job.status === "done" && result.ok) {
+          setLoginState("success")
+          setLoginMsg("登录成功，正在重新读取文章…")
+          await load(true)          // 登录态已落盘，强制重抓
+          setLoginState("idle")
+          return
+        }
+        setLoginState("failed")
+        setLoginMsg(job.error || result.reason || "登录未完成")
+        return
+      }
+    } catch (e) {
+      setLoginState("failed")
+      setLoginMsg(errText(e))
+    }
+  }, [loginState, load])
 
   // 划词浮层：只在左键拖选产生非空选区时出现；点别处/滚动即刻收起。
   // 用 mouseup 而非 selectionchange：后者每次光标移动都触发，浮层会闪。
@@ -336,11 +396,26 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
               <div className="mx-auto max-w-md space-y-3 rounded border border-amber-500/40 bg-amber-500/5 p-4 text-xs">
                 <p className="font-medium text-amber-600 dark:text-amber-500">未能提取到正文</p>
                 <p className="text-muted-foreground">{error || "站点可能有验证或登录限制。"}</p>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Button size="sm" className="h-7 text-[10px]" onClick={() => void load(true)}>重试</Button>
                   <Button size="sm" variant="outline" className="h-7 text-[10px]"
                           onClick={() => onOpenExternal(article?.final_url || url)}>用浏览器打开原文</Button>
+                  {needsLogin && (
+                    <Button size="sm" variant="outline"
+                            className="h-7 border-emerald-500/50 text-[10px] text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-500"
+                            disabled={loginState === "polling"}
+                            onClick={() => void startLogin()}>
+                      {loginState === "polling" ? "等待登录…"
+                        : alreadyLoggedIn ? "重新登录" : "一键登录"}
+                    </Button>
+                  )}
                 </div>
+                {loginMsg && (
+                  <p className={cn("text-[10px]",
+                      loginState === "failed" ? "text-red-500" : "text-muted-foreground")}>
+                    {loginMsg}
+                  </p>
+                )}
               </div>
             )}
 

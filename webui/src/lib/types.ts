@@ -1944,6 +1944,9 @@ export interface IntelReadResult {
   errors: string[]
   warnings: string[]
   cached: boolean
+  /** 需要人工登录才可能读到时的站点标识（如 "zhihu"），否则空。
+   *  前端据此显示「一键登录」，**不解析 errors 文案**。 */
+  login_hint: string
 }
 
 /** 划线浮动菜单动作（GET /api/intel/read/actions） */
@@ -1951,6 +1954,19 @@ export interface IntelReadAction {
   key: string
   label: string
   prompt: string
+}
+
+/** 「一键登录」提交回执（POST /api/intel/read/login） */
+export interface IntelLoginStart {
+  job_id: string
+  /** false = 已有登录 Job 在跑，复用而不是新起（profile 是进程级排他锁） */
+  created: boolean
+}
+
+/** 登录态速查（GET /api/intel/read/login/status） */
+export interface IntelLoginStatus {
+  ready: boolean
+  locked: boolean
 }
 
 export interface IntelProfile {

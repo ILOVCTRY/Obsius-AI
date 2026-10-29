@@ -4,7 +4,14 @@
     from core.runtime import ExecutionGateway, GatewayDenied, HostDetector, allowed_runtimes
 """
 
-from core.runtime.backends import BackendError, DockerBackend, NativeBackend, WSLBackend
+from core.runtime.backends import (
+    BackendError,
+    DockerBackend,
+    NativeBackend,
+    WSLBackend,
+    docker_daemon_circuit_open,
+    reset_docker_daemon_circuit,
+)
 from core.runtime.detector import CapabilityInventory, HostDetector
 from core.runtime.gateway import (
     DEFAULT_CMD_TIMEOUT,
@@ -46,6 +53,8 @@ __all__ = [
     "WSLBackend",
     "DockerBackend",
     "BackendError",
+    "docker_daemon_circuit_open",
+    "reset_docker_daemon_circuit",
     "allowed_runtimes",
     "EnvironmentErrorCategory",
     "EnvironmentErrorKind",

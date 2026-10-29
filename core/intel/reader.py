@@ -77,7 +77,37 @@ _WAF_MARKERS = (
 # 是它还停在挑战页。
 _WAF_SOFT_MARKERS = (
     "g-recaptcha", "h-captcha", "geetest", "访问验证", "人机验证", "安全验证",
+    # 知乎 zse-ck 挑战壳（2026-10-29 实测）：584B，`<meta id="zh-zse-ck">` + 一段
+    # 算 `__zse_ck` cookie 的脚本。**故意放进软特征而不是硬挑战**——它正好是
+    # 「渲染一层就能过」的类型，硬挑战会让阅读器跳过渲染、白白放弃唯一出路。
+    "zh-zse-ck",
+    # 知乎登录态校验失败时的 JSON 错误体（281B）：
+    # `{"error":{"message":"您当前请求存在异常…","code":40362}}`。
+    # 实测连「有头真实 Chrome + 持久 profile + 自然点击路径」都拿不到，
+    # 只有带登录态才能过 —— 所以它必须能触发渲染兜底（软特征即可）。
+    '"code":40362',
 )
+
+#: 已知站点的**可执行建议**：失败时把「怎么办」直接写进 errors，而不是只报现象。
+#: 元组 = (特征词, 站点标识, 建议文案)。站点标识非空表示「登录后可解」，
+#: 会写进 `ReadResult.login_hint`，前端据此显示「一键登录」按钮——
+#: **前端不解析文案**，改字不会让按钮消失。
+_SITE_ADVICE = (
+    ("zh-zse-ck", "zhihu",
+     "知乎专栏需要先过 zse-ck 校验。点「一键登录」扫码一次，之后自动复用登录态。"),
+    ('"code":40362', "zhihu",
+     "知乎判定本次请求异常（code 40362）。未登录访问专栏文章会被这样拦下，"
+     "点「一键登录」扫码一次即可复用登录态。"),
+)
+
+
+def site_advice(html: str) -> tuple[str, str]:
+    """命中已知站点时返回 `(站点标识, 建议文案)`；未命中返回 `("", "")`。"""
+    low = (html or "")[:60000].lower()
+    for marker, site, advice in _SITE_ADVICE:
+        if marker.lower() in low:
+            return site, advice
+    return "", ""
 
 #: **交互式挑战**特征：必须真人点/拖才能过，或页面本身就是一层纯挑战壳。
 #:
@@ -118,6 +148,9 @@ class ReadResult:
     chars: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: 需要人工登录才可能读到时的站点标识（如 ``"zhihu"``），否则为空。
+    #: 前端据此显示「一键登录」并调 `POST /api/intel/read/login`。
+    login_hint: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -126,6 +159,10 @@ class ReadResult:
             "site": self.site, "author": self.author, "published": self.published,
             "engine": self.engine, "status": self.status, "chars": self.chars,
             "errors": self.errors, "warnings": self.warnings,
+            # 结构化提示：前端据此决定要不要显示「一键登录」按钮。
+            # **不能靠 errors 里的文案匹配**——文案是可读的、会被改的，
+            # 一旦改字按钮就悄悄消失，而且没有任何测试会红。
+            "login_hint": self.login_hint,
         }
 
 
@@ -236,6 +273,147 @@ def _client_hints(ua: str = UA_DESKTOP) -> dict[str, str]:
     }
 
 
+#: 阅读器专用浏览器 profile 目录（运行数据归口 data/）。
+#: **为什么单独一个 profile 而不是复用 core/browser 的**：那边是每项目一份、
+#: 由浏览器池长期持有（`user_data_dir` 是进程级排他锁），阅读器抢不到；而且
+#: 阅读器的渲染是一次性短生命周期，混进项目 profile 只会互相干扰。
+READER_PROFILE_DIR = "data/browser/reader-profile"
+
+#: 启用持久 profile 的开关文件。**存在才用**，不存在就走原来的临时 context。
+#: 用「文件存在」而不是环境变量：登录态是一次性人工动作，开关跟着 profile 走
+#: 才不会出现「换了个终端就失效」。`scripts/reader_login.py` 登录成功后写这个文件。
+READER_PROFILE_ENABLED = "data/browser/reader-profile.ready"
+
+
+def reader_profile_ready() -> bool:
+    """是否已有可复用的登录态 profile（登录脚本成功后才为 True）。"""
+    import os
+
+    return (os.path.exists(READER_PROFILE_ENABLED)
+            and os.path.isdir(READER_PROFILE_DIR))
+
+
+# ---------- 登录态采集（2026-10-29）----------
+#
+# 逻辑放这里而不是脚本里：API 的登录 Job 与 `scripts/reader_login.py` 必须是
+# **同一份判定与落盘逻辑**——检测哪个 cookie 算登录成功、开关文件写在哪、
+# profile 被占用时怎么报错。两处各写一份，改一处漏一处就是「命令行能登录、
+# 界面上永远失败」这类静默分叉。
+
+#: 登录成功的判据：知乎把登录态放在 `z_c0`（httpOnly 长期凭证）。
+#: `_zap`/`_xsrf` 未登录时也会下发，用它们判断会假阳性。**按域分流**：将来
+#: 加别的站点就在这里扩一行，检测/开关逻辑自动跟着走。
+LOGIN_COOKIE_BY_DOMAIN = {"zhihu.com": "z_c0"}
+LOGIN_ORIGIN = "https://www.zhihu.com/"
+#: 登录入口页：从首页点「登录」最自然；直接开 /signin 会被重定向绕一圈。
+LOGIN_START_URL = "https://www.zhihu.com/"
+#: 等待人工登录的上限（秒）。扫码/短信通常 1~2 分钟，给足 5 分钟。
+LOGIN_WAIT_S = 300
+
+
+def login_cookie_name(url: str) -> str:
+    """按站点返回登录凭证 cookie 名（'' = 未知的登录站）。"""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    for domain, name in LOGIN_COOKIE_BY_DOMAIN.items():
+        if host == domain or host.endswith("." + domain):
+            return name
+    return ""
+
+
+def profile_locked() -> bool:
+    """profile 是否被别的进程持有（Chromium 的进程级排他锁）。"""
+    import os
+
+    return os.path.exists(os.path.join(READER_PROFILE_DIR, "SingletonLock"))
+
+
+async def _has_login_cookie(ctx, cookie_name: str) -> bool:
+    for c in await ctx.cookies(LOGIN_ORIGIN):
+        if c.get("name") == cookie_name and c.get("value"):
+            return True
+    return False
+
+
+async def run_login_flow(*, headless: bool = False, wait_s: int = LOGIN_WAIT_S,
+                         progress: Callable[[str], None] | None = None
+                         ) -> dict:
+    """弹出浏览器让用户登录 → 检测到凭证 cookie 后写开关 → 返回结果 dict。
+
+    由 `scripts/reader_login.py`（命令行）与 API 的登录 Job 共用。**同步阻塞**
+    直到登录成功/超时——API 侧跑在 Job 线程里，前端轮询 Job 状态。
+
+    返回 `{"ok": bool, "reason": str, "cookies": int}`。
+    """
+    import os
+
+    def say(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    if profile_locked():
+        return {"ok": False,
+                "reason": "浏览器 profile 正被占用（可能有文章正在读取），稍等几秒再试",
+                "cookies": 0}
+    os.makedirs(READER_PROFILE_DIR, exist_ok=True)
+
+    import asyncio
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        # 有头 + 真实 Chrome：登录要扫码，必须真的把窗口给用户；知乎对
+        # 无头/Chromium 的检测更严。本机没有 Chrome 时退回 Chromium。
+        try:
+            ctx = await pw.chromium.launch_persistent_context(
+                READER_PROFILE_DIR, headless=headless, channel="chrome",
+                locale="zh-CN", viewport={"width": 1280, "height": 900},
+                ignore_https_errors=True)
+            say("已启动本机 Chrome")
+        except Exception:                     # noqa: BLE001
+            ctx = await pw.chromium.launch_persistent_context(
+                READER_PROFILE_DIR, headless=headless,
+                locale="zh-CN", viewport={"width": 1280, "height": 900},
+                ignore_https_errors=True)
+            say("本机 Chrome 不可用，已退回 Chromium")
+
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            try:
+                await page.goto(LOGIN_START_URL, timeout=40000,
+                                wait_until="domcontentloaded")
+            except Exception as e:            # noqa: BLE001
+                say(f"打开首页失败（{type(e).__name__}），请在窗口里手动访问")
+
+            say(f"请在弹出的浏览器里登录（最多等 {wait_s // 60} 分钟）…")
+            cookie = login_cookie_name(LOGIN_START_URL) or "z_c0"
+            ok = False
+            waited = 0
+            while waited < wait_s:
+                if await _has_login_cookie(ctx, cookie):
+                    ok = True
+                    break
+                await asyncio.sleep(2)
+                waited += 2
+                if waited % 30 == 0:
+                    say(f"…已等待 {waited} 秒，仍未见登录态")
+
+            if not ok:
+                return {"ok": False,
+                        "reason": f"{wait_s // 60} 分钟内没检测到登录态"
+                                  "（窗口关了或没完成登录）",
+                        "cookies": 0}
+            # 登录后停一下，让站点把会话相关的其它 cookie 也写全——
+            # 只存凭证 cookie 会在下一次请求时被判「会话不完整」。
+            await asyncio.sleep(2)
+            n = len(await ctx.cookies(LOGIN_ORIGIN))
+            say(f"登录成功（{n} 个 cookie）")
+        finally:
+            await ctx.close()
+
+    with open(READER_PROFILE_ENABLED, "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    return {"ok": True, "reason": "", "cookies": n}
+
+
 def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
     """Playwright 渲染 → (html, final_url)。仅兜底路径调用。
 
@@ -255,14 +433,39 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
     TLS/头部却没有 Chrome 的 client hints」——阿里云 WAF 直接判伪装。实测加
     `sec-ch-ua` 三件套后同一篇文章从「滑块页 / 0 字」变成「正文 2612 字 / 6 个标题 /
     12 张图」，成本 3.9 秒。详见 `_client_hints`。
+
+    **有登录态时改用持久 profile**（2026-10-29）：知乎专栏对未登录请求一律回
+    `code 40362`（实测连有头真实 Chrome + 自然点击路径都拦），只有带登录 cookie
+    才给正文。`scripts/reader_login.py` 人工登录一次后写入 `READER_PROFILE_ENABLED`，
+    此后这里自动 `launch_persistent_context` 复用那份 cookie。**没有该文件时行为
+    与以前完全一致**（临时 context、退出即销毁），不给不登录的站点多留任何痕迹。
     """
     import asyncio
 
     async def _run() -> tuple[str, str]:
         from playwright.async_api import async_playwright
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
-            try:
+            use_profile = reader_profile_ready()
+            ctx = None
+            browser = None
+            if use_profile:
+                import os
+
+                os.makedirs(READER_PROFILE_DIR, exist_ok=True)
+                # 持久 profile 自带 UA/视口；**只补 client hints 与语言**，
+                # 不再覆盖 user_agent —— 覆盖会与 profile 里已存的环境指纹打架，
+                # 反而更像伪装（这正是知乎 40362 的触发条件之一）。
+                ctx = await pw.chromium.launch_persistent_context(
+                    READER_PROFILE_DIR,
+                    headless=True,
+                    locale="zh-CN",
+                    viewport={"width": 1280, "height": 900},
+                    ignore_https_errors=True,
+                    extra_http_headers=_client_hints(UA_DESKTOP),
+                )
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            else:
+                browser = await pw.chromium.launch(headless=True)
                 ctx = await browser.new_context(
                     user_agent=UA_DESKTOP,
                     locale="zh-CN",
@@ -271,6 +474,7 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
                     extra_http_headers=_client_hints(UA_DESKTOP),
                 )
                 page = await ctx.new_page()
+            try:
                 await page.goto(url, timeout=int(timeout * 1000),
                                 wait_until="domcontentloaded")
                 await page.wait_for_timeout(1600)   # 让首屏 JS 渲染完
@@ -292,7 +496,13 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
                 html = await page.content()
                 return html, page.url
             finally:
-                await browser.close()
+                # 持久 profile 没有 browser 句柄，只能关 context；两者都判空，
+                # 否则「用了 profile 却去 browser.close()」会 AttributeError 把
+                # 已经拿到的正文一起吞掉。
+                if browser is not None:
+                    await browser.close()
+                elif ctx is not None:
+                    await ctx.close()
 
     try:
         return asyncio.run(asyncio.wait_for(_run(), timeout=timeout + 10))
@@ -1084,6 +1294,7 @@ def read_article(url: str, *,
         try:
             rhtml, rfinal = render(result.final_url)
         except Exception as e:                # noqa: BLE001 —— 兜底失败就按已有结果判
+            rhtml = ""
             result.errors.append(f"浏览器渲染失败：{type(e).__name__}: {e}")
         else:
             if rhtml:
@@ -1122,6 +1333,21 @@ def read_article(url: str, *,
                 "站点要求交互式验证（滑块/人机验证），无法自动读取；"
                 "请用「浏览器打开原文」" if challenge else
                 "站点启用了人机验证/风控，无法直接读取正文")
+        # 已知站点给可执行建议（知乎：点「一键登录」扫码即可复用登录态）。
+        # 放在 errors 而不是 warnings：errors 是前端显示失败原因的那一栏，
+        # 「怎么解决」必须和「为什么失败」出现在同一处。
+        # 站点标识同时写进 login_hint —— 前端按**结构化字段**显示登录按钮，
+        # 不解析这段文案（改字不会让按钮消失）。
+        site = ""
+        advice = ""
+        if html:
+            site, advice = site_advice(html)
+        if not site and need_render and rhtml:
+            site, advice = site_advice(rhtml)
+        if advice and advice not in result.errors:
+            result.errors.append(advice)
+        if site:
+            result.login_hint = site
     elif result.chars >= MIN_CONTENT_CHARS:
         result.status = "ok"
     elif result.chars >= FAIL_CONTENT_CHARS:

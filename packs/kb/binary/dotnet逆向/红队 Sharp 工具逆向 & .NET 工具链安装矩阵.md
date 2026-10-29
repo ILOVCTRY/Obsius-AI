@@ -61,6 +61,30 @@ powershell -c "[System.Reflection.Assembly]::LoadFile('target.exe').GetManifestR
 
 ## 工具安装矩阵
 
+### 项目容器（`pentest-box:0.4+`，已内置，无需安装）
+
+CTF / 红队演练绝大多数在项目容器里跑。0.4 起这三件已预装，**先确认再谈降级**：
+
+| 工具 | 用途 | 调用 |
+|---|---|---|
+| `monodis` | IL 反汇编（等价 ildasm），纯静态解析 | `monodis target.dll` |
+| `pedump` | 元数据/表结构 dump | `pedump --verify metadata target.dll` |
+| `ilspycmd` | 直接出 C# 源码，最快 | `ilspycmd target.dll` |
+| `dnfile` + `dncil` | 程序化取元数据 / 解全部 opcode | `python3 -c 'import dnfile'` |
+
+三个容易踩的坑（都是实测出来的，不是理论）：
+
+1. **`E: Unable to locate package` ≠ 源里没有**。镜像构建末尾 `rm -rf
+   /var/lib/apt/lists/*` 让容器处于无索引态。先 `apt-get update`（国内约 3 分钟，
+   要单独给足超时），再装。`mono-utils` 里是 `monodis` + `pedump`；
+   **`monop` 在 bookworm 里不存在**。
+2. **`dotnet tool install` 在 runtime-only 环境必失败**（`sdk-not-found`）。
+   要么装 SDK（+1.2GB），要么直拉 NuGet nupkg 解压后 `dotnet <ilspycmd.dll>` 跑
+   —— 后者是镜像采用的做法。
+3. **pypi.org 在国内超时**，装 Python 包加 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。
+   另外 `recovery.py` 的 pip 白名单**只管宿主 tools/venv**，不约束容器；
+   容器内 `pip3 install --break-system-packages` 直接可装。
+
 ### Windows（首选，dnSpyEx 是 GUI）
 
 ```powershell
@@ -78,9 +102,18 @@ choco install dnspy ilspy de4dot detect-it-easy
 ### Linux / macOS（无 dnSpyEx GUI，用 CLI）
 
 ```bash
-# ILSpy CLI 反编译
+# ILSpy CLI 反编译 —— **需要 SDK**；runtime-only 会报 sdk-not-found
 dotnet tool install -g ilspycmd
 ilspycmd target.exe -p -o outdir/         # 反编译到目录
+
+# 只有 runtime 时的替代：直拉 nupkg 解压后直接跑（镜像用的就是这个办法）
+curl -fsSL -o /tmp/i.nupkg \
+  https://api.nuget.org/v3-flatcontainer/ilspycmd/9.1.0.7988/ilspycmd.9.1.0.7988.nupkg
+unzip -qo /tmp/i.nupkg -d /opt/ilspy
+dotnet /opt/ilspy/tools/net8.0/any/ilspycmd.dll target.exe
+
+# mono 系的 monodis（不需要 dotnet，纯静态）
+sudo apt install mono-utils             # 先 apt-get update，否则 "Unable to locate"
 
 # de4dot 跨平台（需 mono 或 dotnet）
 dotnet de4dot.dll target.exe -o target-clean.exe

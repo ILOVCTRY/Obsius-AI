@@ -12679,6 +12679,31 @@ def create_app(
         return {"actions": [{"key": k, "label": v[0], "prompt": v[1]}
                             for k, v in reader_ai_mod.SELECTION_ACTIONS.items()]}
 
+    @app.post("/api/intel/read/login")
+    def intel_read_login():
+        """「一键登录」：弹真实浏览器让用户扫码，登录态存盘后阅读器自动复用。
+
+        **Job 而非同步请求**：登录要等真人扫码（最多 5 分钟），HTTP 请求等不了
+        这么久——返回 job_id，前端轮询 `/api/jobs/{id}`。
+        `submit_unique` 保证连点/多窗口只起一个登录浏览器（Chromium profile
+        是进程级排他锁，两个实例会直接冲突）。
+
+        **必须 asyncio.run 包一层**：`run_login_flow` 是 async 函数，Job 的
+        runner 是普通线程——直接 lambda 调用只会得到一个从未 await 的协程，
+        Job 秒「完成」但什么都没做（实测：contract 测试的 coroutine 警告暴露）。
+        """
+        job_id, created = app.state.jobs.submit_unique(
+            "reader-login",
+            lambda: asyncio.run(reader_mod.run_login_flow(
+                headless=False, progress=lambda m: log.info("reader-login: %s", m))))
+        return {"job_id": job_id, "created": created}
+
+    @app.get("/api/intel/read/login/status")
+    def intel_read_login_status():
+        """登录态速查：前端用它决定失败卡片显示「一键登录」还是「重新登录」。"""
+        return {"ready": reader_mod.reader_profile_ready(),
+                "locked": reader_mod.profile_locked()}
+
     # ---------- Job 轮询 ----------
 
     @app.get("/api/jobs/{job_id}")
