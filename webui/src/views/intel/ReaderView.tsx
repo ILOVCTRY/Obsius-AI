@@ -99,41 +99,27 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   useEffect(() => { void load() }, [load])
 
   useEffect(() => {
-    if (state !== "failed" || !article?.login_hint) return
+    if (state !== "failed" || !article?.login_hint || !window.desktopBrowser?.fetchZhihuArticle) return
     if (browserFetchAttempted.current === url) return
     browserFetchAttempted.current = url
     let cancelled = false
     setBrowserImportState("loading")
-    setBrowserImportMsg("正在请求已登录 Chrome 打开文章并导入正文…")
-    const run = async () => {
-      try {
-        const { task_id: taskId } = await api.intelReadBrowserTask(url)
-        const deadline = Date.now() + 90_000
-        while (Date.now() < deadline) {
-          if (cancelled) return
-          await new Promise((resolve) => setTimeout(resolve, 1500))
-          const task = await api.intelReadBrowserTaskStatus(taskId)
-          if (task.status === "failed") throw new Error(task.error || "已登录 Chrome 未能读取文章")
-          if (task.status === "done") {
-            const result = await api.intelReadImported(url)
-            if (cancelled) return
-            setArticle(result)
-            setState(result.status === "failed" ? "failed" : "ready")
-            setError(result.status === "failed" ? result.errors.join("；") : "")
-            setBrowserImportState(result.status === "failed" ? "failed" : "idle")
-            setBrowserImportMsg(result.status === "failed" ? "Chrome 页面未提取到可读正文。" : "")
-            return
-          }
-          setBrowserImportMsg("Chrome 正在打开文章并等待正文渲染…")
-        }
-        throw new Error("等待 Chrome 自动读取超时。请确认扩展已启用，并在 Chrome 中保持运行。")
-      } catch (e) {
+    setBrowserImportMsg("正在使用 CyberStrike 专用知乎会话读取文章…")
+    window.desktopBrowser.fetchZhihuArticle(url)
+      .then(() => api.intelReadImported(url))
+      .then((result) => {
+        if (cancelled) return
+        setArticle(result)
+        setState(result.status === "failed" ? "failed" : "ready")
+        setError(result.status === "failed" ? result.errors.join("；") : "")
+        setBrowserImportState(result.status === "failed" ? "failed" : "idle")
+        setBrowserImportMsg(result.status === "failed" ? "专用会话页面未提取到可读正文。" : "")
+      })
+      .catch((error) => {
         if (cancelled) return
         setBrowserImportState("failed")
-        setBrowserImportMsg(errText(e))
-      }
-    }
-    void run()
+        setBrowserImportMsg(errText(error))
+      })
     return () => { cancelled = true }
   }, [article?.login_hint, state, url])
 
@@ -157,22 +143,6 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
     return () => { gone = true }
   }, [needsLogin])
 
-  const loadImported = useCallback(async () => {
-    setBrowserImportState("loading")
-    setBrowserImportMsg("正在读取浏览器导入结果…")
-    try {
-      const result = await api.intelReadImported(url)
-      setArticle(result)
-      setState("ready")
-      setError("")
-      setBrowserImportState("idle")
-      setBrowserImportMsg("")
-    } catch (e) {
-      setBrowserImportState("failed")
-      setBrowserImportMsg(errText(e))
-    }
-  }, [url])
-
   const startLogin = useCallback(async () => {
     if (loginState === "polling") return
     setLoginState("polling")
@@ -180,29 +150,17 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
     try {
       if (window.desktopBrowser?.loginZhihu && window.desktopBrowser.fetchZhihuArticle) {
         await window.desktopBrowser.loginZhihu()
-        setLoginMsg("知乎登录页已打开，完成登录后将自动读取正文…")
-        setLoginMsg("已打开 Chrome 文章标签，等待扩展读取正文…")
-        const { task_id: taskId } = await api.intelReadBrowserTask(url)
-        const deadline = Date.now() + 90_000
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 1500))
-          const task = await api.intelReadBrowserTaskStatus(taskId)
-          if (task.status === "failed") throw new Error(task.error || "Chrome 未能读取文章正文")
-          if (task.status === "done") {
-            const imported = await api.intelReadImported(url)
-            setArticle(imported)
-            setState("ready")
-            setError("")
-            setBrowserImportState("idle")
-            setBrowserImportMsg("")
-            setLoginState("idle")
-            setLoginMsg("")
-            return
-          }
-          setLoginMsg("Chrome 正在等待文章正文渲染并导入…")
-        }
-        setLoginState("failed")
-        setLoginMsg("等待 Chrome 自动读取超时。请确认知乎导入扩展已启用。")
+        setLoginMsg("知乎登录页已在 CyberStrike 专用隔离会话中打开；登录后将读取正文…")
+        const articleResult = await window.desktopBrowser.fetchZhihuArticle(url)
+        setArticle(articleResult)
+        setState(articleResult.status === "failed" ? "failed" : "ready")
+        setError(articleResult.status === "failed" ? articleResult.errors.join("；") : "")
+        setBrowserImportState(articleResult.status === "failed" ? "failed" : "idle")
+        setBrowserImportMsg(articleResult.status === "failed" ? "专用会话已打开，但知乎仍未返回可读正文。" : "")
+        setLoginState(articleResult.status === "failed" ? "failed" : "idle")
+        setLoginMsg(articleResult.status === "failed"
+          ? "登录后抓取仍失败；请确认登录已完成，再点击重试桌面读取。"
+          : "")
         return
       }
       const { job_id } = await api.intelReadLogin()
@@ -517,11 +475,6 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
                           {browserImportState === "loading" ? "桌面读取中…" : "重试桌面读取"}
                         </Button>
                       )}
-                      <Button size="sm" variant="outline" className="h-7 text-[10px]"
-                              disabled={browserImportState === "loading"}
-                              onClick={() => void loadImported()}>
-                        {browserImportState === "loading" ? "读取导入结果…" : "读取已导入正文"}
-                      </Button>
                       <Button size="sm" variant="outline"
                               className="h-7 border-emerald-500/50 text-[10px] text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-500"
                               disabled={loginState === "polling"}
@@ -534,9 +487,9 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
                 </div>
                   {needsLogin && !window.desktopBrowser?.fetchZhihuArticle && (
                     <p className="text-[10px] text-muted-foreground">
-                    若普通 Chrome 已能打开正文：请在该文章页点击“知乎正文导入”扩展按钮，再返回这里点击“读取已导入正文”。
-                  </p>
-                )}
+                      当前平台版本不支持隔离桌面会话读取，请在 CyberStrike 桌面版完成知乎登录。
+                    </p>
+                  )}
                 {browserImportMsg && (
                   <p className={cn("text-[10px]",
                       browserImportState === "failed" ? "text-red-500" : "text-muted-foreground")}>

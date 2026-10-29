@@ -1181,13 +1181,6 @@ export const api = {
   },
   intelReadImported: (url: string) =>
     http<IntelReadResult>(`/api/intel/read/imported?url=${encodeURIComponent(url)}`),
-  intelReadBrowserTask: (url: string) =>
-    http<{ task_id: string; status: string }>("/api/intel/read/browser-task", {
-      method: "POST", body: JSON.stringify({ url }),
-    }),
-  intelReadBrowserTaskStatus: (taskId: string) =>
-    http<{ status: string; error?: string }>(
-      `/api/intel/read/browser-task/${encodeURIComponent(taskId)}?token=${encodeURIComponent(taskId)}`),
   intelReadActions: () =>
     http<{ actions: IntelReadAction[] }>("/api/intel/read/actions"),
 

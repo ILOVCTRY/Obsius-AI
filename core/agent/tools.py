@@ -1317,22 +1317,59 @@ class ToolDispatcher:
             return "[错误] 未装配工作区（artifacts_dir），read_file 不可用"
         scratch = ws / "scratch"
         p = _resolve_read_path(path, ws, scratch)
-        if not p.is_file():
-            return (f"[错误] 文件不存在: {path}（相对 scratch 解析；"
-                    "可用 run_cmd ls/dir 查看目录，注意 host 是 PowerShell、wsl 才有 ls）")
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
-            return f"[错误] 读取失败: {e}"
-        lines = text.splitlines()
-        total = len(lines)
-        # tail 语义：offset=-N 读末尾 N 行
-        start = offset if offset > 0 else max(1, total + offset + 1)
+        from collections import deque
+        from itertools import islice
+
         limit = max(1, min(int(limit), 2000))
+        total = 0
+        more = False
+        sel = []
+        try:
+            if p.is_dir():
+                return f"[错误] 路径是目录而非文件: {path}（实际解析路径: {p}）"
+            with p.open(encoding="utf-8", errors="replace") as stream:
+                # 保留原 splitlines 语义，包括 Unicode 分隔符与无末尾换行。
+                lines = (line for physical in stream for line in physical.splitlines())
+                if offset <= 0:
+                    tail = deque(maxlen=max(0, -offset))
+                    for total, line in enumerate(lines, 1):
+                        tail.append(line)
+                    start = max(1, total + offset + 1)
+                    sel = list(islice(tail, limit))
+                    more = start + len(sel) - 1 < total
+                else:
+                    start = offset
+                    for total, line in enumerate(lines, 1):
+                        if total < start:
+                            continue
+                        if len(sel) == limit:
+                            more = True
+                            break
+                        sel.append(line)
+        except FileNotFoundError:
+            message = (f"[错误] 文件不存在: {path}（实际解析路径: {p}；"
+                       "相对路径以 scratch 为基准，/workspace/ 表示工作区根）")
+            raw = Path(path)
+            if not raw.anchor:
+                try:
+                    candidate = (ws / raw).resolve()
+                    relative = candidate.relative_to(ws.resolve())
+                    if candidate.exists():
+                        message += (" 工作区根下存在对应路径，请显式传入 "
+                                    f"path={json.dumps('/workspace/' + relative.as_posix(), ensure_ascii=False)}；"
+                                    "read_file 需要具体文件，不能读取目录（未自动切换路径）。")
+                except (OSError, ValueError):
+                    pass
+            return message
+        except IsADirectoryError:
+            return f"[错误] 路径是目录而非文件: {path}（实际解析路径: {p}）"
+        except PermissionError as e:
+            return f"[错误] 读取权限不足: {path}（实际解析路径: {p}）: {e}"
+        except OSError as e:
+            return f"[错误] 读取失败: {path}（实际解析路径: {p}）: {e}"
         if start > total:
             return (f"[错误] offset={offset} 超出文件范围（共 {total} 行）；"
                     "负数 offset 表示读末尾 N 行")
-        sel = lines[start - 1:start - 1 + limit]
         width = len(str(start + len(sel) - 1))
         out = []
         for i, line in enumerate(sel, start=start):
@@ -1341,8 +1378,10 @@ class ToolDispatcher:
             out.append(f"{str(i).rjust(width)}\t{line}")
         body = "\n".join(out)
         end = start + len(sel) - 1
-        if end < total:
-            body += f"\n…[共 {total} 行，当前显示 {start}-{end}；继续读调大 offset]"
+        if more:
+            count = f"共 {total} 行，" if offset <= 0 else ""
+            body += (f"\n…[{count}当前显示 {start}-{end}；"
+                     f"后续仍有内容，继续读取 offset={end + 1}]")
         # D9：成功读取落 file.read 轻事件（只记路径/步号，不存内容）——
         # 卡死预检凭「在读新文件」识别活跃探索；审计事件失败不得影响工具返回
         try:
@@ -1570,6 +1609,28 @@ class ToolDispatcher:
     # 单文件读取上限（2026-10-01 由 5MB 放宽）：超大文件不做逐行正则
     _SEARCH_MAX_FILE = 50 * 1024 * 1024
 
+    @staticmethod
+    def _search_text_encoding(sample: bytes) -> str | None:
+        """有 BOM 的 Unicode 文本优先；其余拒绝 NUL/高比例控制字节。"""
+        if sample.startswith(b"SQLite format 3\x00"):
+            return None
+        for bom, encoding in ((b"\xff\xfe\x00\x00", "utf-32"),
+                              (b"\x00\x00\xfe\xff", "utf-32"),
+                              (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"),
+                              (b"\xef\xbb\xbf", "utf-8-sig")):
+            if sample.startswith(bom):
+                return encoding
+        if b"\x00" in sample:
+            return None
+        controls = sum(byte < 32 and byte not in (9, 10, 12, 13) for byte in sample)
+        if sample and controls / len(sample) > 0.02:
+            return None
+        # 允许少量坏编码，与既有文本读取的 errors=replace 保持兼容。
+        decoded = sample.decode("utf-8", errors="replace")
+        if decoded and decoded.count("\ufffd") / len(decoded) > 0.05:
+            return None
+        return "utf-8"
+
     def _tool_search_files(self, pattern: str, path: str | None = None,
                            regex: bool = True, glob: str | None = None,
                            max_results: int = 100) -> str:
@@ -1577,7 +1638,7 @@ class ToolDispatcher:
         - 读路径放开（2026-10-01）：不再限定工作区根（只有写才拦边界）；容器
           `/workspace/…` 与 WSL `/mnt/<盘符>/…` 映射回宿主真实路径；path 省略时默认工作区；
         - 纯 Python 逐行匹配（re 正则 / 子串大小写不敏感），无命令执行面；
-        - 跳过二进制类后缀与 VCS/依赖目录，单文件 ≤50MB；
+        - 内容探测跳过二进制，默认排除数据库/伴随文件及 spill，单文件 ≤50MB；
         - 命中行截 1000 字符，最多 1000 条；另落 file.search 轻事件（D9 活跃探索识别）。"""
         if not self.artifacts_dir:
             return "[错误] 未装配工作区（artifacts_dir），search_files 不可用"
@@ -1629,37 +1690,57 @@ class ToolDispatcher:
         else:
             name_filter = lambda n: True  # noqa: E731
 
-        files: Iterable[Path]
-        if root.is_file():
-            files = [root]
-        else:
-            # 大范围检索（未显式指定 path / 指向 scratch 或工作区根）时，剪掉
-            # **别的附件解包副本**（scratch/att-* 且非本会话 unpack 过）——
-            # 多题共跑时这些工作副本会被误扫进命中，把上下文淹掉（2026-10-19）。
-            # 显式 path 指进某个 att-* 目录时不受限（点名要看就给它看）。
-            broad = (not path) or root == ws or root == scratch
+        default_scope = not path
+        broad = default_scope or root == ws or root == scratch
+        exclusions = ("；默认排除 SQLite 数据库及 -wal/-shm 伴随文件、工作区根 spill"
+                      if default_scope else "")
 
-            def _keep(p: Path) -> bool:
-                parts = p.relative_to(ws).parts
-                if any(part in self._SEARCH_SKIP_DIRS for part in parts):
-                    return False
-                if (broad and len(parts) >= 2 and parts[0] == "scratch"
-                        and _ATT_DIR_RE.match(parts[1] or "")
-                        and parts[1] not in self._unpack_dirs):
-                    return False
-                return name_filter(p.name)
+        def _skip_directory(directory: Path) -> bool:
+            if directory.name in self._SEARCH_SKIP_DIRS:
+                return True
+            if default_scope and directory == ws / "spill":
+                return True
+            try:
+                parts = directory.relative_to(ws).parts
+            except ValueError:
+                return False
+            return (broad and len(parts) == 2 and parts[0] == "scratch"
+                    and bool(_ATT_DIR_RE.match(parts[1]))
+                    and parts[1] not in self._unpack_dirs)
 
-            files = (p for p in root.rglob("*") if p.is_file() and _keep(p))
+        def _files():
+            if root.is_file():
+                yield root
+                return
+            # topdown 真剪枝，避免遍历 spill/依赖目录后才丢弃文件。
+            for directory, dirs, names in os.walk(root, topdown=True, followlinks=False):
+                folder = Path(directory)
+                dirs[:] = [name for name in dirs if not _skip_directory(folder / name)]
+                for name in names:
+                    if not name_filter(name):
+                        continue
+                    lower = name.lower()
+                    if default_scope and re.search(r"\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm))?$", lower):
+                        continue
+                    yield folder / name
+
+        files = _files()
         hits: list[str] = []
         scanned = 0
+        binary_skipped = 0
         truncated = False
         for f in files:
           try:
             if f.stat().st_size > self._SEARCH_MAX_FILE:
                 continue
+            with f.open("rb") as probe:
+                encoding = self._search_text_encoding(probe.read(8192))
+            if encoding is None:
+                binary_skipped += 1
+                continue
             scanned += 1
             shown = _display_path(f, ws, scratch)
-            with f.open("r", encoding="utf-8", errors="replace") as fh:
+            with f.open("r", encoding=encoding, errors="replace") as fh:
                 for lineno, line in enumerate(fh, start=1):
                     if match(line.rstrip("\n")):
                         hits.append(f"{shown}:{lineno}: {line.strip()[:1000]}")
@@ -1672,10 +1753,12 @@ class ToolDispatcher:
             continue
         if not hits:
             return (f"[无命中] pattern={pattern[:100]}（扫描 {scanned} 个文件；"
-                    f"范围 {_display_path(root, ws, scratch)}）")
+                    f"范围 {_display_path(root, ws, scratch)}；跳过二进制 {binary_skipped} 个"
+                    f"{exclusions}）")
         body = "\n".join(hits)
         if truncated or scanned:
-            body += (f"\n…[共 {len(hits)} 条命中，扫描 {scanned} 个文件"
+            body += (f"\n…[共 {len(hits)} 条命中，扫描 {scanned} 个文件；跳过二进制 {binary_skipped} 个"
+                     + exclusions
                      + ("；已达上限，缩小 path/glob 范围或加长 pattern" if truncated else "")
                      + "]")
         try:

@@ -4,8 +4,8 @@
   "version": "1.0.0",
   "description": "将当前知乎专栏文章的已渲染页面导入本机阅读器。仅在手动点击时运行。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuH3Z60RuIQ1vZSoGDjaWocSYVh9ehIM/ZOG14I7qb80/GRGMZJLLSPmylcIzmJtmAPRXLsJEPjF/g16HOQ0PyPC0Cr8tbFyhGs4jJYScYzRS1PhdDVSb1YXZSbpRx2eWbsOUp20PsmQPLBLHtR7y+1lTGmx3eOztT1T7+OVYigfYoWaOgyMnrLjbkAK5LqtKZS9QhTlEM2DoyQuThCbI1kp2+n4kBV/Nt3zJ5+6JGXAN4yT7UOq42EWoeiL3wkfcpYALhmI1QgqtMLXxNBd/w1cg+WzpAecLeetinO0nQUPAknD1Fejn9L/fVYvf3o4opBim0IeMAwzLGZAQhJxRBQIDAQAB",
-  "permissions": ["activeTab", "alarms", "scripting", "tabs"],
-  "host_permissions": ["https://zhuanlan.zhihu.com/*", "http://127.0.0.1:8420/*"],
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1:8420/*"],
   "background": { "service_worker": "service-worker.js" },
   "action": { "default_title": "导入当前知乎文章" }
 }

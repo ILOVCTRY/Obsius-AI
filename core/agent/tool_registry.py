@@ -146,6 +146,9 @@ def _search_files_desc(face) -> str:
     return ('在工作区文本文件中按内容检索：纯 Python 实现、不经 shell'
             '（无命令执行面、无注入风险），计划前也允许调（等价只读侦察）。'
             '默认搜 scratch 及其余工作区目录，只搜本项目；命中行以「相对路径:行号:内容」返回。'
+            '默认排除 SQLite 数据库及 -wal/-shm 伴随文件、工作区根 spill；显式指定 path 可搜索这些范围。'
+            '按内容检测跳过二进制（显式 path 也不强制解码），支持带 BOM 的 Unicode 文本；'
+            '.bin 文本索引不按后缀排除。搜索落盘结果请显式指定 ../spill。'
             + where + grep_alt + '。' + cross)
 
 
@@ -366,7 +369,9 @@ tool(
     description=(
         '只读工作区文件：host 原生直接读，不经 WSL/PowerShell（无命令执行面、无启动开销、无引号转义问题）。'
         'path 相对 scratch（与 run_cmd cwd 一致）；返回带行号文本，默认读 100 行、单次上限 400 行；'
-        'offset=-N 读末尾 N 行。大文件先用 search_files 按内容定位再按行段读，不要盲猜行号。'
+        'offset=-N 读末尾 N 行。正数 offset 只流式读取所需范围，未读到末尾时提示下一 offset，不计算全文件总行数；'
+        '尾部读取需流式遍历文件。path 必须指向具体文件，产物用 /workspace/artifacts/文件 或 ../artifacts/文件。'
+        '大文件先用 search_files 按内容定位再按行段读，不要盲猜行号。'
     ),
     input_schema={
         'type': 'object',
@@ -435,7 +440,10 @@ tool(
     description=(
         '在工作区文本文件中按内容检索：纯 Python 实现、不经 shell（无命令执行面、无注入风险），计划前也允许调'
         '（等价只读侦察）。默认搜 scratch 及其余工作区目录，只搜本项目；命中行以「相对路径:行号:内容」返回。'
-        '适合在 bb_query 溢出落盘文件里定位关键词，替代 run_cmd grep。'
+        '默认排除 SQLite 数据库（.db/.sqlite/.sqlite3）及其 -wal/-shm 伴随文件、工作区根 spill；'
+        '显式指定 path 可搜索这些范围。按内容检测跳过二进制（显式 path 也不强制解码）；'
+        '支持带 BOM 的 Unicode 文本，.bin 文本索引不按后缀排除。'
+        '适合显式指定 ../spill 在 bb_query 溢出落盘文件里定位关键词，替代 run_cmd grep。'
         '未指定 path 时不扫其它题目的附件解包副本（非本会话 unpack_attachment 解压过的 scratch/att-*），'
         '防多题共跑时旧题工作文件淹没命中；要跨题找就显式传 path。'
     ),

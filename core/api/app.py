@@ -33,7 +33,6 @@ from typing import Any, Callable, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.websockets import WebSocketState
 from fastapi.concurrency import run_in_threadpool
@@ -205,8 +204,6 @@ READER_CACHE_TTL_S = 7 * 24 * 3600
 READER_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 #: 浏览器主动导入正文 HTML 的上限；只接收用户手动提交的单篇知乎文章页面。
 READER_IMPORT_MAX_BYTES = 12 * 1024 * 1024
-READER_IMPORT_CHROME_ORIGIN = "chrome-extension://ebnonnmlgfgmeccfomnfakbnpgjhccld"
-
 #: 配图代理路径。前端 markdown 里的图片会被改写成 `<该路径>?url=<原文地址>`。
 READER_IMAGE_PATH = "/api/intel/read/image"
 
@@ -1978,12 +1975,6 @@ def create_app(
       否则每个 save 用例都在等网络超时。"""
 
     app = FastAPI(title="obsius core API", version="0.1")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[READER_IMPORT_CHROME_ORIGIN],
-        allow_methods=["GET", "POST"],
-        allow_headers=["content-type"],
-    )
     app.state.delivery_probe = bool(delivery_probe)
 
     def _add_shutdown_handler(handler) -> None:
@@ -12507,92 +12498,6 @@ def create_app(
         store.save_read(result.to_dict())
         return {**_reader_payload(result), "cached": False}
 
-    @app.post("/api/intel/read/browser-task")
-    def intel_read_browser_task(request: Request, body: dict | None = None):
-        """Queue a one-shot fetch for the user's already-authorized Chrome extension."""
-        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
-            raise HTTPException(403, "只接受本机阅读器请求")
-        target = reader_mod.normalize_url(str((body or {}).get("url") or ""))
-        parts = urllib.parse.urlsplit(target)
-        if (parts.scheme != "https" or parts.hostname != "zhuanlan.zhihu.com"
-                or not re.fullmatch(r"/p/\d+/?", parts.path)):
-            raise HTTPException(422, "只支持知乎专栏文章")
-        task_id = uuid.uuid4().hex
-        tasks = getattr(app.state, "reader_browser_tasks", None)
-        lock = getattr(app.state, "reader_browser_tasks_lock", None)
-        if tasks is None:
-            tasks, lock = {}, threading.Lock()
-            app.state.reader_browser_tasks = tasks
-            app.state.reader_browser_tasks_lock = lock
-        with lock:
-            now = time.time()
-            for old_id, task in list(tasks.items()):
-                if now - task["created_at"] > 180:
-                    tasks.pop(old_id, None)
-            tasks[task_id] = {"url": target, "created_at": now, "status": "pending", "claimed_at": 0}
-        return {"task_id": task_id, "status": "pending"}
-
-    @app.get("/api/intel/read/browser-task/next")
-    def intel_read_browser_task_next(request: Request):
-        """Return and lease the next URL only to the installed Chrome extension."""
-        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
-            raise HTTPException(403, "只接受本机扩展请求")
-        if request.headers.get("origin") != READER_IMPORT_CHROME_ORIGIN:
-            raise HTTPException(403, "请求来源不是知乎正文导入扩展")
-        tasks = getattr(app.state, "reader_browser_tasks", {})
-        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
-        with lock:
-            now = time.time()
-            for task_id, task in tasks.items():
-                if task["status"] == "pending" or (task["status"] == "claimed" and now - task["claimed_at"] > 45):
-                    task["status"], task["claimed_at"] = "claimed", now
-                    return {"task_id": task_id, "url": task["url"]}
-        return {"task": None}
-
-    @app.post("/api/intel/read/browser-task/{task_id}/fail")
-    async def intel_read_browser_task_fail(task_id: str, request: Request):
-        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
-            raise HTTPException(403, "只接受本机扩展请求")
-        if request.headers.get("origin") != READER_IMPORT_CHROME_ORIGIN:
-            raise HTTPException(403, "请求来源不是知乎正文导入扩展")
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        tasks = getattr(app.state, "reader_browser_tasks", {})
-        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
-        with lock:
-            task = tasks.get(task_id)
-            if task is None:
-                raise HTTPException(404, "浏览器读取任务不存在或已过期")
-            task["status"] = "failed"
-            task["error"] = str((body or {}).get("error") or "Chrome 扩展读取失败")[:300]
-        return {"status": "failed"}
-
-    @app.post("/api/intel/read/browser-task/{task_id}/cancel")
-    def intel_read_browser_task_cancel(task_id: str, token: str, request: Request):
-        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
-            raise HTTPException(403, "只接受本机阅读器请求")
-        tasks = getattr(app.state, "reader_browser_tasks", {})
-        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
-        with lock:
-            task = tasks.get(task_id)
-            if task is None or token != task_id:
-                raise HTTPException(404, "浏览器读取任务不存在或已过期")
-            if task["status"] in {"pending", "claimed"}:
-                task["status"] = "cancelled"
-        return {"status": task["status"]}
-
-    @app.get("/api/intel/read/browser-task/{task_id}")
-    def intel_read_browser_task_status(task_id: str, token: str):
-        tasks = getattr(app.state, "reader_browser_tasks", {})
-        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
-        with lock:
-            task = tasks.get(task_id)
-            if task is None or token != task_id:
-                raise HTTPException(404, "浏览器读取任务不存在或已过期")
-            return {"status": task["status"], "error": task.get("error", "")}
-
     @app.get("/api/intel/read/imported")
     def intel_read_imported(url: str):
         """Return only a recent article explicitly imported from the user's browser."""
@@ -12611,10 +12516,9 @@ def create_app(
         client_host = request.client.host if request.client else ""
         if client_host not in {"127.0.0.1", "::1"}:
             raise HTTPException(403, "只接受本机浏览器导入")
-        origin = request.headers.get("origin", "")
         electron_bridge = request.headers.get("x-cyberstrike-reader", "") == "electron"
-        if origin != READER_IMPORT_CHROME_ORIGIN and not electron_bridge:
-            raise HTTPException(403, "请求来源不是受信任的阅读器桥接")
+        if not electron_bridge:
+            raise HTTPException(403, "只接受 CyberStrike 隔离桌面会话导入")
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type != "application/json":
             raise HTTPException(415, "只接受 JSON 页面内容")
@@ -12656,12 +12560,6 @@ def create_app(
         result.warnings.append("正文由用户当前浏览器页面导入")
         store = _intel()
         store.save_read(result.to_dict())
-        tasks = getattr(app.state, "reader_browser_tasks", {})
-        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
-        with lock:
-            for task in tasks.values():
-                if task["url"] == target and task["status"] in {"pending", "claimed"}:
-                    task["status"] = "done"
         return {**_reader_payload(result), "cached": False, "imported": True}
 
     @app.post("/api/intel/read/refresh")
