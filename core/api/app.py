@@ -603,6 +603,13 @@ class SampleTargetAnalyzeIn(BaseModel):
     engine: str = "ida"
 
 
+class SampleApkOpenIn(BaseModel):
+    tool: Literal["jeb", "jadx"]
+    path: str = Field(min_length=1, max_length=4096)
+    package_id: str = Field(pattern=r"^pkg-[0-9a-f]{16}$")
+    version_id: str = Field(pattern=r"^ver-[0-9a-f]{16}$")
+
+
 class SamplePackageMoveIn(BaseModel):
     path: str = Field(min_length=1, max_length=4096)
     target_path: str = Field(default="", max_length=4096)
@@ -6081,7 +6088,28 @@ def create_app(
         # exec_workspace：关联目录包时=该目录，否则=项目工作区。前端据此显示
         # 「工作区」路径并把不可编辑（关联包）的文件树操作置灰。
         return {**row, "undo_available": bool((pointer.get("undo") or {}).get("version_id")),
+                "apk_sources": _package_store().apk_source_roots(row),
                 "exec_workspace": str(_exec_workspace(proj))}
+
+    @app.post("/api/projects/{pid}/sample-packages/open-apk")
+    def open_sample_apk(pid: str, body: SampleApkOpenIn):
+        from core.apk_tools import ApkToolError, launch_apk_tool
+        proj = _project(pid)
+        store = _package_store()
+        current = store.current_package(proj.path)
+        if not current:
+            raise HTTPException(404, "分析包不存在")
+        if (current["package_id"], current["version_id"]) != (body.package_id, body.version_id):
+            raise HTTPException(409, "分析包已变化，请刷新后重试")
+        try:
+            apk, original = store.resolve_apk(proj.path, body.path)
+        except SamplePackageError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            process_id = launch_apk_tool(body.tool, apk)
+        except ApkToolError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        return {"tool": body.tool, "pid": process_id, "original_upload": original}
 
     @app.get("/api/projects/{pid}/sample-packages/preview")
     def preview_sample_package_entry(pid: str, path: str = Query(..., min_length=1),

@@ -24,7 +24,7 @@ RULE_TEMPLATES = "templates"
 _KB_RESERVED = {SKILLS_DIR, REDLINE_DIR, "licenses"}
 
 # 场景轨（唯一绑定维度）
-TRACKS = ("ctf", "pentest", "redteam", "research")
+TRACKS = ("ctf", "pentest", "redteam", "research", "dev")
 
 # kb 知识方向（原能力包名，降级为知识组织单位）
 KB_DIRECTIONS = ("web", "binary", "crypto", "forensics", "misc", "cloud")

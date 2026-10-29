@@ -83,13 +83,32 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
     setError("")
     setLoginMsg("")
     try {
-      const r = await api.intelRead(url, refresh)
+      const isZhihu = /^https:\/\/zhuanlan\.zhihu\.com\/p\/\d+\/?(?:[?#].*)?$/.test(url)
+      let r: IntelReadResult
+      if (isZhihu && window.desktopBrowser?.fetchZhihuArticle) {
+        browserFetchAttempted.current = url
+        setBrowserImportState("loading")
+        setBrowserImportMsg("正在使用 CyberStrike 专用知乎会话读取文章…")
+        await window.desktopBrowser.fetchZhihuArticle(url)
+        r = await api.intelReadImported(url)
+        setBrowserImportState("idle")
+        setBrowserImportMsg("")
+      } else {
+        r = await api.intelRead(url, refresh)
+      }
       setArticle(r)
       // 后端明确回报 failed（WAF/登录墙/无正文）→ 不当正文渲染
       setState(r.status === "failed" ? "failed" : "ready")
       if (r.status === "failed") setError(r.errors.join("；") || "未能提取正文")
       return r
     } catch (e) {
+      if (/^https:\/\/zhuanlan\.zhihu\.com\/p\/\d+/.test(url)) {
+        setArticle({ url, final_url: url, title: title || "", markdown: "", text: "", site: "知乎",
+          author: "", published: "", engine: "failed", status: "failed", chars: 0,
+          errors: [errText(e)], warnings: [], cached: false, login_hint: "zhihu" })
+      }
+      setBrowserImportState("failed")
+      setBrowserImportMsg("")
       setState("failed")
       setError(errText(e))
       return null
@@ -151,7 +170,8 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
       if (window.desktopBrowser?.loginZhihu && window.desktopBrowser.fetchZhihuArticle) {
         await window.desktopBrowser.loginZhihu()
         setLoginMsg("知乎登录页已在 CyberStrike 专用隔离会话中打开；登录后将读取正文…")
-        const articleResult = await window.desktopBrowser.fetchZhihuArticle(url)
+        await window.desktopBrowser.fetchZhihuArticle(url)
+        const articleResult = await api.intelReadImported(url)
         setArticle(articleResult)
         setState(articleResult.status === "failed" ? "failed" : "ready")
         setError(articleResult.status === "failed" ? articleResult.errors.join("；") : "")
@@ -207,7 +227,7 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
       setLoginState("failed")
       setLoginMsg(errText(e))
     }
-  }, [loginState, load])
+  }, [loginState, load, url])
 
   // 划词浮层：只在左键拖选产生非空选区时出现；点别处/滚动即刻收起。
   // 用 mouseup 而非 selectionchange：后者每次光标移动都触发，浮层会闪。

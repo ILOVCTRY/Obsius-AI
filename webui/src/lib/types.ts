@@ -780,6 +780,7 @@ export interface SamplePackageDependency {
 }
 
 export interface SamplePackage {
+  apk_sources?: Record<string, { raw_ref: string; raw_sha256: string; filename: string; original_upload: boolean }>
   package_id: string
   version_id: string
   manifest_sha256: string

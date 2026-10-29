@@ -23,6 +23,7 @@ const TRACK_LABELS: Record<string, string> = {
   assessment: "授权评估(旧)", // R1 退役键：服务端已映射 pentest，仅兜底未知来源
   research: "逆向分析",
   malware: "恶意样本",
+  dev: "项目开发",
 }
 
 const DIR_LABELS: Record<string, string> = {

@@ -13,7 +13,7 @@ function zhihuSession() { return session.fromPartition("persist:cyberstrike-zhih
 const tabs = new Map()
 const mobileSessions = new Map()
 const readerFetches = new Map()
-let readerWindow = null
+let readerFetchTail = Promise.resolve()
 let readerLoginTabId = null
 let mobileHeartbeat = null
 let mainWindow = null
@@ -345,6 +345,13 @@ function withTimeout(promise, timeoutMs, message, onTimeout) {
   ]).finally(() => clearTimeout(timer))
 }
 
+// 知乎抓取策略（2026-10-30 重写）：**隐藏 1x1 抓取窗被知乎识别为异常环境，请求被挂起，
+// 实测 loadURL 20 秒超时**；而「可见标签页」是真实浏览器环境，探针实测（含全局 CDP 时）
+// 直接拿到 392KB 完整文章页。因此抓取改为：
+//   1. 打开**可见标签页**（zhihuSession 专用会话分区）；
+//   2. 轮询等待正文出现：正常 → 提取 HTML 导入后端；40362/安全验证/登录墙 →
+//      标签页保持可见，等用户手动处理（刷新/验证/登录）后自动续读；
+//   3. 超时 → 明确报错并提示可手动完成。
 async function fetchZhihuArticle(url) {
   let target
   try { target = new URL(url) } catch { throw new Error("知乎文章地址无效") }
@@ -354,62 +361,102 @@ async function fetchZhihuArticle(url) {
 
   const key = target.href
   if (readerFetches.has(key)) return readerFetches.get(key)
-  const task = (async () => {
-    if (!readerWindow || readerWindow.isDestroyed()) {
-      readerWindow = new WebContentsView({
-        webPreferences: { contextIsolation: true, sandbox: true, session: zhihuSession() },
-      })
-      readerWindow.setBounds({ x: 0, y: 0, width: 1, height: 1 })
-      readerWindow.setVisible(false)
-      mainWindow.contentView.addChildView(readerWindow)
-      readerWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+  const task = readerFetchTail.catch(() => {}).then(async () => {
+    // createBrowserTab 只返回轻量摘要（id/sid/type/title/url），内部 tab 从
+    // tabs 表取（含 view）——与 openZhihuLogin 用法一致。
+    const created = createBrowserTab(process.env.CS_PROJECT_ID || "", undefined, { browserSession: zhihuSession() })
+    const tab = tabs.get(created.id)
+    if (!tab || !tab.view) throw new Error("知乎标签页创建失败")
+    const wc = tab.view.webContents
+    try {
+      await withTimeout(
+        wc.loadURL(key), 20000, "知乎文章页面加载超时（20 秒）",
+        () => { if (!wc.isDestroyed() && wc.isLoading()) wc.stop() },
+      )
+      const pageInfo = await pollZhihuArticle(wc, 90000)
+      const html = pageInfo.html
+      if (typeof html !== "string" || html.length < 100) {
+        logLine(`知乎桌面抓取无有效 HTML expected=${key} actual=${pageInfo.url || ""} title=${String(pageInfo.title || "").slice(0, 100)} htmlBytes=${html?.length || 0}`)
+        throw new Error("知乎没有返回可读取的文章页面")
+      }
+      logLine(`知乎桌面抓取页面已加载 expected=${key} actual=${pageInfo.url || ""} title=${String(pageInfo.title || "").slice(0, 100)} htmlBytes=${html.length}`)
+      const result = await withTimeout(fetch(`${API_BASE}/api/intel/read/import-browser`, {
+        method: "POST", headers: { "content-type": "application/json", "x-cyberstrike-reader": "electron" },
+        body: JSON.stringify({ url: key, html }),
+      }), 15000, "本地正文导入接口超时（15 秒）")
+      const payload = await result.json().catch(() => ({}))
+      if (!result.ok) {
+        logLine(`知乎桌面抓取导入失败 expected=${key} actual=${pageInfo.url || ""} http=${result.status} detail=${String(payload.detail || "").slice(0, 160)} htmlBytes=${html.length}`)
+        throw new Error(payload.detail || `正文解析失败 HTTP ${result.status}`)
+      }
+      logLine(`知乎桌面抓取导入成功 expected=${key} chars=${payload.chars || 0} status=${payload.status || ""}`)
+      return payload
+    } finally {
+      // 抓取完成（成功或失败）后关掉专用标签页，避免在标签栏堆积。用户手动操作
+      // 期间标签页保持可见；只有本轮结束才清理。
+      try { tabs.delete(tab.id); tab.view.webContents.close(); sendTabs() } catch (_) { /* 已销毁 */ }
     }
-    const wc = readerWindow.webContents
-    await withTimeout(
-      wc.loadURL(key), 20000, "知乎文章页面导航超时（20 秒）",
-      () => { if (!wc.isDestroyed() && wc.isLoading()) wc.stop() },
-    )
-    await withTimeout(
-      wc.executeJavaScript(`new Promise((resolve) => {\n        const done = () => resolve(true);\n        if (document.readyState === "complete") return setTimeout(done, 1200);\n        window.addEventListener("load", () => setTimeout(done, 1200), { once: true });\n        setTimeout(done, 12000);\n      })`),
-      14000, "知乎文章页面等待渲染超时（14 秒）",
-    )
-    const pageInfo = await withTimeout(
-      wc.executeJavaScript(`({
-        url: location.href,
-        title: document.title || "",
-        html: "<!doctype html>" + document.documentElement.outerHTML,
-      })`),
-      5000, "读取知乎文章页面超时（5 秒）",
-    )
-    const html = pageInfo?.html
-    if (typeof html !== "string" || html.length < 100) {
-      logLine(`知乎桌面抓取无有效 HTML expected=${key} actual=${pageInfo?.url || ""} title=${String(pageInfo?.title || "").slice(0, 100)} htmlBytes=${html?.length || 0}`)
-      throw new Error("知乎没有返回可读取的文章页面")
-    }
-    logLine(`知乎桌面抓取页面已加载 expected=${key} actual=${pageInfo.url || ""} title=${String(pageInfo.title || "").slice(0, 100)} htmlBytes=${html.length} sameSession=${wc.session === zhihuSession()}`)
-    const result = await withTimeout(fetch(`${API_BASE}/api/intel/read/import-browser`, {
-      method: "POST", headers: { "content-type": "application/json", "x-cyberstrike-reader": "electron" },
-      body: JSON.stringify({ url: key, html }),
-    }), 15000, "本地正文导入接口超时（15 秒）")
-    const payload = await result.json().catch(() => ({}))
-    if (!result.ok) {
-      logLine(`知乎桌面抓取导入失败 expected=${key} actual=${pageInfo.url || ""} http=${result.status} detail=${String(payload.detail || "").slice(0, 160)} htmlBytes=${html.length}`)
-      throw new Error(payload.detail || `正文解析失败 HTTP ${result.status}`)
-    }
-    logLine(`知乎桌面抓取导入成功 expected=${key} chars=${payload.chars || 0} status=${payload.status || ""}`)
-    return payload
-  })()
+  })
+  readerFetchTail = task.catch(() => {})
   readerFetches.set(key, task)
   try { return await task }
   finally { readerFetches.delete(key) }
 }
 
-async function openZhihuLogin() {
-  if (readerLoginTabId && tabs.has(readerLoginTabId)) {
-    activateTab(readerLoginTabId)
-    return { opened: true, tab_id: readerLoginTabId }
+// 轮询知乎标签页直到拿到正文，或遇到需要人工的场景（40362/验证/登录墙）。
+// 返回 { url, title, html }；超时抛明确错误。
+async function pollZhihuArticle(wc, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  let sawChallenge = false
+  while (Date.now() < deadline) {
+    if (wc.isDestroyed()) throw new Error("知乎文章标签页已关闭，请重试")
+    // 页面导航后 JS 环境可能尚未就绪（executeJavaScript 会被挂起），超时不应致命：
+    // 跳过本轮继续轮询，等页面真正可用。
+    let info
+    try {
+      info = await withTimeout(wc.executeJavaScript(`(() => {
+        const body = (document.body ? document.body.innerText : "").slice(0, 5000);
+        const richtext = document.querySelector(".Post-RichText, .RichText");
+        const url = location.href;
+        return {
+          url: url,
+          title: document.title || "",
+          len: document.documentElement.outerHTML.length,
+          richtextLen: richtext ? richtext.innerText.length : 0,
+          is40362: /"code":40362|code 40362/i.test(body),
+          isUnhuman: /unhuman|安全验证|人机验证/i.test(body + " " + url),
+          isLogin: /请先登录|登录后查看|登录后阅读|sign in/i.test(body) || /\\/signin/.test(url),
+        };
+      })()`), 5000, "读取知乎页面状态超时")
+    } catch (_) {
+      await new Promise((r) => setTimeout(r, 2000))
+      continue
+    }
+    if (info.is40362 || info.isUnhuman || info.isLogin) {
+      // 知乎风控/验证/登录墙：标签页保持可见，等用户手动处理后自动续读。
+      if (!sawChallenge) {
+        sawChallenge = true
+        logLine(`知乎桌面抓取遇到人工场景 expected=${info.url} 40362=${info.is40362} unhuman=${info.isUnhuman} login=${info.isLogin}`)
+      }
+      await new Promise((r) => setTimeout(r, 2000))
+      continue
+    }
+    if (info.richtextLen >= 200) {
+      const html = await withTimeout(
+        wc.executeJavaScript('"<!doctype html>" + document.documentElement.outerHTML'),
+        5000, "读取知乎文章页面超时（5 秒）")
+      return { url: info.url, title: info.title, html }
+    }
+    await new Promise((r) => setTimeout(r, 2000))
   }
-  const tab = createBrowserTab(process.env.CS_PROJECT_ID || "", undefined, { browserSession: zhihuSession() })
+  throw new Error(sawChallenge
+    ? "知乎要求安全验证或登录，请在弹开的标签页中手动完成，再点击重试"
+    : "等待知乎文章加载超时，请重试")
+}
+
+async function openZhihuLogin() {
+  const existing = readerLoginTabId && tabs.get(readerLoginTabId)
+  const tab = existing || createBrowserTab(process.env.CS_PROJECT_ID || "", undefined, { browserSession: zhihuSession() })
   readerLoginTabId = tab.id
   const entry = tabs.get(tab.id)
   entry.title = "知乎登录"
@@ -417,9 +464,30 @@ async function openZhihuLogin() {
     if (/^https:\/\/(?:www\\.)?zhihu\\.com\//i.test(url)) void entry.view.webContents.loadURL(url)
     return { action: "deny" }
   })
-  await entry.view.webContents.loadURL("https://www.zhihu.com/signin")
+  await withTimeout(entry.view.webContents.loadURL("https://www.zhihu.com/signin"),
+    20000, "知乎专用登录页加载超时", () => entry.view.webContents.stop())
+  activateTab(tab.id)
   sendTabs()
-  return { opened: true, tab_id: tab.id }
+  // Wait for actual online authentication, not mere existence of a cookie.
+  const deadline = Date.now() + 5 * 60_000
+  while (Date.now() < deadline) {
+    if (entry.view.webContents.isDestroyed()) throw new Error("知乎登录页已关闭")
+    try {
+      const authenticated = await withTimeout(entry.view.webContents.executeJavaScript(`
+        fetch("https://www.zhihu.com/api/v4/me", { credentials: "include" })
+          .then(async (r) => r.ok && !!(await r.json()).id).catch(() => false)
+      `), 5000, "知乎认证检查超时")
+      if (authenticated) {
+        await zhihuSession().cookies.flushStore()
+        await zhihuSession().flushStorageData()
+        return { opened: true, tab_id: tab.id, authenticated: true }
+      }
+    } catch (error) {
+      if (entry.view.webContents.isDestroyed()) throw error
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+  }
+  throw new Error("知乎专用会话登录等待超时，请完成登录后重试")
 }
 
 function createTerminalTab(pid, cwd) {

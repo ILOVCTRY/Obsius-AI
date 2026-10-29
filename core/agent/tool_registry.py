@@ -290,6 +290,9 @@ tool(
         '全套，workspace 挂载 /workspace；能力清单显示 pentest-box 就绪时渗透/扫描/文本命令首选，未就绪回退 wsl）；'
         'host=Windows 特调（PowerShell，仅 Windows 目标/命令）；wsl=bash 兜底；'
         'sandbox=恶意样本（唯一选择，威胁等级不得虚报 trusted）。落盘纪律见系统提示工具纪律。'
+        '**多行命令或含引号的命令（单引号/awk/sed 表达式/$变量）请先写成 .sh 文件再 '
+        '`bash x.sh` 执行**——内联传入会被外层包裹吃掉引号，报 `bash: -c: line N: '
+        'unexpected EOF`，且 N 指向末行不是病根。单行简单命令直接传即可。'
         '输出上限 2000 字符，超出截断并标注——读大文件用 read_file，或用 grep -n 定位后小窗口（≤100 行）分段。'
     ),
     input_schema={

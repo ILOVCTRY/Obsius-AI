@@ -619,6 +619,7 @@ class SamplePackageStore:
 
     def import_tree(self, project_root: str | Path, tree: Path, *, origin: dict[str, Any],
                     linked: bool = False,
+                    apk_sources: dict[str, dict[str, Any]] | None = None,
                     progress: dict[str, Any] | None = None) -> dict[str, Any]:
         """登记一棵内容树为分析包版本。
 
@@ -650,6 +651,7 @@ class SamplePackageStore:
             "version_id": version_id,
             "tree_ref": str(tree_ref),
             "linked": bool(linked),
+            "apk_sources": apk_sources or {},
             "targets": [
                 {"target_id": _target_id(version_id, row["path"]),
                  "analyzers": analyzers_for_target(row), **row}
@@ -747,12 +749,17 @@ class SamplePackageStore:
             raw_sha, raw_size = sha256_file(source)
             source_analysis = analyze_android_source(source, name)
             source_format = Path(name).suffix.lower().lstrip(".") if Path(name).suffix.lower() in {".apk", ".aab"} else (kind or "file")
+            raw_ref = str(self._commit_raw(
+                self._project_root(project_root), source, raw_sha, name))
+            apk_sources = {}
+            if kind == "zip" and source_format == "apk":
+                apk_sources[apk_root] = {"raw_ref": raw_ref, "raw_sha256": raw_sha,
+                                         "filename": name, "original_upload": True}
             result = self.import_tree(project_root, tree, origin={
                 "source_type": source_format, "filename": name,
                 "raw_sha256": raw_sha, "raw_size": raw_size,
-            })
-            result["raw_ref"] = str(self._commit_raw(
-                self._project_root(project_root), source, raw_sha, name))
+            }, apk_sources=apk_sources)
+            result["raw_ref"] = raw_ref
             if source_analysis is not None:
                 result["source_analysis"] = source_analysis
             manifest_path = (self._metadata_root(self._project_root(project_root))
@@ -850,7 +857,19 @@ class SamplePackageStore:
                 shutil.rmtree(target) if target.is_dir() else target.unlink()
             else:
                 raise SamplePackageError("未知分析包变更")
-            return self.import_tree(project, working, origin={"source_type": "edit", "operation": operation})
+            sources = self.apk_source_roots(package)
+            if operation == "move":
+                old = src.relative_to(working).as_posix()
+                new = destination.relative_to(working).as_posix()
+                sources = {(new + root[len(old):] if root == old or root.startswith(old + "/") else root): meta
+                           for root, meta in sources.items()}
+            elif operation == "delete":
+                deleted = target.relative_to(working).as_posix()
+                sources = {root: meta for root, meta in sources.items()
+                           if root != deleted and not root.startswith(deleted + "/")}
+            return self.import_tree(project, working,
+                                    origin={"source_type": "edit", "operation": operation},
+                                    apk_sources=sources)
 
     def append_files(self, project_root: str | Path, files: Iterable[tuple[str, Path]]) -> dict[str, Any]:
         return self._edit_tree(project_root, operation="append", files=files)
@@ -987,6 +1006,46 @@ class SamplePackageStore:
         if not resolved.is_file() or not resolved.is_relative_to(tree):
             raise SamplePackageError("文件不存在或越界")
         return package, entry, resolved
+
+    @staticmethod
+    def apk_source_roots(package: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        if "apk_sources" in package:
+            return dict(package.get("apk_sources") or {})
+        # 存量上传包只认可上传来源，不把任意 APK 后缀目录映射到 raw_ref。
+        origin = package.get("origin") or {}
+        if origin.get("source_type") == "apk" and package.get("raw_ref"):
+            root = PurePosixPath(str(origin.get("filename") or "").replace("\\", "/")).name
+            if root.lower().endswith(".apk") and root:
+                return {root: {"raw_ref": package["raw_ref"],
+                               "raw_sha256": origin.get("raw_sha256"),
+                               "filename": origin.get("filename"), "original_upload": True}}
+        return {}
+
+    def resolve_apk(self, project_root: str | Path, path: str) -> tuple[Path, bool]:
+        project = self._project_root(project_root)
+        rel = _safe_relative(path, max_depth=self.limits.max_depth)
+        if not rel.lower().endswith(".apk"):
+            raise SamplePackageError("仅支持 APK 样本")
+        package = self.current_package(project)
+        if package is None:
+            raise SamplePackageError("分析包不存在")
+        source = self.apk_source_roots(package).get(rel)
+        if source:
+            tree = self._package_tree(package, project)
+            root = (tree / rel).resolve() if tree else None
+            if root is None or not root.is_dir() or not root.is_relative_to(tree):
+                raise SamplePackageError("APK 目录不存在或越界")
+            digest = str(source.get("raw_sha256") or "")
+            raw = Path(str(source.get("raw_ref") or "")).resolve()
+            expected = self._raw_root(project) / f"{digest}.apk"
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or raw != expected \
+                    or not raw.is_relative_to(project) or not raw.is_file():
+                raise SamplePackageError("原始 APK 不存在或越界")
+            return raw, True
+        _, entry, resolved = self.resolve_entry_path(project, rel)
+        if entry.get("format") != "apk":
+            raise SamplePackageError("不是有效 APK 样本")
+        return resolved, False
 
     def preview_entry(self, project_root: str | Path, path: str,
                       *, max_bytes: int = 256 * 1024) -> dict[str, Any]:

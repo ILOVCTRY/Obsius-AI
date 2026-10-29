@@ -77,4 +77,5 @@ Agent 创建或补充 finding 时可填摘要、受影响资产、测试环境�
 
 - 工具异常一律回填文本，不抛断循环；`GatewayDenied` → `[网关拒绝]` 让 Agent 改道。
 - bb_add_asset 重复 type+value 走合并；补挂/改 meta 必须用 update_asset_meta/find_asset/set_asset_parent。
-- 测试：tests/test_agent.py（含白名单/等级/噪声三软边界 + kb 全局形态/防穿越）；提案工具与 skill.routed 见 tests/test_kb_proposals.py；意图存储门禁 tests/test_intents.py、链路图读模型 tests/test_attackpath.py、**会话状态收敛 tests/test_session_state.py**、**工具注册表 tests/test_tool_registry.py**、**token 分层计数 tests/test_tokenizer.py**。
+- **内联命令的引号嵌套**（2026-10-30）：多行/含引号正文塞进 run_cmd 会被外层包裹吃掉引号，报 `bash: -c: line N: unexpected EOF`，**N 指向末行不是病根**（`bash -lc`/docker 同形）。故纪律要求「写 .sh → `bash x.sh`」；`ToolDispatcher._inline_quote_diagnostic` 命中该报错时在回执补可操作诊断（不误报普通非零退出）。护栏 `tests/test_inline_quote_diagnostic.py` + `scratch/mutate_inline_quote.py`（8/8）。
+- 测试：tests/test_agent.py（白名单/等级/噪声三软边界 + kb 全局形态/防穿越）；提案与 skill.routed 见 test_kb_proposals.py；意图门禁 test_intents.py、链路图 test_attackpath.py、会话状态收敛 test_session_state.py、工具注册表 test_tool_registry.py、token 分层 test_tokenizer.py。

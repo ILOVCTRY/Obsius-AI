@@ -298,6 +298,10 @@ export const api = {
   deleteSamplePackage: (pid: string) =>
     http<{ deleted: string; removed_assets: number; removed_files: number }>(
       `/api/projects/${pid}/sample-packages`, { method: "DELETE" }),
+  openSampleApk: (pid: string, path: string, tool: "jeb" | "jadx", packageId: string, versionId: string) =>
+    http<{ tool: string; pid: number; original_upload: boolean }>(`/api/projects/${pid}/sample-packages/open-apk`, {
+      method: "POST", body: JSON.stringify({ path, tool, package_id: packageId, version_id: versionId }),
+    }),
   samplePackagePreview: (pid: string, path: string) =>
     http<SamplePackagePreview>(`/api/projects/${pid}/sample-packages/preview?path=${encodeURIComponent(path)}`),
   samplePackageContentUrl: (pid: string, path: string) =>

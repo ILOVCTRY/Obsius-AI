@@ -1166,6 +1166,7 @@ class ToolDispatcher:
         还是那么多，被切掉的部分没有任何路径能取回。
         """
         receipt = self._finish_cmd_receipt(cmd, r.brief(8000))
+        receipt += self._inline_quote_diagnostic(cmd, r)
         ws = self.workspace_root
         if ws is not None and r.runtime in ("host", "wsl", "docker"):
             receipt = f"[cwd] {self._runtime_cwd(r.runtime, ws)}\n" + receipt
@@ -1205,6 +1206,30 @@ class ToolDispatcher:
             else:
                 notes.append(f"{dirname}: 目录存在且含 {len(files)} 个顶层文件；glob 路径可能有误或失败来自 file 本身")
         return "\n[附件路径诊断] " + "；".join(notes)
+
+    # 内联传参炸掉引号（2026-10-30）：agent 把多行/含引号正文直接塞进 cmd 时，
+    # bash -c（含 -lc、docker 的 bash -lc）在**末行**报 unexpected EOF，行号指不到
+    # 病根。光给报错原文，模型会照行号去改末行，改不动就换个写法重试，白烧轮次。
+    _INLINE_QUOTE_EOF_RE = re.compile(
+        r"-c: line \d+: unexpected EOF while looking for matching")
+
+    @classmethod
+    def _inline_quote_diagnostic(cls, cmd: str, result: Any) -> str:
+        """内联引号嵌套失败时补一条可操作诊断；非该症状返回空串。
+
+        判据只认 bash 自己的那句话（`-c: line N: unexpected EOF ...`）——这是
+        解释器在**传递层**报的，与命令业务逻辑无关，命中即可以确定根因。
+        """
+        text = (getattr(result, "stderr", "") or "") + (getattr(result, "stdout", "") or "")
+        if not cls._INLINE_QUOTE_EOF_RE.search(text):
+            return ""
+        lines = cmd.count("\n") + 1
+        return ("\n[内联引号诊断] 这是**引号嵌套**失败，不是命令逻辑错：正文里的"
+                "单引号/中文引号/`awk '{…}'` 把外层包裹提前闭合了，bash 到末尾才报，"
+                "所以行号指向最后一行（本命令共 %d 行）而不是病根。**不要照行号改那一行，"
+                "也不要原样重试**。改法：把正文用 heredoc 写进 `x.sh`（定界符带引号："
+                "`<<'EOF'`，保证零展开），再 `bash x.sh` 执行；需要传参就 `bash x.sh 参数`，"
+                "内联双引号包裹会把 `$1`/`$VAR` 提前吃掉。" % lines)
 
     # stdout/stderr 原文落盘阈值：与 brief 上限一致，改 brief 时同步
     _CMD_STREAM_SPILL_AT = 8000

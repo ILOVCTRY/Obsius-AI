@@ -27,6 +27,7 @@ TRACK_DEFAULT_LEVEL: dict[str, str] = {
     "assessment": "L1",  # 旧 track 值（LEGACY_TRACK_MAP→pentest），兜底保留
     "research": "L1",
     "malware": "L0",
+    "dev": "L1",  # 项目开发轨（2026-10-30）：工作区内迭代写代码，需会话级自主
 }
 
 _DEFAULTS: dict[str, Any] = {

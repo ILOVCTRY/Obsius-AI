@@ -50,6 +50,12 @@ export function buildTree(entries: SamplePackageEntry[]): SampleTreeNode {
   return root
 }
 
+export function canOpenSampleApk(pkg: SamplePackage | null, path: string, directory: boolean): boolean {
+  if (!pkg || !path.toLowerCase().endsWith(".apk")) return false
+  if (directory) return !!pkg.apk_sources?.[path]?.original_upload
+  return !!pkg.entries?.some((entry) => entry.path === path && entry.format === "apk")
+}
+
 // ---------- 拖拽载荷 ----------
 
 /** 包内相对路径。SampleAnalysisView 页内移动目录也在用，**别改键名**。 */
