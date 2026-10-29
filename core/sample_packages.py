@@ -145,15 +145,22 @@ def _copy_regular(src: Path, dst: Path, *, limits: PackageLimits, counters: dict
     counters["bytes"] += size
 
 
-def _extract_zip(src: Path, tree: Path, *, limits: PackageLimits, counters: dict[str, int]) -> None:
+def _extract_zip(src: Path, tree: Path, *, limits: PackageLimits, counters: dict[str, int],
+                 prefix: str | None = None) -> None:
     with zipfile.ZipFile(src) as archive:
         for info in archive.infolist():
-            rel = _safe_relative(info.filename, max_depth=limits.max_depth)
+            rel = _safe_relative(
+                info.filename, max_depth=limits.max_depth - (1 if prefix else 0))
             mode = (info.external_attr >> 16) & 0xFFFF
             if _is_special_mode(mode) or stat.S_ISLNK(mode):
                 raise SamplePackageError(f"压缩包包含特殊文件: {rel}")
             if info.is_dir():
                 continue
+            if prefix:
+                # APK/AAB 内容保留原始包名作为树根（例如 `game.apk/classes.dex`），
+                # 否则解包后 AndroidManifest.xml/classes.dex/lib/ 全铺在包根，
+                # 和用户在「样本分析」里看到的多个独立上传文件无法区分。
+                rel = _safe_relative(f"{prefix}/{rel}", max_depth=limits.max_depth + 1)
             if info.file_size > limits.max_file_bytes:
                 raise SamplePackageError(f"压缩包内文件超过大小上限: {rel}")
             if counters["files"] >= limits.max_files:
@@ -722,7 +729,14 @@ class SamplePackageStore:
             tree.mkdir()
             kind = _archive_kind(source, name) if source_type in {"auto", ""} else source_type
             if kind == "zip":
-                _extract_zip(source, tree, limits=limits, counters={"files": 0, "bytes": 0})
+                # APK/AAB 本质上是 ZIP，但「分析包」里要保留样本边界：内容统一落在
+                # 原始文件名目录下（保留 .apk/.aab 后缀）。普通 ZIP 维持原行为，
+                # 避免破坏现有导入路径。
+                suffix = Path(name).suffix.lower()
+                apk_root = (PurePosixPath(name.replace("\\", "/")).name
+                            if suffix in {".apk", ".aab"} else None)
+                _extract_zip(source, tree, limits=limits,
+                             counters={"files": 0, "bytes": 0}, prefix=apk_root)
             elif kind == "tar":
                 _extract_tar(source, tree, limits=limits, counters={"files": 0, "bytes": 0})
             elif kind == "7z":

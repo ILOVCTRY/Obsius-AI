@@ -56,6 +56,12 @@ export function buildTree(entries: SamplePackageEntry[]): SampleTreeNode {
 export const SAMPLE_PATH_MIME = "text/sample-path"
 /** 拖到对话输入框的完整引用（JSON）。自定义类型，避免和 text/plain 的文件名冲突。 */
 export const SAMPLE_REF_MIME = "application/x-sample-ref"
+/** 本项目分析包发生上传/编辑后通知已挂载视图刷新当前树。 */
+export const SAMPLE_PACKAGE_CHANGED_EVENT = "sample-package-changed"
+
+export function notifySamplePackageChanged(pid: string): void {
+  window.dispatchEvent(new CustomEvent(SAMPLE_PACKAGE_CHANGED_EVENT, { detail: { pid } }))
+}
 
 export type SampleDragRef = {
   path: string

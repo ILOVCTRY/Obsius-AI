@@ -307,10 +307,17 @@ def classify_execution_failure(*, command: str, runtime: str,
             EnvironmentErrorCategory.RUNTIME_MISSING,
             text[:600] or f"运行时不可用（exit={exit_code}）", command, runtime,
             recoverable=False)
+    # Python 脚本内部 subprocess 超时是脚本执行失败，不代表宿主环境 transient。
+    script_subprocess_timeout = bool(re.search(
+        r"traceback \(most recent call last\):[\s\S]*?"
+        r"(?:subprocess\.)?timeoutexpired\b",
+        low,
+    ))
     # transient：同为纯子串判据 → 同样要求非零退出（见 docstring）
     if exit_code != 0 and any(
             x in low for x in ("temporarily unavailable", "resource busy", "try again",
-                               "timed out", "timeout", "connection reset")):
+                               "timed out", "timeout", "connection reset")) \
+            and not script_subprocess_timeout:
         return EnvironmentIssue(
             EnvironmentErrorCategory.TRANSIENT, text[:600], command, runtime,
             recoverable=False)

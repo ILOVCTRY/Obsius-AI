@@ -26,6 +26,7 @@ getter / renderer 均可注入，测试永不触网。
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 import urllib.error
@@ -33,6 +34,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -89,15 +91,18 @@ _WAF_SOFT_MARKERS = (
 )
 
 #: 已知站点的**可执行建议**：失败时把「怎么办」直接写进 errors，而不是只报现象。
-#: 元组 = (特征词, 站点标识, 建议文案)。站点标识非空表示「登录后可解」，
-#: 会写进 `ReadResult.login_hint`，前端据此显示「一键登录」按钮——
-#: **前端不解析文案**，改字不会让按钮消失。
+#: 元组 = (特征词, 站点标识, 建议文案)。站点标识非空表示可能需要登录或人工访问，
+#: 会写进 `ReadResult.login_hint`，前端据此提供登录入口和原文浏览选项——
+#: **前端不解析文案**，改字不会让操作入口消失。
 _SITE_ADVICE = (
     ("zh-zse-ck", "zhihu",
      "知乎专栏需要先过 zse-ck 校验。点「一键登录」扫码一次，之后自动复用登录态。"),
     ('"code":40362', "zhihu",
-     "知乎判定本次请求异常（code 40362）。未登录访问专栏文章会被这样拦下，"
-     "点「一键登录」扫码一次即可复用登录态。"),
+        "知乎拒绝了当前请求（code 40362）。这可能是文章级风控、账号权限或请求环境限制；"
+        "请确认原文能在当前账号打开，或用浏览器打开原文。"),
+    ('"code": 40362', "zhihu",
+     "知乎拒绝了当前请求（code 40362）。这可能是文章级风控、账号权限或请求环境限制；"
+     "请确认原文能在当前账号打开，或用浏览器打开原文。"),
 )
 
 
@@ -277,18 +282,33 @@ def _client_hints(ua: str = UA_DESKTOP) -> dict[str, str]:
 #: **为什么单独一个 profile 而不是复用 core/browser 的**：那边是每项目一份、
 #: 由浏览器池长期持有（`user_data_dir` 是进程级排他锁），阅读器抢不到；而且
 #: 阅读器的渲染是一次性短生命周期，混进项目 profile 只会互相干扰。
-READER_PROFILE_DIR = "data/browser/reader-profile"
-
+# Resolve from this module, not the process cwd: API, CLI and standalone callers
+# must all address the same Chromium profile.
+READER_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+READER_PROFILE_DIR = str(READER_PROJECT_ROOT / "data" / "browser" / "reader-profile")
+#: 记录创建 profile 的浏览器实现，避免 Chrome/Chromium 交替打开导致 Windows Cookie 密钥不兼容。
+READER_PROFILE_CHANNEL_FILE = str(
+    READER_PROJECT_ROOT / "data" / "browser" / "reader-profile.channel")
 #: 启用持久 profile 的开关文件。**存在才用**，不存在就走原来的临时 context。
 #: 用「文件存在」而不是环境变量：登录态是一次性人工动作，开关跟着 profile 走
 #: 才不会出现「换了个终端就失效」。`scripts/reader_login.py` 登录成功后写这个文件。
-READER_PROFILE_ENABLED = "data/browser/reader-profile.ready"
+READER_PROFILE_ENABLED = str(
+    READER_PROJECT_ROOT / "data" / "browser" / "reader-profile.ready")
+
+
+def reader_profile_channel() -> str:
+    """读取创建 profile 时的 browser channel；旧版 profile 按旧流程视为 Chrome。"""
+    try:
+        with open(READER_PROFILE_CHANNEL_FILE, encoding="utf-8") as f:
+            value = f.read().strip().lower()
+    except OSError:
+        legacy_default = os.path.join(READER_PROFILE_DIR, "Default")
+        value = "chrome" if os.path.isdir(legacy_default) else "chromium"
+    return value if value in {"chrome", "chromium"} else "chromium"
 
 
 def reader_profile_ready() -> bool:
-    """是否已有可复用的登录态 profile（登录脚本成功后才为 True）。"""
-    import os
-
+    """profile 最近一次登录流程已通过在线认证检查；cookie 后续仍可能被撤销。"""
     return (os.path.exists(READER_PROFILE_ENABLED)
             and os.path.isdir(READER_PROFILE_DIR))
 
@@ -296,15 +316,16 @@ def reader_profile_ready() -> bool:
 # ---------- 登录态采集（2026-10-29）----------
 #
 # 逻辑放这里而不是脚本里：API 的登录 Job 与 `scripts/reader_login.py` 必须是
-# **同一份判定与落盘逻辑**——检测哪个 cookie 算登录成功、开关文件写在哪、
-# profile 被占用时怎么报错。两处各写一份，改一处漏一处就是「命令行能登录、
-# 界面上永远失败」这类静默分叉。
+# **同一份判定与落盘逻辑**——检测哪个 cookie 算登录成功、profile channel 如何固定、
+# 开关文件写在哪、profile 被占用时怎么报错。两处各写一份，改一处漏一处就是
+# 「命令行能登录、界面上永远失败」这类静默分叉。
 
 #: 登录成功的判据：知乎把登录态放在 `z_c0`（httpOnly 长期凭证）。
 #: `_zap`/`_xsrf` 未登录时也会下发，用它们判断会假阳性。**按域分流**：将来
 #: 加别的站点就在这里扩一行，检测/开关逻辑自动跟着走。
 LOGIN_COOKIE_BY_DOMAIN = {"zhihu.com": "z_c0"}
 LOGIN_ORIGIN = "https://www.zhihu.com/"
+LOGIN_VERIFY_URL = "https://www.zhihu.com/api/v4/me"
 #: 登录入口页：从首页点「登录」最自然；直接开 /signin 会被重定向绕一圈。
 LOGIN_START_URL = "https://www.zhihu.com/"
 #: 等待人工登录的上限（秒）。扫码/短信通常 1~2 分钟，给足 5 分钟。
@@ -322,8 +343,6 @@ def login_cookie_name(url: str) -> str:
 
 def profile_locked() -> bool:
     """profile 是否被别的进程持有（Chromium 的进程级排他锁）。"""
-    import os
-
     return os.path.exists(os.path.join(READER_PROFILE_DIR, "SingletonLock"))
 
 
@@ -334,15 +353,68 @@ async def _has_login_cookie(ctx, cookie_name: str) -> bool:
     return False
 
 
+async def _verify_zhihu_login(ctx) -> bool:
+    """用真实浏览器请求知乎认证接口，验证会话而不只看 cookie 名。"""
+    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    try:
+        if not page.url.startswith(LOGIN_ORIGIN):
+            await page.goto(LOGIN_ORIGIN, timeout=20000,
+                            wait_until="domcontentloaded")
+        payload = await page.evaluate("""async (url) => {
+            const response = await fetch(url, {credentials: 'include'});
+            let body = {};
+            try { body = await response.json(); } catch (_) {}
+            return {status: response.status, id: body.id || null};
+        }""", LOGIN_VERIFY_URL)
+        return (isinstance(payload, dict) and payload.get("status") == 200
+                and bool(payload.get("id")))
+    except Exception:                           # noqa: BLE001
+        return False
+
+
+def _set_reader_profile_channel(channel: str) -> None:
+    """记录 profile 的 browser channel；只保存非敏感的实现名称。"""
+    value = channel if channel in {"chrome", "chromium"} else "chromium"
+    os.makedirs(os.path.dirname(READER_PROFILE_CHANNEL_FILE), exist_ok=True)
+    with open(READER_PROFILE_CHANNEL_FILE, "w", encoding="utf-8") as f:
+        f.write(value + "\n")
+
+
+def _set_reader_profile_ready(ready: bool) -> None:
+    """更新 profile 可用标记；cookie 本体只留在 Chromium 持久 profile 内。"""
+    if ready:
+        os.makedirs(os.path.dirname(READER_PROFILE_ENABLED), exist_ok=True)
+        with open(READER_PROFILE_ENABLED, "w", encoding="utf-8") as f:
+            f.write("ok\n")
+    else:
+        try:
+            os.remove(READER_PROFILE_ENABLED)
+        except FileNotFoundError:
+            pass
+
+
+def _login_flow_result(*, ok: bool, reason: str, cookies: int,
+                       channel: str, cookie_persisted: bool = False,
+                       verified: bool = False) -> dict:
+    """登录结果同时标明实际 profile、channel 与重开验证结论。"""
+    return {
+        "ok": ok,
+        "reason": reason,
+        "cookies": cookies,
+        "profile_dir": os.path.abspath(READER_PROFILE_DIR),
+        "channel": channel,
+        "cookie_persisted": cookie_persisted,
+        "verified": verified,
+    }
+
+
 async def run_login_flow(*, headless: bool = False, wait_s: int = LOGIN_WAIT_S,
                          progress: Callable[[str], None] | None = None
                          ) -> dict:
-    """弹出浏览器让用户登录 → 检测到凭证 cookie 后写开关 → 返回结果 dict。
+    """弹出浏览器让用户登录，重开 profile 并通过知乎认证后才启用。
 
-    由 `scripts/reader_login.py`（命令行）与 API 的登录 Job 共用。**同步阻塞**
-    直到登录成功/超时——API 侧跑在 Job 线程里，前端轮询 Job 状态。
-
-    返回 `{"ok": bool, "reason": str, "cookies": int}`。
+    Cookie 保存在 Chromium 持久 profile 中；ready 标记只表示已通过在线认证检查，
+    不是 cookie 的备份。登录窗口关闭后必须重开 profile 验证，确保落盘数据可复用。
     """
     import os
 
@@ -350,30 +422,63 @@ async def run_login_flow(*, headless: bool = False, wait_s: int = LOGIN_WAIT_S,
         if progress:
             progress(msg)
 
+    channel = reader_profile_channel()
     if profile_locked():
-        return {"ok": False,
-                "reason": "浏览器 profile 正被占用（可能有文章正在读取），稍等几秒再试",
-                "cookies": 0}
+        return _login_flow_result(
+            ok=False,
+            reason="浏览器 profile 正被占用（可能有文章正在读取），稍等几秒再试",
+            cookies=0, channel=channel)
+    _set_reader_profile_ready(False)
     os.makedirs(READER_PROFILE_DIR, exist_ok=True)
 
     import asyncio
     from playwright.async_api import async_playwright
 
+    cookie = login_cookie_name(LOGIN_START_URL) or "z_c0"
+    logged_in = False
+    n = 0
+    cookie_persisted = False
+    profile_exists = os.path.isdir(os.path.join(READER_PROFILE_DIR, "Default"))
+
     async with async_playwright() as pw:
-        # 有头 + 真实 Chrome：登录要扫码，必须真的把窗口给用户；知乎对
-        # 无头/Chromium 的检测更严。本机没有 Chrome 时退回 Chromium。
-        try:
-            ctx = await pw.chromium.launch_persistent_context(
-                READER_PROFILE_DIR, headless=headless, channel="chrome",
-                locale="zh-CN", viewport={"width": 1280, "height": 900},
-                ignore_https_errors=True)
-            say("已启动本机 Chrome")
-        except Exception:                     # noqa: BLE001
-            ctx = await pw.chromium.launch_persistent_context(
-                READER_PROFILE_DIR, headless=headless,
-                locale="zh-CN", viewport={"width": 1280, "height": 900},
-                ignore_https_errors=True)
-            say("本机 Chrome 不可用，已退回 Chromium")
+        # 登录窗口与文章渲染必须使用同一浏览器实现：Windows 上不同 Chrome
+        # 构建可能用不同 DPAPI app-bound key，换 channel 会让加密 cookie 消失。
+        async def _launch_login_context(selected: str):
+            kwargs = {"headless": headless, "locale": "zh-CN",
+                      "viewport": {"width": 1280, "height": 900},
+                      "ignore_https_errors": True}
+            if selected == "chrome":
+                kwargs["channel"] = "chrome"
+            return await pw.chromium.launch_persistent_context(
+                READER_PROFILE_DIR, **kwargs)
+
+        if profile_exists:
+            try:
+                ctx = await _launch_login_context(channel)
+            except Exception as primary_error:  # noqa: BLE001
+                # 这是用户显式发起的恢复登录，可以切换引擎并重新认证；自动文章
+                # 渲染绝不切换。记录新 channel，后续读取会严格跟随这份 profile。
+                fallback = "chromium" if channel == "chrome" else "chrome"
+                try:
+                    ctx = await _launch_login_context(fallback)
+                except Exception:
+                    return _login_flow_result(
+                        ok=False,
+                        reason=f"无法打开现有浏览器 profile（{type(primary_error).__name__}）；"
+                                "请检查 Chrome/Chromium 是否仍在运行",
+                        cookies=0, channel=channel)
+                channel = fallback
+                say(f"已用 {channel} 打开现有 profile，请重新完成知乎登录")
+        else:
+            try:
+                ctx = await _launch_login_context("chrome")
+                channel = "chrome"
+                say("已启动本机 Chrome")
+            except Exception:                   # noqa: BLE001
+                ctx = await _launch_login_context("chromium")
+                channel = "chromium"
+                say("本机 Chrome 不可用，已使用 Playwright Chromium")
+        _set_reader_profile_channel(channel)
 
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
@@ -384,34 +489,72 @@ async def run_login_flow(*, headless: bool = False, wait_s: int = LOGIN_WAIT_S,
                 say(f"打开首页失败（{type(e).__name__}），请在窗口里手动访问")
 
             say(f"请在弹出的浏览器里登录（最多等 {wait_s // 60} 分钟）…")
-            cookie = login_cookie_name(LOGIN_START_URL) or "z_c0"
-            ok = False
             waited = 0
+            cookie_seen = False
+            last_verify = -10
             while waited < wait_s:
-                if await _has_login_cookie(ctx, cookie):
-                    ok = True
-                    break
+                cookie_seen = await _has_login_cookie(ctx, cookie)
+                if cookie_seen and waited - last_verify >= 10:
+                    last_verify = waited
+                    if await _verify_zhihu_login(ctx):
+                        break
                 await asyncio.sleep(2)
                 waited += 2
                 if waited % 30 == 0:
-                    say(f"…已等待 {waited} 秒，仍未见登录态")
+                    say(f"…已等待 {waited} 秒，仍未通过知乎认证")
 
-            if not ok:
-                return {"ok": False,
-                        "reason": f"{wait_s // 60} 分钟内没检测到登录态"
-                                  "（窗口关了或没完成登录）",
-                        "cookies": 0}
-            # 登录后停一下，让站点把会话相关的其它 cookie 也写全——
-            # 只存凭证 cookie 会在下一次请求时被判「会话不完整」。
+            if not cookie_seen or last_verify < 0 or not await _verify_zhihu_login(ctx):
+                if cookie_seen:
+                    reason = "检测到登录 cookie，但知乎认证接口未确认登录成功；请在窗口中重新登录后重试"
+                    cookies = len(await ctx.cookies(LOGIN_ORIGIN))
+                else:
+                    reason = f"{wait_s // 60} 分钟内没检测到登录凭证（窗口关了或没完成登录）"
+                    cookies = 0
+                return _login_flow_result(
+                    ok=False, reason=reason, cookies=cookies, channel=channel)
             await asyncio.sleep(2)
             n = len(await ctx.cookies(LOGIN_ORIGIN))
-            say(f"登录成功（{n} 个 cookie）")
+            say(f"检测到登录凭证（{n} 个 cookie），正在保存 profile…")
         finally:
             await ctx.close()
 
-    with open(READER_PROFILE_ENABLED, "w", encoding="utf-8") as f:
-        f.write("ok\n")
-    return {"ok": True, "reason": "", "cookies": n}
+        # 先关闭有头窗口释放 Chromium 锁，再用后续阅读器相同的 headless
+        # profile 打开方式验证，避免把「窗口内看见 cookie」误当成可复用。
+        try:
+            probe_kwargs = {
+                "headless": True, "locale": "zh-CN",
+                "viewport": {"width": 1280, "height": 900},
+                "ignore_https_errors": True,
+            }
+            if channel == "chrome":
+                probe_kwargs["channel"] = "chrome"
+            probe = await pw.chromium.launch_persistent_context(
+                READER_PROFILE_DIR, **probe_kwargs)
+        except Exception as e:                    # noqa: BLE001
+            reason = f"登录数据已写入 profile，但重开验证失败：{type(e).__name__}"
+        else:
+            try:
+                cookie_persisted = await _has_login_cookie(probe, cookie)
+                logged_in = await _verify_zhihu_login(probe)
+            finally:
+                await probe.close()
+            reason = ""
+            if not cookie_persisted:
+                reason = "profile 重开后未找到知乎登录凭证 z_c0，登录态没有可靠落盘；请重新登录"
+            elif not logged_in:
+                reason = "profile 已保存，但知乎认证接口仍未识别为已登录；请在窗口里确认登录成功后重试"
+
+    ready = cookie_persisted and logged_in
+    _set_reader_profile_ready(ready)
+    if not ready:
+        say(reason)
+        return _login_flow_result(
+            ok=False, reason=reason, cookies=n, channel=channel,
+            cookie_persisted=cookie_persisted, verified=logged_in)
+    say("重新打开 profile 后通过知乎认证，登录态已保存并启用")
+    return _login_flow_result(
+        ok=True, reason="", cookies=n, channel=channel,
+        cookie_persisted=True, verified=True)
 
 
 def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
@@ -434,11 +577,11 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
     `sec-ch-ua` 三件套后同一篇文章从「滑块页 / 0 字」变成「正文 2612 字 / 6 个标题 /
     12 张图」，成本 3.9 秒。详见 `_client_hints`。
 
-    **有登录态时改用持久 profile**（2026-10-29）：知乎专栏对未登录请求一律回
-    `code 40362`（实测连有头真实 Chrome + 自然点击路径都拦），只有带登录 cookie
-    才给正文。`scripts/reader_login.py` 人工登录一次后写入 `READER_PROFILE_ENABLED`，
-    此后这里自动 `launch_persistent_context` 复用那份 cookie。**没有该文件时行为
-    与以前完全一致**（临时 context、退出即销毁），不给不登录的站点多留任何痕迹。
+    **有登录态时改用持久 profile**（2026-10-29）：知乎部分文章在未登录或请求被风控时
+    返回 `code 40362`。人工登录后将 cookie 保存在浏览器 profile；channel 记录到
+    非敏感文本文件，后续登录验证与文章渲染必须用同一浏览器实现，且保留该引擎的
+    原生 UA/Client Hints。**没有 ready 文件时行为与以前完全一致**（临时 context，
+    退出即销毁），不给不登录的站点多留任何痕迹。
     """
     import asyncio
 
@@ -452,17 +595,18 @@ def default_render(url: str, timeout: float = 22.0) -> tuple[str, str]:
                 import os
 
                 os.makedirs(READER_PROFILE_DIR, exist_ok=True)
-                # 持久 profile 自带 UA/视口；**只补 client hints 与语言**，
-                # 不再覆盖 user_agent —— 覆盖会与 profile 里已存的环境指纹打架，
-                # 反而更像伪装（这正是知乎 40362 的触发条件之一）。
+                # 持久 profile 必须用创建它的同一浏览器实现，尤其 Windows 上
+                # Chrome/Chromium 的 cookie 解密上下文可能不同。
+                profile_kwargs = {
+                    "headless": True,
+                    "locale": "zh-CN",
+                    "viewport": {"width": 1280, "height": 900},
+                    "ignore_https_errors": True,
+                }
+                if reader_profile_channel() == "chrome":
+                    profile_kwargs["channel"] = "chrome"
                 ctx = await pw.chromium.launch_persistent_context(
-                    READER_PROFILE_DIR,
-                    headless=True,
-                    locale="zh-CN",
-                    viewport={"width": 1280, "height": 900},
-                    ignore_https_errors=True,
-                    extra_http_headers=_client_hints(UA_DESKTOP),
-                )
+                    READER_PROFILE_DIR, **profile_kwargs)
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             else:
                 browser = await pw.chromium.launch(headless=True)
@@ -1362,6 +1506,8 @@ def read_article(url: str, *,
             result.errors.append("未提取到正文（可能是纯前端页面或登录墙）")
     if not result.title:
         result.title = result.final_url
+    # 40362 是这次文章请求被拒绝，不足以证明账号全局登出；保留已验证 profile，
+    # 下一篇仍可继续用它，错误文案说明文章级风控/权限等可能性。
     return result
 
 

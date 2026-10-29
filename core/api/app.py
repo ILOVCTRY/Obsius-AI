@@ -8161,7 +8161,7 @@ def create_app(
             "豁免特殊目标：&1 &2 /dev/null nul con $null",
             "变量间接静态不可判：~ 一律视为逃逸；$env: / %VAR% 放行"
             "（TEMP/TMP 已被网关重定向进项目）",
-            "相对路径按 cwd=scratch 解析，越出 scratch 即拒；正式产物走 bb_add_artifact",
+            "相对路径按 cwd=scratch 解析，越出 workspace 即拒；workspace 内可写，正式产物走 bb_add_artifact",
         ]
         return {
             "runtime_levels": runtime_levels,

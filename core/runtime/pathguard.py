@@ -67,6 +67,8 @@ def _executes_stdin(host_line: str, posix: bool) -> bool:
     `timeout 5 bash` 的 `5` 是 timeout 的参数、不是命令词，所以包装词后要
     继续跳到「下一个词」并**再判一次包装词**，直到遇到真命令词为止。
     """
+    if posix:
+        host_line = _strip_shell_comments(host_line)
     for seg in _split_segments(host_line):
         toks = [_clean(t) for t in _split_tokens(seg)]
         idx = 0
@@ -426,6 +428,47 @@ def _inside(child: str, parent: str, posix: bool) -> bool:
     return child_n == parent_n or child_n.startswith(parent_n.rstrip(sep) + sep)
 
 
+def _strip_shell_comments(text: str) -> str:
+    """移除 POSIX shell 中未引用、处于新词起始处的行尾注释。"""
+    out: list[str] = []
+    quote: str | None = None
+    escaped = False
+    in_comment = False
+    for i, ch in enumerate(text):
+        if in_comment:
+            if ch == "\n":
+                out.append(ch)
+                in_comment = False
+            continue
+        if quote:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote != "'":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch in "\"'`":
+            out.append(ch)
+            quote = ch
+            continue
+        if ch == "#" and (i == 0 or text[i - 1].isspace()
+                           or text[i - 1] in ";|&()<>"):
+            in_comment = True
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def workspace_escapes(
     cmd: str,
     *,
@@ -438,8 +481,8 @@ def workspace_escapes(
 
     判定规则（2026-09-17 定稿）：
     - 绝对路径（盘符 / UNC / 前导 / / ~）：不在 workspace 内 → 逃逸；
-    - 相对路径：按 cwd=scratch 解析后必须仍在 scratch 内（防 .. 上穿；
-      正式产物走 bb_add_artifact，不鼓励相对写到 scratch 外）；
+    - 相对路径：按 cwd=scratch 解析后必须仍在 workspace 内（防 .. 上穿边界；
+      scratch 之外但 workspace 之内的写入仍属于项目文件）；
     - `$env:` / `${}` 变量目标无法静态解析 → 放行（TEMP/TMP 已被网关重定向进项目，
       主要逃逸向量已覆盖；残余风险由审计与容器终态承接）；
     - 特殊目标（&1 &2 /dev/null NUL $null）放行；
@@ -457,6 +500,8 @@ def workspace_escapes(
         if body and _executes_stdin(host, posix):
             scan_inputs.append(body)
     for text in scan_inputs:
+        if posix:
+            text = _strip_shell_comments(text)
         for raw in scan_write_targets(text, posix=posix):
             t = _trim_shell_separator(_clean(raw))
             if not t or t in ALLOWED_SPECIAL_TARGETS:
@@ -509,17 +554,17 @@ def workspace_escapes(
                         escapes.append(t)
                         seen.add(t)
                 continue
-            # 相对路径：按 scratch 解析，越出 scratch 即拒
+            # 相对路径：按 cwd=scratch 解析，越出 workspace 才拒绝。
             if t in seen:
                 continue
             if posix:
                 resolved = posixpath.normpath(posixpath.join(scratch, t))
-                if not _inside(resolved, scratch, posix=True):
+                if not _inside(resolved, workspace, posix=True):
                     escapes.append(t)
                     seen.add(t)
             else:
                 resolved = os.path.normcase(os.path.normpath(os.path.join(scratch, t)))
-                if not _inside(resolved, scratch, posix=False):
+                if not _inside(resolved, workspace, posix=False):
                     escapes.append(t)
                     seen.add(t)
     return escapes

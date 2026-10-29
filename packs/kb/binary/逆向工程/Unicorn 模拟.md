@@ -35,6 +35,7 @@ summary: 只要「没有 OS」就能用 Unicorn——裸 shellcode、bare-metal 
 | MMIO 写触发 `WRITE_UNMAPPED` | 外设写就崩 | 先 `mem_map` 那一页，再上 hook |
 | SMC 后还在跑旧字节 | 解出来的代码不生效 | `ctl_remove_cache(start, end)` |
 | hook 里写寄存器又触发 hook | 无限递归 | 加守卫标志，或用 `MEM_READ_AFTER` |
+| `UC_ERR_FETCH_UNMAPPED` | 跳到了未映射区 | 上 `UC_HOOK_MEM_INVALID` 或补映射；别整页糊过去 |
 
 ## 1. 骨架
 
@@ -195,6 +196,21 @@ def hook_block_timer(mu, address, size, user_data):
 **不成立**：整页 `mem_map(base, 0x1000)` 之后所有访问都「成功」，看起来跑得更远，实际是固件读到了全 0 的假寄存器——**症状从崩溃变成死循环或错误分支**，更难查。宁可让未建模的地址继续 fault。
 
 **GPIO / NVIC 的最小模型**：每个外设一个 dict，只存「固件会读回的位」，写时合并、读时按位语义返回。中断控制器只需 `pending` 位图 + `enable` 位图，两者按位与非零即视为该 IRQ 触发。
+
+### 4.3 GPIO 的 BSRR 位语义
+
+`BSRR` 是「写 1 生效」的原子置位/复位寄存器，低 16 位置位、高 16 位复位，**它不是普通可写寄存器**：
+
+```python
+if off == 0x18:                     # BSRR
+    if value & 0xffff:              # 低半区 → 置位
+        gpio["ODR"] |= (value & 0xffff)
+    if value >> 16:                 # 高半区 → 复位
+        gpio["ODR"] &= ~(value >> 16)
+```
+
+**判据**：固件往 `ODR` 写值后再写 `BSRR`，但输出没按预期变 → 你把它当普通寄存器覆盖了。`ODR` 直接赋值、`BSRR` 做位运算，两者不能混。
+**不成立**：只有 `ODR` 没有 `BSRR` 的简化外设模型（部分题面自造外设就省了这一步）。
 
 ## 5. 快照与爆破
 

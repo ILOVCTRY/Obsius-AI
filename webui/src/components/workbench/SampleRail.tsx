@@ -7,11 +7,11 @@
 // 拖拽契约在 lib/samples.ts（唯一出处）：拖出 SAMPLE_REF_MIME 的 JSON 引用，
 // 由 AgentWorkbenchView 的 dropFiles 同步段读走并落成「[样本] 绝对路径」文本。
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ChevronDown, ChevronRight, FileCode2, FileText, FolderOpen, Loader2, RefreshCw } from "lucide-react"
-import { api } from "@/lib/api"
+import { api, ApiError } from "@/lib/api"
 import type { SamplePackage } from "@/lib/types"
-import { buildSampleDragRef, buildTree, binaryFormats, sizeText, SAMPLE_PATH_MIME, SAMPLE_REF_MIME } from "@/lib/samples"
+import { buildSampleDragRef, buildTree, binaryFormats, sizeText, SAMPLE_PATH_MIME, SAMPLE_REF_MIME, SAMPLE_PACKAGE_CHANGED_EVENT } from "@/lib/samples"
 import type { SampleTreeNode } from "@/lib/samples"
 
 export function SampleRail({ pid }: { pid: string }) {
@@ -19,14 +19,37 @@ export function SampleRail({ pid }: { pid: string }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([""]))
+  const requestSequence = useRef(0)
 
   const refresh = useCallback(async () => {
+    const sequence = ++requestSequence.current
     setLoading(true); setError(null)
-    try { setPkg(await api.currentSamplePackage(pid)) }
-    catch { setPkg(null) }  // 没有分析包时后端返回 404，等同于「空」，不算错误
-    finally { setLoading(false) }
+    try {
+      const current = await api.currentSamplePackage(pid)
+      if (sequence === requestSequence.current) setPkg(current)
+    }
+    catch (reason) {
+      // 没有分析包时后端返回 404，等同于「空」，不算错误；其他网络/API 错误要留给
+      // 用户看见，否则上传后刷新失败就会伪装成「分析包空了」。
+      if (sequence !== requestSequence.current) return
+      if (reason instanceof ApiError && reason.status === 404) setPkg(null)
+      else {
+        const message = reason instanceof Error ? reason.message : String(reason)
+        setError(`刷新失败：${message}`)
+      }
+    } finally {
+      if (sequence === requestSequence.current) setLoading(false)
+    }
   }, [pid])
   useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => {
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ pid?: string }>).detail
+      if (detail?.pid === pid) void refresh()
+    }
+    window.addEventListener(SAMPLE_PACKAGE_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(SAMPLE_PACKAGE_CHANGED_EVENT, onChanged)
+  }, [pid, refresh])
 
   const tree = useMemo(() => buildTree(pkg?.entries || []), [pkg])
   const toggle = (path: string) => setExpanded((previous) => {

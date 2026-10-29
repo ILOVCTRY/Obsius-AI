@@ -1,8 +1,9 @@
 """阅读器登录态采集（2026-10-29）：人工登录一次，之后阅读器自动复用。
 
 **核心逻辑在 `core/intel/reader.py` 的 `run_login_flow`**——API 的「一键登录」
-Job 与本脚本共用同一份判定与落盘逻辑（检测哪个 cookie 算登录成功、开关文件
-写在哪）。这里只是命令行壳：解析参数 + 打印进度。
+Job 与本脚本共用同一份判定与落盘逻辑。浏览器关闭后会重开持久 profile，调用知乎
+认证接口验证用户；只有认证通过才写 ready 标记。Cookie 保留在 Chromium profile，
+不会另存明文文件。这里只是命令行壳：解析参数 + 打印进度。
 
 **为什么必须有这一步**：知乎专栏对未登录请求一律返回 `code 40362`。实测
 「有头真实 Chrome + 持久 profile + 自然点击路径」都拦——只有带登录态才放行。
@@ -33,13 +34,24 @@ sys.path.insert(0, str(ROOT))
 
 from core.intel.reader import (          # noqa: E402
     LOGIN_COOKIE_BY_DOMAIN, LOGIN_ORIGIN, READER_PROFILE_DIR,
-    READER_PROFILE_ENABLED, UA_DESKTOP, _client_hints, profile_locked,
-    reader_profile_ready, run_login_flow,
+    READER_PROFILE_ENABLED, _verify_zhihu_login,
+    profile_locked, reader_profile_channel, reader_profile_ready, run_login_flow,
 )
 
 
+def report_profile_location() -> None:
+    """Show the canonical profile and any cwd-relative legacy location, read-only."""
+    canonical = Path(READER_PROFILE_DIR).resolve()
+    cwd_candidate = (Path.cwd() / "data" / "browser" / "reader-profile").resolve()
+    print(f"[profile] {canonical}")
+    print(f"[channel] {reader_profile_channel()}")
+    if cwd_candidate != canonical and cwd_candidate.is_dir():
+        print(f"[发现旧位置] {cwd_candidate}（未读取、未迁移）")
+
+
 async def cmd_check() -> int:
-    """只读检查：profile 是否存在、里面有没有登录 cookie。"""
+    """只读检查：分别报告登录 cookie 与知乎在线认证状态。"""
+    report_profile_location()
     if not Path(READER_PROFILE_DIR).is_dir():
         print(f"[未登录] 还没有 profile 目录：{READER_PROFILE_DIR}")
         print("         运行 `python scripts/reader_login.py`，或在阅读器失败提示里点「一键登录」。")
@@ -48,31 +60,35 @@ async def cmd_check() -> int:
 
     async with async_playwright() as pw:
         try:
+            kwargs = {
+                "headless": True, "locale": "zh-CN",
+                "ignore_https_errors": True,
+            }
+            if reader_profile_channel() == "chrome":
+                kwargs["channel"] = "chrome"
             ctx = await pw.chromium.launch_persistent_context(
-                READER_PROFILE_DIR, headless=True, locale="zh-CN",
-                ignore_https_errors=True,
-                extra_http_headers=_client_hints(UA_DESKTOP),
-            )
+                READER_PROFILE_DIR, **kwargs)
         except Exception as e:                      # noqa: BLE001
             print(f"[不可用] profile 打不开：{type(e).__name__}: {e}")
             return 1
         try:
             enabled = Path(READER_PROFILE_ENABLED).exists()
-            print(f"[profile] {READER_PROFILE_DIR}")
-            print(f"[开关]   {READER_PROFILE_ENABLED} → {'存在（已启用）' if enabled else '不存在（未启用）'}")
+            verified = await _verify_zhihu_login(ctx)
+            cookies = await ctx.cookies(LOGIN_ORIGIN)
+            cookies_found = True
+            print(f"[开关]   {Path(READER_PROFILE_ENABLED).resolve()} → {'存在（已启用）' if enabled else '不存在（未启用）'}")
             for domain, name in sorted(LOGIN_COOKIE_BY_DOMAIN.items()):
-                found = False
-                for c in await ctx.cookies(LOGIN_ORIGIN):
-                    if c.get("name") == name and c.get("value"):
-                        found = True
-                        break
-                print(f"[登录态] {domain} 的 {name} → {'有' if found else '没有'}")
-            return 0 if reader_profile_ready() and enabled else 1
+                found = any(c.get("name") == name and c.get("value") for c in cookies)
+                cookies_found = cookies_found and found
+                print(f"[Cookie] {domain} 的 {name} → {'存在' if found else '不存在'}")
+            print(f"[知乎认证] {'通过' if verified else '未通过'}")
+            return 0 if reader_profile_ready() and enabled and cookies_found and verified else 1
         finally:
             await ctx.close()
 
 
 def cmd_login() -> int:
+    report_profile_location()
     if profile_locked():
         print(f"[占用] {READER_PROFILE_DIR} 正被另一进程持有（可能有文章正在读）。")
         print("       等几秒后重试；或先停掉平台再运行本脚本。")
@@ -88,9 +104,17 @@ def cmd_login() -> int:
     result = asyncio.run(run_login_flow(headless=False, progress=print))
     if not result["ok"]:
         print(f"\n[失败] {result['reason']}")
+        print(f"[profile] {result['profile_dir']}")
+        print(f"[channel] {result['channel']}")
+        print(f"[重开验证] cookie={'存在' if result['cookie_persisted'] else '不存在'}；"
+              f"知乎认证={'通过' if result['verified'] else '未通过'}")
         return 1
     print(f"\n[成功] 已保存登录态（{result['cookies']} 个 cookie）")
-    print(f"[启用] 已写开关 {READER_PROFILE_ENABLED}")
+    print(f"[profile] {result['profile_dir']}")
+    print(f"[channel] {result['channel']}")
+    print(f"[重开验证] cookie={'存在' if result['cookie_persisted'] else '不存在'}；"
+          f"知乎认证={'通过' if result['verified'] else '未通过'}")
+    print(f"[启用] 已写开关 {Path(READER_PROFILE_ENABLED).resolve()}")
     print("       之后阅读器渲染会自动复用该登录态，无需再登录。")
     return 0
 

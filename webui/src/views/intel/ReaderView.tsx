@@ -75,18 +75,21 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   const chatEndRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
 
-  const load = useCallback(async (refresh = false) => {
+  const load = useCallback(async (refresh = false): Promise<IntelReadResult | null> => {
     setState("loading")
     setError("")
+    setLoginMsg("")
     try {
       const r = await api.intelRead(url, refresh)
       setArticle(r)
       // 后端明确回报 failed（WAF/登录墙/无正文）→ 不当正文渲染
       setState(r.status === "failed" ? "failed" : "ready")
       if (r.status === "failed") setError(r.errors.join("；") || "未能提取正文")
+      return r
     } catch (e) {
       setState("failed")
       setError(errText(e))
+      return null
     }
   }, [url])
 
@@ -135,9 +138,22 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
         const result = (job.result ?? {}) as { ok?: boolean; reason?: string }
         if (job.status === "done" && result.ok) {
           setLoginState("success")
-          setLoginMsg("登录成功，正在重新读取文章…")
-          await load(true)          // 登录态已落盘，强制重抓
-          setLoginState("idle")
+          setLoginMsg("登录已通过，正在重新读取文章…")
+          const articleResult = await load(true) // 登录态已验证，强制重抓
+          if (!articleResult) {
+            setLoginState("failed")
+            setLoginMsg("文章重抓请求失败，请检查网络后重试")
+          } else if (articleResult.status === "failed") {
+            setLoginState("failed")
+            const stillLoggedIn = articleResult.errors.some((message) =>
+              message.includes("文章级风控"))
+            setLoginMsg(stillLoggedIn
+              ? "登录已通过，但知乎拒绝了这篇文章的读取。请确认当前账号可在浏览器中访问原文，或打开原文继续阅读。"
+              : "登录后仍无法读取正文，请重新登录后重试，或用浏览器打开原文。")
+          } else {
+            setLoginState("idle")
+            setLoginMsg("")
+          }
           return
         }
         setLoginState("failed")

@@ -1807,6 +1807,7 @@ class ToolDispatcher:
         """CTF 轨：登记/复用一道题目，并绑定到当前线程（challenge-asset v38）。
 
         用户把「题目描述 + 附件」一起丢进输入框、黑板还没有对应题目节点时调用。
+        CTF 解题主控在绑定成功后同步把线程标题更新为题目名；其他角色不改标题。
         绑完之后，本线程后续的 `declare_intent` / `bb_add_finding` 不必再传
         `target_asset_id`，会自动归到这道题下。附件本身不用登记（走题目子资产
         通道）。同一道题重复调用 = 复用既有节点，不会插重复行。
@@ -1832,11 +1833,31 @@ class ToolDispatcher:
         except ValueError as e:
             return f"[错误] {e}"
         cid = str(r.get("id") or "").strip()
+        if not cid:
+            return "[错误] 题目已登记，但未返回可绑定的题目资产 id"
         try:
-            from core.chat.store import update_thread
-            update_thread(self.bb, tid, challenge_asset_id=cid)
-        except Exception:  # noqa: BLE001 —— 绑不上不阻断：资产已建，后续可重绑
-            pass
+            from core.chat import store as chat_store
+            from core.chat.runtime import CTF_CONTROLLER_ID
+
+            thread = chat_store.get_thread(self.bb, tid)
+            if (thread is None
+                    or str(thread.get("project_id") or "") != self.project_id):
+                return "[错误] 题目已登记，但当前项目中找不到本线程"
+            is_ctf_controller = (
+                str(thread.get("agent_id") or "") == CTF_CONTROLLER_ID
+            )
+            challenge_title = str(r["value"])[:60]
+            updated = chat_store.update_thread(
+                self.bb, tid, challenge_asset_id=cid,
+                title=challenge_title if is_ctf_controller else None)
+            if (updated is None
+                    or str(updated.get("challenge_asset_id") or "") != cid):
+                return "[错误] 题目已登记，但绑定到本线程失败"
+            if (is_ctf_controller
+                    and str(updated.get("title") or "") != challenge_title):
+                return "[错误] 题目已绑定，但会话标题更新失败"
+        except Exception as e:  # noqa: BLE001 —— 绑定失败时不声称已绑定或改名
+            return f"[错误] 题目已登记，但绑定到本线程失败：{e}"
         self.last_progress_step = self._step
         reply = (f"challenge={cid} name={r['value']} created={r['created']}"
                  f" thread={tid}（已绑定到本线程）")

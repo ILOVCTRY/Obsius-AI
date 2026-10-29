@@ -12,9 +12,9 @@ import type { ChallengeFlag } from "@/lib/types"
  *  **一键复制**去靶场提交、**一键确认**（accepted）或**标记为错误**（rejected）。
  *
  *  三条刻意的设计：
- *  1. **flag 完整显示 + 独立复制钮**：人类要的是「复制这串」，不是「点徽章试试看」。
- *     徽章式点复制（`Blackboard.FlagBadge`）在对话流里不好发现——那里没有台账
- *     表格的上下文提示。
+ *  1. **默认隐藏所有 flag，展开后完整显示 + 独立复制钮**：避免对话视图直接暴露答案；
+ *     需要核对时再展开，仍可一键复制完整 flag。徽章式点复制（`Blackboard.FlagBadge`）
+ *     在对话流里不好发现——那里没有台账表格的上下文提示。
  *  2. **确认按钮写明后果**：确认 = 题目判为解出 + **通知这道题所有在跑的轮次
  *     （含子 agent）尽快收工**（`app._notify_project_chat_turns` →
  *     `core/chat/inbox.py`）。
@@ -35,8 +35,6 @@ import type { ChallengeFlag } from "@/lib/types"
  *     人一点「确认」这条立刻不见了——看不到自己刚确认了什么，也回不了头。
  *     排序由数据源负责（按置信度降序），**置信度只用于排序**，不参与取舍。
  */
-const VISIBLE_DECIDED_FLAGS = 2
-
 export function CandidateFlagCard({ flags, onDecide, busy = false,
                                     quota = 1, accepted = 0, hints = [] }: {
   flags: ChallengeFlag[]
@@ -50,34 +48,28 @@ export function CandidateFlagCard({ flags, onDecide, busy = false,
   /** 题目级「每条 flag 的题面提示」，与 flag 序号 0 基对齐 */
   hints?: string[]
 }) {
-  const [showAllDecided, setShowAllDecided] = useState(false)
+  const [showAllFlags, setShowAllFlags] = useState(false)
   if (!flags.length) return null
 
-  const decided = flags.filter((f) => f.verdict === "accepted" || f.verdict === "rejected")
-  const visibleDecided = showAllDecided || decided.length <= VISIBLE_DECIDED_FLAGS
-    ? decided
-    : decided.slice(0, VISIBLE_DECIDED_FLAGS)
-  const visibleDecidedIds = new Set(visibleDecided.map((f) => f.id))
-  const visibleFlags = flags.filter((f) =>
-    f.verdict === "pending" || visibleDecidedIds.has(f.id))
+  const decidedCount = flags.filter((f) =>
+    f.verdict === "accepted" || f.verdict === "rejected").length
+  const pendingCount = flags.length - decidedCount
 
   return (
     <div className="mb-2 space-y-1.5">
-      {visibleFlags.map((f) => (
+      {showAllFlags && flags.map((f) => (
         <OneFlag key={f.id} flag={f} onDecide={onDecide} busy={busy}
                  quota={quota} accepted={accepted} hints={hints} />
       ))}
-      {decided.length > VISIBLE_DECIDED_FLAGS && (
-        <button type="button"
-          className="flex w-full items-center justify-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/40 hover:text-foreground"
-          onClick={() => setShowAllDecided((value) => !value)}
-          aria-expanded={showAllDecided}>
-          <ChevronDown className={`size-3 transition-transform ${showAllDecided ? "rotate-180" : ""}`} />
-          {showAllDecided
-            ? "收起已裁决 flag"
-            : `展开其余 ${decided.length - VISIBLE_DECIDED_FLAGS} 条已裁决 flag`}
-        </button>
-      )}
+      <button type="button"
+        className="flex w-full items-center justify-center gap-1 rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/40 hover:text-foreground"
+        onClick={() => setShowAllFlags((value) => !value)}
+        aria-expanded={showAllFlags}>
+        <ChevronDown className={`size-3 transition-transform ${showAllFlags ? "rotate-180" : ""}`} />
+        {showAllFlags
+          ? "收起所有 flag"
+          : `展开 ${flags.length} 条 flag（待确认 ${pendingCount} · 已裁决 ${decidedCount}）`}
+      </button>
     </div>
   )
 }
