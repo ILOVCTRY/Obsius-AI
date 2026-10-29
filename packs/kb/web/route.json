@@ -58,5 +58,24 @@
   "内网|横向|后渗透": [
     "web/后渗透/intranet-postexp/",
     "web/后渗透/"
+  ],
+  "上传|webshell|图片马|二次渲染|.htaccess|.user.ini": [
+    "web/漏洞分类/文件上传/文件上传漏洞测试手册.md",
+    "web/实战打法/file-upload/00-文件上传(任意写入、Webshell)— 决策索引.md",
+    "web/实战打法/file-upload/10-上传绕过 payload 库.md",
+    "web/漏洞分类/注入类/代码执行与命令执行.md"
+  ],
+  "xxe|xml注入|svg|ooxml|实体": [
+    "web/漏洞分类/XXE/XXE（XML 外部实体注入）全手法.md"
+  ],
+  "ssrf|内网探测|元数据|gopher|白名单绕过": [
+    "web/漏洞分类/SSRF/SSRF 测试手册.md",
+    "web/实战打法/ssrf-cache-host/00-SSRF、Host Header、缓存投毒 — 决策索引.md"
+  ],
+  "解析差分|编码|同形字|idna|大小写折叠": [
+    "web/漏洞分类/注入类/服务端高级技巧.md"
+  ],
+  "框架|组件|cve|产品漏洞": [
+    "web/漏洞分类/Web 框架与产品已知漏洞索引.md"
   ]
 }

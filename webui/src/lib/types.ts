@@ -1938,7 +1938,7 @@ export interface IntelReadResult {
   site: string
   author: string
   published: string
-  engine: "http" | "render" | "failed" | string
+  engine: "http" | "render" | "browser-import" | "failed" | string
   status: "ok" | "partial" | "failed" | string
   chars: number
   errors: string[]

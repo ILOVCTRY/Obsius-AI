@@ -126,6 +126,58 @@ http://internal-host/ → file:///etc/passwd
 搭建重定向服务: http://attacker.com/redirect → 302 → http://169.254.169.254/
 ```
 
+### 白名单正则漏了转义点
+
+**判据**：白名单是用正则写的，且点号没写成 `\.`。
+
+```python
+re.match(r'^https?://meepwntube\.0x1337\.space$', url)   # 正确
+re.match(r'^https?://meepwntube.0x1337.space$',   url)   # 漏了 \. ，点号通配任意字符
+```
+
+漏转义后 `.` 匹配任意单字符，于是**任何符合该骨架的域名**都能过：
+
+```text
+合法：meepwntube.0x1337.space
+绕过：meepwntubex0x1337.space        ← 把 . 换成任意字符，注册这个域名
+       meepwntube-0x1337.space
+```
+
+注册后把 A 记录指到 `127.0.0.1` 或内网段，白名单直接变成直连内网。
+
+**审计动作**：grep `re.match|re.fullmatch|preg_match` 里带域名的模式，逐个数 `\.` 的个数与 `.` 的个数是否一致；同时确认**两端都锚定**（`^...$`）—— 只锚一边等于后缀/前缀通配。
+
+### 校验用 `urlsplit`、取用 `urlretrieve`
+
+Python 的 `urlsplit` 与真正发起请求的 `urlretrieve`/`urlopen` **对同一个字符串的理解可以不同**：
+
+```python
+urlsplit('<URL:http://attacker.com/evil>').scheme      # ''（空）
+# 但 urlretrieve 仍按 http 取回内容
+```
+
+判据是**校验和请求调的不是同一个解析函数**。同类还有 `%0a` 前缀：
+
+```text
+%0ahttp://attacker.com/x     ← urlsplit 认不出 scheme，底层请求时被剥掉换行
+```
+
+**审计动作**：看「先 `urlsplit(url).scheme in [...]` 拦，后 `requests.get(url)`」这类代码 —— 两个库的解析器不同，就有差分。修法是校验和请求**用同一个已解析对象**（拿 `parsed.geturl()` 去请求，而不是原始串）。
+
+### 白名单正则漏了转义点
+
+### 反代按 Host 定 docroot 时穿出沙箱
+
+Apache `mod_vhost_alias` 的 `VirtualDocumentRoot /var/www/%0/` 让**文档根由 `Host` 头算出来**。此时任何下游的目录级隔离（PHP `open_basedir`、chroot）都晚于 docroot 解析：
+
+```http
+Host: ../../var/www/
+```
+
+docroot 已经被指到沙箱外，`open_basedir` 再严也是在自己家院子里锁门。
+
+**判据**：配置里 docroot 含 `%0`/`%1` 等来自请求的变量。修法是在 Apache 层就拒掉含 `..`、`/`、NUL 的 Host，或用 `ServerName` 钉死。
+
 ### COS 回源竞态（见了回源再打）
 
 认：业务从 COS/OSS **取对象**，桶上配了「对象不存在则回源」到你能控的源；你还能对**同一 key** PUT 和 DELETE。没回源配置不要空打。

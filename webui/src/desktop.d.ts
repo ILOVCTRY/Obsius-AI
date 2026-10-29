@@ -54,6 +54,8 @@ declare global {
     pickDirectory?: (defaultPath?: string) => Promise<string>
     /** 交系统浏览器打开已算好的 http(s) 地址；拒绝非 http(s) 返回 false。 */
     openExternal?: (url: string) => Promise<boolean>
+    fetchZhihuArticle?: (url: string) => Promise<unknown>
+    loginZhihu?: () => Promise<{ opened: boolean }>
   }
   interface Window { desktopBrowser?: DesktopBrowserApi }
   interface DesktopWindowApi {

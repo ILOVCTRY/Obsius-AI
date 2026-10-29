@@ -8,7 +8,10 @@
     "misc/射频信号/"
   ],
   "writeup|复盘|wp": [
-    "misc/赛事专题/WP撰写/"
+    "misc/实战打法/"
+  ],
+  "ctfd|平台|提交flag|批量拉题": [
+    "misc/系统杂项/"
   ],
   "ai|大模型|llm|提示词": [
     "misc/AI安全/"

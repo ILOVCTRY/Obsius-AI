@@ -53,4 +53,4 @@ mode: self-contained
 - 先穷举「信息在哪一侧」：服务器回显、附件元数据、协议交互，别急着写利用。
 - pyjail 按「过滤了什么」反查，逐条试可用原语并记录。
 - 需要 pip 装库先落 scratch requirements，docker 内执行。
-- 收尾 writeup 写法见 `misc/赛事专题/WP撰写/CTF Write-up Generator.md`。
+- 收尾 writeup 写法见 `misc/实战打法/CTF Write-up 撰写规范.md`。

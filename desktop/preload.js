@@ -43,6 +43,8 @@ contextBridge.exposeInMainWorld("desktopBrowser", {
   pickDirectory: (defaultPath) => ipcRenderer.invoke("dialog:pick-directory", defaultPath || ""),
   /** 把已算好的 http(s) 地址交系统浏览器打开（异步解析后才能跳转时用）。 */
   openExternal: (url) => ipcRenderer.invoke("shell:open-external", url),
+  fetchZhihuArticle: (url) => ipcRenderer.invoke("reader:fetch-zhihu", url),
+  loginZhihu: () => ipcRenderer.invoke("reader:login-zhihu"),
 })
 
 contextBridge.exposeInMainWorld("desktopWindow", {

@@ -657,12 +657,12 @@ python3 decode.py --original orig.png --image watermarked.png --result out.png
 | SQL注入 | `web/漏洞分类/注入类/sql-injection.md` |
 | 命令执行 | `web/漏洞分类/注入类/server-side-exec.md` |
 | 文件包含/LFI | `web/漏洞分类/路径穿越/路径穿越-LFI.md` |
-| SSRF | `web/漏洞分类/SSRF/SSRF测试.md` |
-| SSTI | `web/漏洞分类/注入类/server-side-advanced.md` |
-| JWT | `web/漏洞分类/认证与会话/auth-jwt.md` |
-| 反序列化 | `web/漏洞分类/注入类/server-side-deser.md` |
-| PHP代码审计 | `web/漏洞分类/源码审计/源码审计…`、`web/漏洞分类/源码审计/php代码审计.idx.md` |
-| 文件上传 | `web/漏洞分类/文件上传/文件上传漏洞.md` |
+| SSRF | `web/漏洞分类/SSRF/SSRF 测试手册.md` |
+| SSTI | `web/漏洞分类/注入类/服务端注入总入口.md`、`web/实战打法/SSTI（服务器端模板注入）.md` |
+| JWT | `web/漏洞分类/认证与会话/JWT 与 JWE 令牌攻击.md` |
+| 反序列化 | `web/漏洞分类/注入类/反序列化与竞争条件.md` |
+| PHP代码审计 | `web/漏洞分类/源码审计/源码白盒审计方法论（覆盖率矩阵与三策略）.md`、`web/实战打法/PHP 代码审计.md` |
+| 文件上传 | `web/漏洞分类/文件上传/文件上传漏洞测试手册.md`、`web/实战打法/file-upload/00-文件上传(任意写入、Webshell)— 决策索引.md` |
 | 图片隐写 | `forensics/隐写与信号/图片隐写.md` |
 | 压缩包 | `crypto/载荷与字典/压缩包总结.idx.md` |
 | 流量分析 | `forensics/网络取证/` |

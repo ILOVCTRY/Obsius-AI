@@ -8,7 +8,7 @@ summary: 用 Python 复刻 Burp Intruder 的最小可用骨架：基线 → 并�
 
 # Python 请求工具集（requests、httpx 并发爆破）
 
-Payload 来源与字典组织见 [[web/行业视野/PayloadsAllTheThings 索引与字典接入.md|pat-reference]]；命中后的深入利用回到各漏洞专项篇，如 [[web/漏洞分类/SQL注入/注入类漏洞测试手册（SQL注入、命令注入、SSTI）|SQL 注入]]、[[web/漏洞分类/XSS/XSS 测试手册.md|XSS]]、[[web/漏洞分类/路径穿越/路径穿越、LFI 测试.md|路径穿越]]。
+Payload 来源与字典组织见 [[web/行业视野/PayloadsAllTheThings 索引与字典接入.md|pat-reference]]；命中后的深入利用回到各漏洞专项篇，如 [[web/漏洞分类/SQL注入/注入类漏洞测试手册（SQL注入、命令注入、SSTI）.md|SQL 注入]]、[[web/漏洞分类/XSS/XSS 测试手册.md|XSS]]、[[web/漏洞分类/路径穿越/路径穿越、LFI 测试.md|路径穿越]]。
 
 ## 0. 判据速查
 

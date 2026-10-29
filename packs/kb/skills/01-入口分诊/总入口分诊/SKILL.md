@@ -114,7 +114,7 @@ CTF 题常跨类：Web 题的 JWT 伪造要 crypto；pcap 里可能裹着待重�
 换类之前先确认**不是自己漏了前置条件**。判据库是从 1027 篇赛事 WP 抽出来的
 「现象 → 判据 → 打法」速查，按**你观察到的现象**索引，不按题目类型：
 
-`kb_open(module="web/赛事专题/判据库/判据库总索引.md")`
+`kb_open(module="web/漏洞分类/web 域检索入口.md")`
 
 最常用的三张表：
 
@@ -131,5 +131,5 @@ CTF 题常跨类：Web 题的 JWT 伪造要 crypto；pcap 里可能裹着待重�
 ## Step 4：收尾
 
 解出后按 `misc/misc` 包 writeup 方法论产出可复现 writeup：
-`kb_open(module="misc/赛事专题/WP撰写/CTF Write-up Generator.md")`——精简、可复现、队友照做能验证。
+`kb_open(module="misc/实战打法/CTF Write-up 撰写规范.md")`——精简、可复现、队友照做能验证。
 多个 flag 候选时做全库唯一性核对，报出来源文件/路径，不取疑似干扰串。

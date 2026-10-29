@@ -3483,7 +3483,7 @@ POST /index.php?code=var_dump(getenv(phpinfo())); HTTP/1.1
 
 ## 相关资源
 
-- **靶场WP**: [[web/赛事专题/靶场复盘/ctfshow 命令执行 WP 汇总.md|ctfshow-命令执行WP]]
+- **命令执行判据**: [[web/漏洞分类/注入类/代码执行与命令执行.md|代码执行与命令执行]]
 - **代码审计**: [[web/实战打法/PHP 代码审计.md|php代码审计.md]] — preg_match绕过/变量覆盖可致RCE
 - **SSTI**: [[web/实战打法/SSTI（服务器端模板注入）.md|SSTI.md]] — SSTI也可以实现RCE，参见subclasses利用链
 - **无回显技巧**: 参见本文章 L195-L308 (HTTP/DNSlog/wget带出)

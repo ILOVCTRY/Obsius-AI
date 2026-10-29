@@ -336,10 +336,11 @@ def is_partial_export(data: dict | None) -> bool:
                 or meta.get("partial") or meta.get("stopped"))
 
 DECOMPILE_GUIDANCE = (
-    "[反编译器不可用] 检测结果：IDA(idat64) 未安装、Ghidra(analyzeHeadless) 未安装、MCP 离线。"
-    "安装引导：IDA → 确认 idat64 在 PATH；Ghidra → winget install Ghidra.Ghidra 或 scoop install ghidra；"
-    "MCP → 启动本地 IDA/Ghidra MCP 服务。"
-    "在此之前请退回纯静态分析（objdump / 手撕汇编），结论照常落 func_kb。"
+    "[反编译器不可用] 当前请求未取得可用的缓存或反编译结果；此提示不代表安装或连接状态检测。"
+    "请检查已有分析缓存，或确认 IDA 的 idat/idat64、Ghidra 的 analyzeHeadless 配置；"
+    "安装方式请以对应工具的官方说明为准。"
+    "实时点查请确认本地 IDA MCP 服务及目标样本已就绪；"
+    "需要全量分析时请在「逆向分析」工作台显式启动，本工具不会自动导出全量。"
 )
 
 # Agent 只读工具在样本无分析缓存时的失败哨兵（2026-10-13）：**绝不静默触发全量 headless
@@ -2556,36 +2557,36 @@ class DecompilerService:
 
     # ---------- Agent 接口（§9 四接口） ----------
 
+    @staticmethod
+    def _read_error(binary: str, err: str) -> str:
+        if err == NOT_ANALYZED:
+            return not_analyzed_message(binary)
+        if err and err != "no-backend":
+            return f"[错误] {err}"
+        return DECOMPILE_GUIDANCE
+
     def list_functions(self, binary: str, name_contains: str | None = None,
                        min_size: int | None = None) -> str:
         # MCP 插件只反映 IDA 当前打开的库、无 binary 维度，绝不用它的全量列表
         # 替换本样本的 headless 缓存（三层数据纪律）——列表只走 headless。
         # 2026-09-27：加 name_contains/min_size 过滤（Agent 免直读全量缓存 JSON）。
-        errors = ""
-        for backend in self.backends:
-            if backend.name == "mcp":
-                continue
-            data, err, _info = self._export_json(binary, allow_export=False)
-            if data:
-                needle = (name_contains or "").lower()
-                rows = [{"address": hex(int(f["address"])), "name": f["name"],
-                         "size": f.get("size", 0),
-                         "pseudocode": bool(f.get("pseudocode"))}
-                        for f in data.get("functions", [])
-                        if (not needle or needle in f["name"].lower())
-                        and (not min_size or (f.get("size", 0) or 0) >= min_size)]
-                # 大样本防崩：数万函数全量 dump 淹没上下文——500 行截断提示过滤
-                tail = ""
-                if len(rows) > 500:
-                    rows = rows[:500]
-                    tail = ("\n…（结果超 500 行已截断：请用 name_contains/"
-                            "min_size 缩小范围）")
-                return json.dumps(rows, ensure_ascii=False) + tail
-            if err == NOT_ANALYZED:
-                return not_analyzed_message(binary)
-            if err:
-                errors = err
-        return DECOMPILE_GUIDANCE + (f"\n失败详情: {errors}" if errors else "")
+        data, err, _info = self._export_json(binary, allow_export=False)
+        if data is None:
+            return self._read_error(binary, err)
+        needle = (name_contains or "").lower()
+        rows = [{"address": hex(int(f["address"])), "name": f["name"],
+                 "size": f.get("size", 0),
+                 "pseudocode": bool(f.get("pseudocode"))}
+                for f in data.get("functions", [])
+                if (not needle or needle in f["name"].lower())
+                and (not min_size or (f.get("size", 0) or 0) >= min_size)]
+        # 大样本防崩：数万函数全量 dump 淹没上下文——500 行截断提示过滤
+        tail = ""
+        if len(rows) > 500:
+            rows = rows[:500]
+            tail = ("\n…（结果超 500 行已截断：请用 name_contains/"
+                    "min_size 缩小范围）")
+        return json.dumps(rows, ensure_ascii=False) + tail
 
     def strings_for(self, binary: str, q: str | None = None,
                     limit: int = 200) -> str:
@@ -2595,7 +2596,7 @@ class DecompilerService:
         66KB 文件十余次）。"""
         data, err, _info = self._export_json(binary, allow_export=False)
         if not data:
-            return not_analyzed_message(binary) if err == NOT_ANALYZED else DECOMPILE_GUIDANCE
+            return self._read_error(binary, err)
         view = build_strings(data, q)
         total = len(view["items"])
         items = view["items"][:max(1, min(int(limit or 200), 1000))]
@@ -2612,7 +2613,7 @@ class DecompilerService:
                 return "[错误] func_xrefs 需要 name 或 address 至少其一"
             data, err, _info = self._export_json(binary, allow_export=False)
             if not data:
-                return not_analyzed_message(binary) if err == NOT_ANALYZED else DECOMPILE_GUIDANCE
+                return self._read_error(binary, err)
             f = self._find_func(data, address, None)
             if f is None:
                 return (f"[错误] 地址 {hex(address)} 不在任何已知函数入口上"
@@ -2621,15 +2622,11 @@ class DecompilerService:
         return self.xrefs(binary, name)
 
     def decompile(self, binary: str, address: int | None = None, name: str | None = None) -> str:
-        sha = sha256_file(binary)
+        try:
+            sha = sha256_file(binary)
+        except OSError as exc:
+            return f"[错误] 样本路径不可读: {exc}"
         want = address
-        not_analyzed = False
-        if want is None and name is not None:
-            data0, e0, _i = self._export_json(binary, allow_export=False)
-            not_analyzed = not_analyzed or e0 == NOT_ANALYZED
-            f0 = self._find_func(data0, None, name) if data0 else None
-            if f0 is not None:
-                want = int(f0["address"])
         # 点查候选：样本实例桥（按需拉起）优先，其次固定桥；去重后与原选路一致
         sample = self._sample_mcp(binary)
         backends: list = []
@@ -2644,26 +2641,22 @@ class DecompilerService:
                 r = backend.decompile_at(address if address is not None else name)
                 if r:
                     return r
-            else:
-                data, err, _info = self._export_json(binary, allow_export=False)
-                if err == NOT_ANALYZED:
-                    not_analyzed = True
-                if not data:
-                    continue
-                if address is None and name is None:
-                    # 全量概览：每函数伪码截断（防淹没上下文）
-                    parts = []
-                    for f in data.get("functions", [])[:20]:
-                        pc = (f.get("pseudocode") or "（导出无伪码）")[:1500]
-                        parts.append(f"== {f['name']} @ {hex(int(f['address']))} ==\n{pc}")
-                    return "\n\n".join(parts)
-                f = self._find_func(data, address, name)
-                if f:
-                    if f.get("pseudocode"):
-                        return (f"== {f['name']} @ {hex(int(f['address']))} ==\n"
-                                + f["pseudocode"])
-                    # 名单有但无伪码（IDA 拉取轻量缓存）：落到按需详情通道
-                    break
+        # 缓存独立于后端装配，所有实时点查失败后仍可离线读取。
+        data, err, _info = self._export_json(binary, allow_export=False)
+        if data is not None:
+            if address is None and name is None:
+                # 全量概览：每函数伪码截断（防淹没上下文）
+                parts = []
+                for f in data.get("functions", [])[:20]:
+                    pc = (f.get("pseudocode") or "（导出无伪码）")[:1500]
+                    parts.append(f"== {f['name']} @ {hex(int(f['address']))} ==\n{pc}")
+                return "\n\n".join(parts)
+            f = self._find_func(data, address, name)
+            if f:
+                if f.get("pseudocode"):
+                    return (f"== {f['name']} @ {hex(int(f['address']))} ==\n"
+                            + f["pseudocode"])
+                want = int(f["address"])
         # 按需详情兜底（详情缓存命中；或 MCP 在线自动 analyze_batch 拉取落盘）——
         # IDA 拉取样本的伪码主通道（headless 缓存只有名单）
         if want is not None:
@@ -2671,15 +2664,16 @@ class DecompilerService:
             if detail is not None and detail.get("pseudocode"):
                 return (f"== {detail.get('name') or hex(want)} @ {hex(want)} ==\n"
                         + detail["pseudocode"])
-        if not_analyzed:
-            return not_analyzed_message(binary)
-        return DECOMPILE_GUIDANCE
+        return self._read_error(binary, err)
 
     def disasm(self, binary: str, address: int | None = None,
                name: str | None = None) -> str:
         """Agent 反汇编点查（2026-09-30）：按需详情通道（详情缓存 → MCP analyze_batch
         自动拉取落盘）。与 decompile 同吃 ensure_func_detail，离线只读已缓存部分。"""
-        sha = sha256_file(binary)
+        try:
+            sha = sha256_file(binary)
+        except OSError as exc:
+            return f"[错误] 样本路径不可读: {exc}"
         want = address
         not_analyzed = False
         if want is None and name is not None:
@@ -2737,7 +2731,7 @@ class DecompilerService:
             callees = list(target.get("calls") or []) if target else []
             return json.dumps({"function": func, "callers": callers, "callees": callees},
                               ensure_ascii=False)
-        return not_analyzed_message(binary) if err == NOT_ANALYZED else DECOMPILE_GUIDANCE
+        return self._read_error(binary, err)
 
 
 def build_headless_service(cache_dir: str | Path, *, runner,

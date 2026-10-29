@@ -8,7 +8,7 @@ summary: 本地手册讲「为什么」，PAT 讲「还有哪些变体」。按�
 
 # PayloadsAllTheThings 索引与字典接入
 
-用 Python 跑批量请求的骨架见 [[web/实践笔记/Python 请求工具集（requests、httpx 并发爆破）.md|python-requests]]；各类手法的判据与原理回到对应专项篇，如 [[web/漏洞分类/SQL注入/注入类漏洞测试手册（SQL注入、命令注入、SSTI）|SQL 注入]]、[[web/漏洞分类/XSS/XSS 测试手册.md|XSS]]、[[web/漏洞分类/SSRF/SSRF 测试手册.md|SSRF]]。
+用 Python 跑批量请求的骨架见 [[web/实践笔记/Python 请求工具集（requests、httpx 并发爆破）.md|python-requests]]；各类手法的判据与原理回到对应专项篇，如 [[web/漏洞分类/SQL注入/注入类漏洞测试手册（SQL注入、命令注入、SSTI）.md|SQL 注入]]、[[web/漏洞分类/XSS/XSS 测试手册.md|XSS]]、[[web/漏洞分类/SSRF/SSRF 测试手册.md|SSRF]]。
 
 > **上游**：[swisskyrepo/PayloadsAllTheThings](https://github.com/swisskyrepo/PayloadsAllTheThings)，MIT License，Copyright (c) 2019 Swissky。
 > 本篇的示例 payload 按 MIT 署名引用。批量字典需自行 clone（见 §5），仓库不 vendor。

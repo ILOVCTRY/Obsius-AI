@@ -38,6 +38,11 @@ import { EFFORT_GEARS, EFFORT_DEFAULT, EFFORT_HINT, EFFORT_LABEL, gearIndex,
          normalizeGear, type EffortGear } from "@/lib/effort"
 import { cn } from "@/lib/utils"
 import { paneMaxWidth } from "@/lib/paneWidth"
+import {
+  chatDraftKey, chatWorkbenchDraft, chatWorkbenchStateForProject,
+  saveChatWorkbenchDraft, selectChatWorkbenchAgent, selectChatWorkbenchThread,
+  type ChatWorkbenchState,
+} from "@/lib/chatWorkbenchDrafts"
 import { useNavRailSlot } from "@/lib/navRail"
 import { useEvents, type ThinkingFrame } from "@/lib/useEvents"
 
@@ -92,29 +97,32 @@ const ASIDE_DEFAULT = 236
 const ASIDE_RESERVE = [".wb-rail, .wb-rail-handle"]
 const ASIDE_RESERVE_EXTRA = 16
 
-export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, onThreadChange }: {
+export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, onThreadChange,
+                                    workbenchState, onWorkbenchStateChange }: {
   pid: string; meta: ProjectDetail | null
   /** 外部（蓝图产出入口 goto-agents）指定要打开的线程 id；消费后回调清空 */
   focusThread?: string | null
   onFocusConsumed?: () => void
-  /** 当前选中线程 id 上报（2026-10-26）：顶栏要显示「会话 ID」并支持点击复制。
-   *  tid 是本组件的内部 state（20+ 处依赖），**不能整体提升到 App**——那样等于重写
-   *  工作台。用单向上报让顶栏只读一份镜像。切线程/新建/删除都会经 useEffect 同步；
-   *  组件被卸载（切视图）时不报 null，顶栏在非 agents 视图本就不渲染这个胶囊。 */
+  /** 当前选中线程 id 上报顶栏。 */
   onThreadChange?: (tid: string | null) => void
+  /** App 壳内存态；跨工作台卸载保留草稿与选择，不跨页面刷新。 */
+  workbenchState?: ChatWorkbenchState | null
+  onWorkbenchStateChange?: (state: ChatWorkbenchState) => void
 }) {
   const [agents, setAgents] = useState<ChatAgent[]>([])
   // 初值只是**猜测**（本轨可能没有 pentest-controller）。真正的选择由下面
   // `chatAgents` 回来后按 `pickAgent()` 定；在 `agentConfirmed` 之前不发任何
   // 线程请求，否则会拿猜的 id 打一次必空的请求（见 agentConfirmed 处注释）。
-  const [agentId, setAgentId] = useState<string>(ORCHESTRATOR)
+  const [agentId, setAgentId] = useState<string>(() => workbenchState?.pid === pid
+    ? workbenchState.agentId : ORCHESTRATOR)
   const [threads, setThreads] = useState<ChatThread[]>([])
   // 会话线程列表是否**至少完成过一次请求**（2026-10-26）：用来区分「还在加载」与
   // 「确实没有线程」。缺了它，首屏那几十~几百毫秒会把空数组直接渲染成
   // 「暂无线程，发送消息或点『新建』」——那是一句断言，不是过程提示，用户读到的
   // 就是「进去了但没有会话」。失败也算「已尝试」（否则骨架屏永远转）。
   const [threadsLoaded, setThreadsLoaded] = useState(false)
-  const [tid, setTid] = useState<string | null>(null)
+  const [tid, setTid] = useState<string | null>(() => workbenchState?.pid === pid
+    ? workbenchState.tid : null)
   const [thread, setThread] = useState<ChatThread | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [loaded, setLoaded] = useState(false)
@@ -122,7 +130,22 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   // App 侧传的是 setActiveTid，引用恒定，不会因重渲反复触发。
   useEffect(() => { onThreadChange?.(tid) }, [tid, onThreadChange])
   const [workDir, setWorkDir] = useState<string | null>(null)
-  const [input, setInput] = useState("")
+  const [input, setInput] = useState(() => workbenchState?.pid === pid
+    ? chatWorkbenchDraft(workbenchState, workbenchState.agentId, workbenchState.tid) : "")
+  const workbenchStateRef = useRef(workbenchState)
+  useEffect(() => { workbenchStateRef.current = workbenchState }, [workbenchState])
+  const publishWorkbenchState = useCallback((next: ChatWorkbenchState) => {
+    workbenchStateRef.current = next
+    onWorkbenchStateChange?.(next)
+  }, [onWorkbenchStateChange])
+  useEffect(() => {
+    if (!onWorkbenchStateChange) return
+    const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+    const currentDraft = chatWorkbenchDraft(base, agentId, tid)
+    if (base.agentId !== agentId || base.tid !== tid || currentDraft !== input) {
+      publishWorkbenchState(saveChatWorkbenchDraft(base, agentId, tid, input))
+    }
+  }, [pid, agentId, tid, input, workbenchState, onWorkbenchStateChange, publishWorkbenchState])
   const [sending, setSending] = useState(false)
   // 停止请求已发出、但后端轮次尚未退出（2026-10-20）：此前点「停止」后按钮
   // 原样不动，而传输层重试退避最长要等 30s 才生效，用户以为按钮失灵。
@@ -328,7 +351,19 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
       // state 恒是渗透测试主控，若本轨不移它（如 CTF 项目）就必须落到真实
       // 存在的那个控制器上，否则首屏 agentId 指向不存在的智能体——发消息 422、
       // 线程列表也永远空。**只在当前选择不在列表里时改**，不覆盖用户已选项。
-      setAgentId((cur) => (as.some((a) => a.id === cur) ? cur : pickAgent(as)))
+      const currentAgentId = workbenchStateRef.current?.pid === pid
+        ? workbenchStateRef.current.agentId : agentId
+      const nextAgentId = as.some((a) => a.id === currentAgentId)
+        ? currentAgentId : pickAgent(as)
+      if (nextAgentId !== currentAgentId) {
+        const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, currentAgentId)
+        const saved = saveChatWorkbenchDraft(base, currentAgentId, tid, input)
+        const nextState = selectChatWorkbenchAgent(saved, nextAgentId)
+        publishWorkbenchState(nextState)
+        setTid(nextState.tid)
+        setInput(chatWorkbenchDraft(nextState, nextAgentId, nextState.tid))
+      }
+      setAgentId(nextAgentId)
       setAgentConfirmed(true)
     }).catch(() => { setAgentConfirmed(true) })
     api.assets(pid).then((as) => { if (alive) setAssets(as) }).catch(() => {})
@@ -390,12 +425,29 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     if (!focusThread) return
     if (isControllerAgent(agentId)) {
       // 已经是某个控制器（含非渗透主控）：线程归属该控制器时别乱切
-      if (agents.some((a) => a.id === agentId)) { setTid(focusThread); onFocusConsumed?.(); return }
+      if (agents.some((a) => a.id === agentId)) {
+        const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+        const nextState = selectChatWorkbenchThread(
+          saveChatWorkbenchDraft(base, agentId, tid, input), agentId, focusThread,
+        )
+        publishWorkbenchState(nextState)
+        setTid(focusThread)
+        setInput(chatWorkbenchDraft(nextState, agentId, focusThread))
+        onFocusConsumed?.()
+        return
+      }
     }
     focusTidRef.current = focusThread
-    setAgentId(pickAgent(agents))
+    const nextAgentId = pickAgent(agents)
+    const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+    const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+    const nextState = selectChatWorkbenchAgent(saved, nextAgentId)
+    publishWorkbenchState(nextState)
+    setAgentId(nextAgentId)
+    setTid(nextState.tid)
+    setInput(chatWorkbenchDraft(nextState, nextAgentId, nextState.tid))
     onFocusConsumed?.()
-  }, [focusThread, agentId, agents, onFocusConsumed])
+  }, [focusThread, agentId, agents, pid, tid, input, publishWorkbenchState, onFocusConsumed])
 
   // agentId 变化 → 重置选中态并重拉列表（**唯一的 agentId 触发点**）。
   //
@@ -407,8 +459,15 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   // 猜的（恒 ORCHESTRATOR），CTF 项目里压根没这个 id → 必拿 `200 []` → 侧栏
   // 先渲染成「暂无线程」。等 `chatAgents` 回来确认真正的控制器再拉。
   useEffect(() => {
-    setTid(focusTidRef.current)
+    const focused = focusTidRef.current
     focusTidRef.current = null
+    const savedTid = workbenchState?.pid === pid
+      ? (workbenchState.selectedThreads[agentId] ?? null) : null
+    const nextTid = focused ?? savedTid
+    setTid(nextTid)
+    if (workbenchState?.pid === pid) {
+      setInput(chatWorkbenchDraft(workbenchState, agentId, nextTid))
+    }
     setThread(null); setMessages([])
     if (!agentConfirmed) return          // 等确认，别拿猜的 id 去问
     reloadThreads(agentId)
@@ -795,17 +854,17 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   }, [events, tid, pendingIn])
 
   // ---- 动作 ----
-  // 线程切换统一入口：草稿按线程内存保留（__new=新建态独立槽），切走存、切入载
-  const draftsRef = useRef(new Map<string, string>())
+  // 线程切换统一入口：草稿以智能体和线程为键存于 App 壳内存态。
   const selectThread = useCallback((nextId: string | null) => {
-    const curKey = tid ?? "__new"
-    const nextKey = nextId ?? "__new"
-    if (curKey === nextKey) return
-    draftsRef.current.set(curKey, input)
+    if (tid === nextId) return
+    const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+    const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+    const nextState = selectChatWorkbenchThread(saved, agentId, nextId)
+    publishWorkbenchState(nextState)
     setTid(nextId)
-    setInput(draftsRef.current.get(nextKey) ?? "")
+    setInput(chatWorkbenchDraft(nextState, agentId, nextId))
     setRefsDraft({ skills: [], mcps: [] })
-  }, [tid, input])
+  }, [tid, input, pid, agentId, publishWorkbenchState])
 
   // 附件随发（2026-10-08）：粘贴/拖拽即上传为 artifact（服务端同 sha 去重），
   // chip 三态 + 进度。2026-10-25：**不再有大小限制**——大于 32MB 自动走分片续传
@@ -939,7 +998,8 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     if ((!body && !readyIds.length) || sending) return
     setSending(true)
     setInput(""); setErr(null); setPendingIn(body)
-    draftsRef.current.set(tid ?? "__new", "")
+    const draftState = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+    publishWorkbenchState(saveChatWorkbenchDraft(draftState, agentId, tid, ""))
     const refs = refsDraft.skills.length || refsDraft.mcps.length ? refsDraft : null
     try {
       let id = tid
@@ -949,7 +1009,12 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
         const t = await api.chatThreadCreate(pid, agentId, undefined,
                                              modelDraft?.provider, modelDraft?.model,
                                              webSearchDraft, effortDraft)
-        id = t.id; setTid(id)
+        id = t.id
+        const createdState = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+        const withDraft = saveChatWorkbenchDraft(createdState, agentId, null, "")
+        const withThread = saveChatWorkbenchDraft(withDraft, agentId, id, "")
+        publishWorkbenchState(withThread)
+        setTid(id)
       }
       const r = await api.chatSend(id, body, refs, readyIds)
       // 插话（chat-hit，2026-10-21）：本轮仍在跑时后端不再 409，而是把这条消息
@@ -972,19 +1037,25 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
       setPendingFiles((fs) => fs.filter((f) => !sent.has(f.key)))
     } catch (e) {
       setPendingIn(null)
+      setInput(body)
+      const failedState = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+      publishWorkbenchState(saveChatWorkbenchDraft(failedState, agentId, tid, body))
       setErr(e instanceof Error ? e.message : String(e))
     }
     finally { setSending(false); inputRef.current?.focus() }
-  }, [input, sending, tid, pid, agentId, refsDraft, pendingFiles, modelDraft])
+  }, [input, sending, tid, pid, agentId, refsDraft, pendingFiles, modelDraft, workbenchState, onWorkbenchStateChange, publishWorkbenchState])
 
   const removeThread = useCallback(async (id: string) => {
     try {
       await api.chatThreadDelete(id)
-      draftsRef.current.delete(id)
+      const draftState = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+      const drafts = { ...draftState.drafts }
+      delete drafts[chatDraftKey(agentId, id)]
+      publishWorkbenchState({ ...draftState, drafts })
       if (id === tid) selectThread(null)
       reloadThreads(agentId)
     } catch (e) { setErr(e instanceof Error ? e.message : String(e)) }
-  }, [tid, agentId, reloadThreads, selectThread])
+  }, [tid, agentId, pid, publishWorkbenchState, reloadThreads, selectThread])
 
   const stop = useCallback(async () => {
     if (!tid || !running || stopping) return
@@ -1527,7 +1598,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                 会以为这句话会打断正在跑的 call_expert。 */}
             {hitQueued && running && (
               <div className="mb-2 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-[10.5px] text-muted-foreground">
-                💬 插话已投递，主控读到后按它调整（已派出的专家继续跑，结果会补达）
+                💬 补充信息已投递，当前轮次读到后会据此调整（已派出的并行任务继续运行，结果会补达）
               </div>
             )}
             {dropping && (
@@ -1551,7 +1622,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
               rows={2}
               value={input}
               placeholder={running
-                ? "主控执行中：输入可插话（补充信息/纠偏），回车发送——不会打断已派出的专家…"
+                ? "当前轮次执行中：输入补充信息或纠偏，回车发送——不会中断正在运行的工具或并行任务…"
                 : "描述测试意图，回车发送（Shift+回车 换行，/ 唤出命令，可粘贴或拖入附件）"}
               onChange={(e) => onInputChange(e.target.value)}
               onPaste={(e) => {
@@ -1742,7 +1813,15 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                 {agents.map((a) => (
                   <button key={a.id}
                     className={cn("wb-agent-option", a.id === agentId && "is-current")}
-                    onClick={() => { setAgentId(a.id); setAgentMenuOpen(false) }}>
+                    onClick={() => {
+                      const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+                      const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+                      const nextState = selectChatWorkbenchAgent(saved, a.id)
+                      publishWorkbenchState(nextState)
+                      setAgentId(a.id); setTid(nextState.tid)
+                      setInput(chatWorkbenchDraft(nextState, a.id, nextState.tid))
+                      setAgentMenuOpen(false)
+                    }}>
                     <span className={cn("wb-avatar", isControllerAgent(a.id) && "is-orch")}>
                       {isControllerAgent(a.id) ? <Bot size={13} /> : agentInitial(a)}
                     </span>
@@ -1768,7 +1847,15 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                     {agents.map((a) => (
                       <button key={a.id}
                         className={cn("wb-panel-card", a.id === agentId && "is-current")}
-                        onClick={() => { setAgentId(a.id); setPanel(null) }}>
+                        onClick={() => {
+                          const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
+                          const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+                          const nextState = selectChatWorkbenchAgent(saved, a.id)
+                          publishWorkbenchState(nextState)
+                          setAgentId(a.id); setTid(nextState.tid)
+                          setInput(chatWorkbenchDraft(nextState, a.id, nextState.tid))
+                          setPanel(null)
+                        }}>
                         <div className="flex items-center gap-1.5 text-[11.5px] font-semibold">
                           {isControllerAgent(a.id) ? <Bot size={11} className="text-primary" /> : <Sparkles size={11} className="text-muted-foreground" />}
                           {a.name}

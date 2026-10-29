@@ -1663,7 +1663,7 @@ preg_match只能处理字符串，当传入的subject是数组时会返回false
 
 ## 相关资源
 
-- **靶场WP**: [[web/赛事专题/靶场复盘/ctfshow PHP 特性 WP 汇总.md|ctfshow-php特性WP]] | [[web/赛事专题/靶场复盘/代码审计.md|代码审计WP]]
+- **PHP 特性与弱类型**: [[web/漏洞分类/类型混淆/PHP 类型混淆（松散比较）全手法.md|PHP 类型混淆全手法]] | [[web/漏洞分类/源码审计/源码白盒审计方法论（覆盖率矩阵与三策略）.md|源码白盒审计方法论]]
 - **脚本**: `misc/载荷与字典/CTF常用脚本及工具__md5爆破__md5-brust.py` — 配合 L228-L277 哈希碰撞章节
 - **相关文章**:
   - [[web/实战打法/SQL.md|SQL.md]] — SQL注入 WITH ROLLUP 绕过结合弱类型

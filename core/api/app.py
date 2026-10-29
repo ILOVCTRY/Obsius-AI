@@ -33,6 +33,7 @@ from typing import Any, Callable, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.websockets import WebSocketState
 from fastapi.concurrency import run_in_threadpool
@@ -202,9 +203,34 @@ READER_CACHE_TTL_S = 7 * 24 * 3600
 #: 阅读器配图代理的体积上限（字节）。正文配图通常几百 KB，8MB 足够覆盖
 #: 长文里的大截图，同时挡住「拿这个端点当大文件转发器」的用法。
 READER_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+#: 浏览器主动导入正文 HTML 的上限；只接收用户手动提交的单篇知乎文章页面。
+READER_IMPORT_MAX_BYTES = 12 * 1024 * 1024
+READER_IMPORT_CHROME_ORIGIN = "chrome-extension://ebnonnmlgfgmeccfomnfakbnpgjhccld"
 
 #: 配图代理路径。前端 markdown 里的图片会被改写成 `<该路径>?url=<原文地址>`。
 READER_IMAGE_PATH = "/api/intel/read/image"
+
+
+def _chat_hit_note_text(text: str, att_refs: list[dict]) -> str:
+    """Render a role-neutral notice for a human message sent during a chat turn."""
+    parts = [
+        "## 人类中途插话（当前轮次仍在执行）",
+        "",
+        "这是人在你当前运行轮次中发来的补充，**不是新一轮任务**。请把它作为",
+        "最新信息或约束，结合已完成和正在进行的工作调整后续步骤；不要无故丢弃",
+        "原任务上下文，也不要把这条消息当成要求从零重启。当前工具调用不会被",
+        "中断；如有并行子任务，它们可能继续运行并稍后返回结果。",
+        "",
+    ]
+    if text:
+        parts.append(text)
+    for attachment in att_refs:
+        name = attachment.get("name") or "附件"
+        size = attachment.get("size") or 0
+        rel = str(attachment.get("path") or "").replace("\\", "/").lstrip("/")
+        shown = f"/workspace/{rel}" if rel else ""
+        parts.append(f"- 📎 {shown}（{name}，{size} B）")
+    return "\n".join(parts)
 
 
 def proxy_reader_images(markdown: str) -> str:
@@ -1952,6 +1978,12 @@ def create_app(
       否则每个 save 用例都在等网络超时。"""
 
     app = FastAPI(title="obsius core API", version="0.1")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[READER_IMPORT_CHROME_ORIGIN],
+        allow_methods=["GET", "POST"],
+        allow_headers=["content-type"],
+    )
     app.state.delivery_probe = bool(delivery_probe)
 
     def _add_shutdown_handler(handler) -> None:
@@ -11894,32 +11926,8 @@ def create_app(
         return {"status": "running", "thread_id": tid}
 
     def _hit_note_text(text: str, att_refs: list[dict]) -> str:
-        """把人类插话渲染成注入用的文本（含附件路径，口径同 `_attachment_lines`）。
-
-        **必须标明「这是人中途插话、不是新任务」**：主控正在等专家返回，若把它
-        当成新一轮指令，很可能直接放弃手上方向重开一套——而用户的本意通常是
-        「补充信息 / 纠偏 / 加一句」，不是「推倒重来」。同时明确「专家仍在跑」，
-        否则主控会以为 call_expert 已经白等了。
-        """
-        parts = ["## 人类中途插话（本轮仍在执行，专家仍在后台跑）",
-                 "",
-                 "这是人在你等待专家返回期间发来的补充，**不是新任务**。"
-                 "读完按它调整你接下来的判断：需要改方向的改，只是补充信息的"
-                 "就继续原计划。**不要因为这条消息就重启已派出的方向**——"
-                 "那些专家还在跑，结果会以「[后台并发结果]」补达。",
-                 ""]
-        if text:
-            parts.append(text)
-        for a in att_refs:
-            name = a.get("name") or "附件"
-            size = a.get("size") or 0
-            # 路径必须渲染成 `/workspace/<相对路径>`（2026-10-17 既有口径）：
-            # 所有读工具的基准都是 scratch，裸相对路径 `artifacts/attachments/x`
-            # 谁都读不到。插话附件同理，别让模型拿到读不了的路径。
-            rel = str(a.get("path") or "").replace("\\", "/").lstrip("/")
-            shown = f"/workspace/{rel}" if rel else ""
-            parts.append(f"- 📎 {shown}（{name}，{size} B）")
-        return "\n".join(parts)
+        """把角色中立的人类插话说明渲染成模型上下文。"""
+        return _chat_hit_note_text(text, att_refs)
 
     def _chat_launch_turn(pid: str, tid: str, text: str, *,
                           refs: dict | None = None,
@@ -12498,6 +12506,163 @@ def create_app(
             allow_render=getattr(app.state, "intel_reader_render_enabled", True))
         store.save_read(result.to_dict())
         return {**_reader_payload(result), "cached": False}
+
+    @app.post("/api/intel/read/browser-task")
+    def intel_read_browser_task(request: Request, body: dict | None = None):
+        """Queue a one-shot fetch for the user's already-authorized Chrome extension."""
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "只接受本机阅读器请求")
+        target = reader_mod.normalize_url(str((body or {}).get("url") or ""))
+        parts = urllib.parse.urlsplit(target)
+        if (parts.scheme != "https" or parts.hostname != "zhuanlan.zhihu.com"
+                or not re.fullmatch(r"/p/\d+/?", parts.path)):
+            raise HTTPException(422, "只支持知乎专栏文章")
+        task_id = uuid.uuid4().hex
+        tasks = getattr(app.state, "reader_browser_tasks", None)
+        lock = getattr(app.state, "reader_browser_tasks_lock", None)
+        if tasks is None:
+            tasks, lock = {}, threading.Lock()
+            app.state.reader_browser_tasks = tasks
+            app.state.reader_browser_tasks_lock = lock
+        with lock:
+            now = time.time()
+            for old_id, task in list(tasks.items()):
+                if now - task["created_at"] > 180:
+                    tasks.pop(old_id, None)
+            tasks[task_id] = {"url": target, "created_at": now, "status": "pending", "claimed_at": 0}
+        return {"task_id": task_id, "status": "pending"}
+
+    @app.get("/api/intel/read/browser-task/next")
+    def intel_read_browser_task_next(request: Request):
+        """Return and lease the next URL only to the installed Chrome extension."""
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "只接受本机扩展请求")
+        if request.headers.get("origin") != READER_IMPORT_CHROME_ORIGIN:
+            raise HTTPException(403, "请求来源不是知乎正文导入扩展")
+        tasks = getattr(app.state, "reader_browser_tasks", {})
+        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
+        with lock:
+            now = time.time()
+            for task_id, task in tasks.items():
+                if task["status"] == "pending" or (task["status"] == "claimed" and now - task["claimed_at"] > 45):
+                    task["status"], task["claimed_at"] = "claimed", now
+                    return {"task_id": task_id, "url": task["url"]}
+        return {"task": None}
+
+    @app.post("/api/intel/read/browser-task/{task_id}/fail")
+    async def intel_read_browser_task_fail(task_id: str, request: Request):
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "只接受本机扩展请求")
+        if request.headers.get("origin") != READER_IMPORT_CHROME_ORIGIN:
+            raise HTTPException(403, "请求来源不是知乎正文导入扩展")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tasks = getattr(app.state, "reader_browser_tasks", {})
+        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
+        with lock:
+            task = tasks.get(task_id)
+            if task is None:
+                raise HTTPException(404, "浏览器读取任务不存在或已过期")
+            task["status"] = "failed"
+            task["error"] = str((body or {}).get("error") or "Chrome 扩展读取失败")[:300]
+        return {"status": "failed"}
+
+    @app.post("/api/intel/read/browser-task/{task_id}/cancel")
+    def intel_read_browser_task_cancel(task_id: str, token: str, request: Request):
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "只接受本机阅读器请求")
+        tasks = getattr(app.state, "reader_browser_tasks", {})
+        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
+        with lock:
+            task = tasks.get(task_id)
+            if task is None or token != task_id:
+                raise HTTPException(404, "浏览器读取任务不存在或已过期")
+            if task["status"] in {"pending", "claimed"}:
+                task["status"] = "cancelled"
+        return {"status": task["status"]}
+
+    @app.get("/api/intel/read/browser-task/{task_id}")
+    def intel_read_browser_task_status(task_id: str, token: str):
+        tasks = getattr(app.state, "reader_browser_tasks", {})
+        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
+        with lock:
+            task = tasks.get(task_id)
+            if task is None or token != task_id:
+                raise HTTPException(404, "浏览器读取任务不存在或已过期")
+            return {"status": task["status"], "error": task.get("error", "")}
+
+    @app.get("/api/intel/read/imported")
+    def intel_read_imported(url: str):
+        """Return only a recent article explicitly imported from the user's browser."""
+        target = reader_mod.normalize_url(url)
+        if not target:
+            raise HTTPException(422, "只支持 http/https 链接")
+        hit = _intel().get_read(target, max_age_s=READER_CACHE_TTL_S)
+        if hit is None or hit.get("engine") != "browser-import":
+            raise HTTPException(404, "尚无从浏览器导入的文章正文")
+        hit["markdown"] = proxy_reader_images(hit.get("markdown") or "")
+        return {**hit, "cached": True, "imported": True}
+
+    @app.post("/api/intel/read/import-browser")
+    async def intel_read_import_browser(request: Request):
+        """Accept a rendered Zhihu article from the local user-authorized browser."""
+        client_host = request.client.host if request.client else ""
+        if client_host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(403, "只接受本机浏览器导入")
+        origin = request.headers.get("origin", "")
+        electron_bridge = request.headers.get("x-cyberstrike-reader", "") == "electron"
+        if origin != READER_IMPORT_CHROME_ORIGIN and not electron_bridge:
+            raise HTTPException(403, "请求来源不是受信任的阅读器桥接")
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(415, "只接受 JSON 页面内容")
+        try:
+            declared = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            declared = 0
+        if declared > READER_IMPORT_MAX_BYTES:
+            raise HTTPException(413, "文章页面超过 12 MiB 导入上限")
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > READER_IMPORT_MAX_BYTES:
+                raise HTTPException(413, "文章页面超过 12 MiB 导入上限")
+        try:
+            payload = json.loads(bytes(raw))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(400, "无法解析浏览器页面内容") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "导入内容格式无效")
+        target = reader_mod.normalize_url(str(payload.get("url") or ""))
+        parts = urllib.parse.urlsplit(target)
+        if (parts.scheme != "https" or parts.hostname != "zhuanlan.zhihu.com"
+                or not re.fullmatch(r"/p/\d+/?", parts.path)):
+            raise HTTPException(422, "只允许导入知乎专栏文章页")
+        html = payload.get("html")
+        if not isinstance(html, str) or not html.strip():
+            raise HTTPException(422, "浏览器没有提供文章页面内容")
+        if len(html.encode("utf-8")) > READER_IMPORT_MAX_BYTES:
+            raise HTTPException(413, "文章页面超过 12 MiB 导入上限")
+        if re.search(r"(?is)<meta[^>]+id=[\"']zh-zse-ck[\"']", html):
+            raise HTTPException(422, "当前浏览器页面仍停在知乎安全校验页")
+        result = await run_in_threadpool(
+            reader_mod.read_article, target, fetch=lambda _url: (200, html, target),
+            render=lambda _url: ("", target), allow_render=False)
+        if result.status == "failed" or result.chars < reader_mod.FAIL_CONTENT_CHARS:
+            raise HTTPException(422, "导入页面未提取到可读正文；请确认知乎文章已完整显示")
+        result.engine = "browser-import"
+        result.warnings.append("正文由用户当前浏览器页面导入")
+        store = _intel()
+        store.save_read(result.to_dict())
+        tasks = getattr(app.state, "reader_browser_tasks", {})
+        lock = getattr(app.state, "reader_browser_tasks_lock", threading.Lock())
+        with lock:
+            for task in tasks.values():
+                if task["url"] == target and task["status"] in {"pending", "claimed"}:
+                    task["status"] = "done"
+        return {**_reader_payload(result), "cached": False, "imported": True}
 
     @app.post("/api/intel/read/refresh")
     def intel_read_refresh(body: dict | None = None):

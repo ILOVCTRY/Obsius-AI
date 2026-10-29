@@ -10,6 +10,9 @@ const API_BASE = `http://127.0.0.1:${API_PORT}`
 const UI_URL = process.env.CS_UI_URL || `${API_BASE}/`
 const tabs = new Map()
 const mobileSessions = new Map()
+const readerFetches = new Map()
+let readerWindow = null
+let readerLoginTabId = null
 let mobileHeartbeat = null
 let mainWindow = null
 let pythonProcess = null
@@ -286,13 +289,13 @@ function syncAllTabCanvas() {
   for (const tab of tabs.values()) void syncTabCanvas(tab)
 }
 
-function createBrowserTab(pid, requestedSid) {
+function createBrowserTab(pid, requestedSid, { browserSession } = {}) {
   const id = `browser-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
   const hasHuman = Array.from(tabs.values()).some((tab) => tab.type === "browser" && tab.sid === "human-main")
   const sid = requestedSid || (!hasHuman ? "human-main" : id)
-  const view = new WebContentsView({
-    webPreferences: { contextIsolation: true, sandbox: true },
-  })
+  const webPreferences = { contextIsolation: true, sandbox: true }
+  if (browserSession) webPreferences.session = browserSession
+  const view = new WebContentsView({ webPreferences })
   // 首帧先用系统判定（避免白闪），dom-ready 后按页面实际配色校正。
   view.setBackgroundColor(nativeTheme.shouldUseDarkColors ? CANVAS_DARK : CANVAS_LIGHT)
   mainWindow.contentView.addChildView(view)
@@ -325,6 +328,96 @@ function createBrowserTab(pid, requestedSid) {
   view.webContents.loadURL("about:blank")
   sendTabs()
   return { id, sid, type: tab.type, title: tab.title, url: tab.url }
+}
+
+function withTimeout(promise, timeoutMs, message, onTimeout) {
+  let timer
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { onTimeout?.() } catch (_) {}
+        reject(new Error(message))
+      }, timeoutMs)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+async function fetchZhihuArticle(url) {
+  let target
+  try { target = new URL(url) } catch { throw new Error("知乎文章地址无效") }
+  if (target.protocol !== "https:" || target.hostname !== "zhuanlan.zhihu.com" || !/^\/p\/\d+\/?$/.test(target.pathname)) {
+    throw new Error("只支持知乎专栏文章")
+  }
+
+  const key = target.href
+  if (readerFetches.has(key)) return readerFetches.get(key)
+  const task = (async () => {
+    if (!readerWindow || readerWindow.isDestroyed()) {
+      readerWindow = new WebContentsView({
+        webPreferences: { contextIsolation: true, sandbox: true, session: session.defaultSession },
+      })
+      readerWindow.setBounds({ x: 0, y: 0, width: 1, height: 1 })
+      readerWindow.setVisible(false)
+      mainWindow.contentView.addChildView(readerWindow)
+      readerWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+    }
+    const wc = readerWindow.webContents
+    await withTimeout(
+      wc.loadURL(key), 20000, "知乎文章页面导航超时（20 秒）",
+      () => { if (!wc.isDestroyed() && wc.isLoading()) wc.stop() },
+    )
+    await withTimeout(
+      wc.executeJavaScript(`new Promise((resolve) => {\n        const done = () => resolve(true);\n        if (document.readyState === "complete") return setTimeout(done, 1200);\n        window.addEventListener("load", () => setTimeout(done, 1200), { once: true });\n        setTimeout(done, 12000);\n      })`),
+      14000, "知乎文章页面等待渲染超时（14 秒）",
+    )
+    const pageInfo = await withTimeout(
+      wc.executeJavaScript(`({
+        url: location.href,
+        title: document.title || "",
+        html: "<!doctype html>" + document.documentElement.outerHTML,
+      })`),
+      5000, "读取知乎文章页面超时（5 秒）",
+    )
+    const html = pageInfo?.html
+    if (typeof html !== "string" || html.length < 100) {
+      logLine(`知乎桌面抓取无有效 HTML expected=${key} actual=${pageInfo?.url || ""} title=${String(pageInfo?.title || "").slice(0, 100)} htmlBytes=${html?.length || 0}`)
+      throw new Error("知乎没有返回可读取的文章页面")
+    }
+    logLine(`知乎桌面抓取页面已加载 expected=${key} actual=${pageInfo.url || ""} title=${String(pageInfo.title || "").slice(0, 100)} htmlBytes=${html.length} sameSession=${wc.session === session.defaultSession}`)
+    const result = await withTimeout(fetch(`${API_BASE}/api/intel/read/import-browser`, {
+      method: "POST", headers: { "content-type": "application/json", "x-cyberstrike-reader": "electron" },
+      body: JSON.stringify({ url: key, html }),
+    }), 15000, "本地正文导入接口超时（15 秒）")
+    const payload = await result.json().catch(() => ({}))
+    if (!result.ok) {
+      logLine(`知乎桌面抓取导入失败 expected=${key} actual=${pageInfo.url || ""} http=${result.status} detail=${String(payload.detail || "").slice(0, 160)} htmlBytes=${html.length}`)
+      throw new Error(payload.detail || `正文解析失败 HTTP ${result.status}`)
+    }
+    logLine(`知乎桌面抓取导入成功 expected=${key} chars=${payload.chars || 0} status=${payload.status || ""}`)
+    return payload
+  })()
+  readerFetches.set(key, task)
+  try { return await task }
+  finally { readerFetches.delete(key) }
+}
+
+async function openZhihuLogin() {
+  if (readerLoginTabId && tabs.has(readerLoginTabId)) {
+    activateTab(readerLoginTabId)
+    return { opened: true, tab_id: readerLoginTabId }
+  }
+  const tab = createBrowserTab(process.env.CS_PROJECT_ID || "", undefined, { browserSession: session.defaultSession })
+  readerLoginTabId = tab.id
+  const entry = tabs.get(tab.id)
+  entry.title = "知乎登录"
+  entry.view.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\/(?:www\\.)?zhihu\\.com\//i.test(url)) void entry.view.webContents.loadURL(url)
+    return { action: "deny" }
+  })
+  await entry.view.webContents.loadURL("https://www.zhihu.com/signin")
+  sendTabs()
+  return { opened: true, tab_id: tab.id }
 }
 
 function createTerminalTab(pid, cwd) {
@@ -915,6 +1008,8 @@ app.whenReady().then(async () => {
     }
   })
   ipcMain.handle("browser:create", (_event, args) => createBrowserTab(args?.pid || process.env.CS_PROJECT_ID || "", args?.sid))
+  ipcMain.handle("reader:fetch-zhihu", (_event, url) => fetchZhihuArticle(String(url || "")))
+  ipcMain.handle("reader:login-zhihu", () => openZhihuLogin())
   ipcMain.handle("terminal:create", (_event, args) => createTerminalTab(args?.pid, args?.cwd))
   ipcMain.handle("tab:close", (_event, id) => closeTab(id))
   ipcMain.handle("tab:activate", (_event, id) => activateTab(id))

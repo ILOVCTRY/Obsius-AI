@@ -131,6 +131,46 @@ ssh -p 80 user@host      # HTTP 端口上直接连 SSH
 
 凭证常藏在 HTML 注释里 —— 有 web 访问权就先翻源码注释。
 
+### 2.7 TLS SNI 当协议走私通道
+
+浏览器不肯发自定义协议（FTP、gopher）时，找**握手阶段明文回显可控字节**的协议。TLS 的 SNI 就是最稳的一个：ClientHello 里的 server name 是**明文**，且由浏览器按 URL 主机名自动填。
+
+```text
+攻击者让浏览器访问 https://<精心构造的主机名>/
+  → ClientHello 明文携带 SNI = 该主机名
+  → 目标服务（那个伪装成 FTP 的自定义服务）把未知命令当数据，只把 \n 和 \x00 当分隔符
+  → 主机名里的字节被当成 FTP 命令执行
+```
+
+**判据**：目标服务在同端口既收 TLS 又解析明文协议，且解析器对**未知命令宽容**（不报错、只丢弃）。同类明文通道还有 HTTP `Host` 头、ALPN、以及任何「握手时回显对端输入」的协议。
+
+**为什么值得记**：这是「只有浏览器能发请求」时的唯一出口。XSS 只能发 HTTP(S)，但目标协议不是 HTTP —— SNI 把 HTTPS 变成任意协议的搬运工。
+
+### 2.8 `python-dotenv` 值里的转义序列 → 环境变量注入
+
+`.env` 文件的值里写 `\'` 和 `\n` 时，`python-dotenv` 会把它们**解成真实换行**，于是能注入新的键：
+
+```text
+backup_server=x\'\nEVIL_VAR=malicious_value\n\'
+```
+
+解析后变成三条：
+
+```text
+backup_server=x'
+EVIL_VAR=malicious_value
+'
+```
+
+**链到 RCE**：注入的环境变量若被 Python 启动期读取，就是代码执行。
+
+```text
+PYTHONWARNINGS=ignore::antigravity.Foo::0     ← 导入任意模块（antigravity 会开浏览器）
+BROWSER=/bin/sh -c "cat /flag" %s             ← webbrowser 模块的默认命令
+```
+
+**判据**：应用允许用户**上传或编辑 `.env`**（配置导入、备份恢复、多租户配置文件），且值没有做换行/引号过滤。审计时 grep `dotenv.load_dotenv` / `dotenv_values` 的输入来源是不是用户可控。
+
 ## 3. 客户端层
 
 ### 3.1 Chrome `Link` 头 referrer 泄露

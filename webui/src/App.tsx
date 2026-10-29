@@ -43,6 +43,7 @@ import { Blackboard } from "@/views/Blackboard"
 import { ReverseWorkbench } from "@/views/reverse/ReverseWorkbench"
 import { RevCompact } from "@/views/reverse/RevCompact"
 import { deriveWorkbenchProfile } from "@/lib/workbench"
+import type { ChatWorkbenchState } from "@/lib/chatWorkbenchDrafts"
 import { NavRailSlotContext } from "@/lib/navRail"
 import { useEvents } from "@/lib/useEvents"
 import { ProjectsView } from "@/views/ProjectsView"
@@ -417,6 +418,8 @@ export default function App() {
   // state 实际**不会**保留上一条（早先注释写的「保留最后一条」与实现不符，已删）。
   // 结果是对的：重挂载后工作台时间线本来就是空的，胶囊显示「未选会话」才如实。
   const [activeTid, setActiveTid] = useState<string | null>(null)
+  // 工作台输入草稿与选择状态保留在 App（跨视图存活，刷新不持久化）。
+  const [chatWorkbenchState, setChatWorkbenchState] = useState<ChatWorkbenchState | null>(null)
   // 工作台侧栏停靠槽位（2026-10-16）：agents 视图下把工作台的左栏（agent 切换器 +
   // 会话线程）并入左导航列下半，主区因此多出整列宽度。节点由 NavRail 渲染并回传，
   // 经 NavRailSlotContext 下发；工作台用 createPortal 投递（见 lib/navRail.ts）。
@@ -507,6 +510,7 @@ export default function App() {
     setContinueAfterBootstrapError(false)
     setBootstrap({ pid: id, status: projectLoadingEnabled ? "loading" : "ready", retry: 0 })
     setMeta(null)
+    setChatWorkbenchState((current) => current?.pid === id ? current : null)
     setPid(id)
     // 进入项目即定位到「智能体」会话窗口（2026-10-11）：此前落 live（会话直播间
     // 的指挥/空态落地页），改为直接打开左导航「智能体」= AgentWorkbenchView
@@ -521,6 +525,7 @@ export default function App() {
     setBootstrap({ pid: null, status: "idle", retry: 0 })
     setContinueAfterBootstrapError(false)
     setPid(null)
+    setChatWorkbenchState(null)
     setMeta(null)
     setView("projects")
   }, [])
@@ -824,9 +829,11 @@ export default function App() {
               </div>
             </ErrorBoundary>
           )}
-          {view === "agents" && <AgentWorkbenchView pid={pid} meta={meta}
+          {view === "agents" && <AgentWorkbenchView key={pid} pid={pid} meta={meta}
                                                     focusThread={focusChatTid}
                                                     onThreadChange={setActiveTid}
+                                                    workbenchState={chatWorkbenchState}
+                                                    onWorkbenchStateChange={setChatWorkbenchState}
                                                     onFocusConsumed={() => setFocusChatTid(null)} />}
           {view === "artex" && <ArtexWorkbenchView pid={pid} meta={meta} />}
           {view === "diagnostics" && <DiagnosticsView pid={pid} />}

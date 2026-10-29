@@ -60,6 +60,8 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   const [loginState, setLoginState] = useState<LoginState>("idle")
   const [loginMsg, setLoginMsg] = useState("")
   const [alreadyLoggedIn, setAlreadyLoggedIn] = useState(false)
+  const [browserImportState, setBrowserImportState] = useState<"idle" | "loading" | "failed">("idle")
+  const [browserImportMsg, setBrowserImportMsg] = useState("")
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [question, setQuestion] = useState("")
   const [busy, setBusy] = useState(false)
@@ -74,6 +76,7 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   const scrollRef = useRef<HTMLDivElement>(null)
   const chatEndRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const browserFetchAttempted = useRef("")
 
   const load = useCallback(async (refresh = false): Promise<IntelReadResult | null> => {
     setState("loading")
@@ -96,6 +99,45 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
   useEffect(() => { void load() }, [load])
 
   useEffect(() => {
+    if (state !== "failed" || !article?.login_hint) return
+    if (browserFetchAttempted.current === url) return
+    browserFetchAttempted.current = url
+    let cancelled = false
+    setBrowserImportState("loading")
+    setBrowserImportMsg("正在请求已登录 Chrome 打开文章并导入正文…")
+    const run = async () => {
+      try {
+        const { task_id: taskId } = await api.intelReadBrowserTask(url)
+        const deadline = Date.now() + 90_000
+        while (Date.now() < deadline) {
+          if (cancelled) return
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          const task = await api.intelReadBrowserTaskStatus(taskId)
+          if (task.status === "failed") throw new Error(task.error || "已登录 Chrome 未能读取文章")
+          if (task.status === "done") {
+            const result = await api.intelReadImported(url)
+            if (cancelled) return
+            setArticle(result)
+            setState(result.status === "failed" ? "failed" : "ready")
+            setError(result.status === "failed" ? result.errors.join("；") : "")
+            setBrowserImportState(result.status === "failed" ? "failed" : "idle")
+            setBrowserImportMsg(result.status === "failed" ? "Chrome 页面未提取到可读正文。" : "")
+            return
+          }
+          setBrowserImportMsg("Chrome 正在打开文章并等待正文渲染…")
+        }
+        throw new Error("等待 Chrome 自动读取超时。请确认扩展已启用，并在 Chrome 中保持运行。")
+      } catch (e) {
+        if (cancelled) return
+        setBrowserImportState("failed")
+        setBrowserImportMsg(errText(e))
+      }
+    }
+    void run()
+    return () => { cancelled = true }
+  }, [article?.login_hint, state, url])
+
+  useEffect(() => {
     api.intelReadActions().then((r) => setActions(r.actions)).catch(() => {})
   }, [])
 
@@ -115,11 +157,54 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
     return () => { gone = true }
   }, [needsLogin])
 
+  const loadImported = useCallback(async () => {
+    setBrowserImportState("loading")
+    setBrowserImportMsg("正在读取浏览器导入结果…")
+    try {
+      const result = await api.intelReadImported(url)
+      setArticle(result)
+      setState("ready")
+      setError("")
+      setBrowserImportState("idle")
+      setBrowserImportMsg("")
+    } catch (e) {
+      setBrowserImportState("failed")
+      setBrowserImportMsg(errText(e))
+    }
+  }, [url])
+
   const startLogin = useCallback(async () => {
     if (loginState === "polling") return
     setLoginState("polling")
     setLoginMsg("正在弹出浏览器…")
     try {
+      if (window.desktopBrowser?.loginZhihu && window.desktopBrowser.fetchZhihuArticle) {
+        await window.desktopBrowser.loginZhihu()
+        setLoginMsg("知乎登录页已打开，完成登录后将自动读取正文…")
+        setLoginMsg("已打开 Chrome 文章标签，等待扩展读取正文…")
+        const { task_id: taskId } = await api.intelReadBrowserTask(url)
+        const deadline = Date.now() + 90_000
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1500))
+          const task = await api.intelReadBrowserTaskStatus(taskId)
+          if (task.status === "failed") throw new Error(task.error || "Chrome 未能读取文章正文")
+          if (task.status === "done") {
+            const imported = await api.intelReadImported(url)
+            setArticle(imported)
+            setState("ready")
+            setError("")
+            setBrowserImportState("idle")
+            setBrowserImportMsg("")
+            setLoginState("idle")
+            setLoginMsg("")
+            return
+          }
+          setLoginMsg("Chrome 正在等待文章正文渲染并导入…")
+        }
+        setLoginState("failed")
+        setLoginMsg("等待 Chrome 自动读取超时。请确认知乎导入扩展已启用。")
+        return
+      }
       const { job_id } = await api.intelReadLogin()
       // 轮询登录 Job：登录要等真人扫码（最多 5 分钟），2s 一次足够。
       const deadline = Date.now() + 6 * 60_000
@@ -415,17 +500,49 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" className="h-7 text-[10px]" onClick={() => void load(true)}>重试</Button>
                   <Button size="sm" variant="outline" className="h-7 text-[10px]"
-                          onClick={() => onOpenExternal(article?.final_url || url)}>用浏览器打开原文</Button>
+                          onClick={() => onOpenExternal(article?.final_url || url)}>
+                    {needsLogin ? "在已登录浏览器打开原文" : "用浏览器打开原文"}
+                  </Button>
                   {needsLogin && (
-                    <Button size="sm" variant="outline"
-                            className="h-7 border-emerald-500/50 text-[10px] text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-500"
-                            disabled={loginState === "polling"}
-                            onClick={() => void startLogin()}>
-                      {loginState === "polling" ? "等待登录…"
-                        : alreadyLoggedIn ? "重新登录" : "一键登录"}
-                    </Button>
+                    <>
+                      {window.desktopBrowser?.fetchZhihuArticle && (
+                        <Button size="sm" variant="outline" className="h-7 text-[10px]"
+                                disabled={browserImportState === "loading"}
+                                onClick={() => {
+                                  browserFetchAttempted.current = ""
+                                  setBrowserImportState("idle")
+                                  setBrowserImportMsg("")
+                                  void load(true)
+                                }}>
+                          {browserImportState === "loading" ? "桌面读取中…" : "重试桌面读取"}
+                        </Button>
+                      )}
+                      <Button size="sm" variant="outline" className="h-7 text-[10px]"
+                              disabled={browserImportState === "loading"}
+                              onClick={() => void loadImported()}>
+                        {browserImportState === "loading" ? "读取导入结果…" : "读取已导入正文"}
+                      </Button>
+                      <Button size="sm" variant="outline"
+                              className="h-7 border-emerald-500/50 text-[10px] text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-500"
+                              disabled={loginState === "polling"}
+                              onClick={() => void startLogin()}>
+                        {loginState === "polling" ? "等待登录…"
+                          : alreadyLoggedIn ? "重新登录" : "一键登录"}
+                      </Button>
+                    </>
                   )}
                 </div>
+                  {needsLogin && !window.desktopBrowser?.fetchZhihuArticle && (
+                    <p className="text-[10px] text-muted-foreground">
+                    若普通 Chrome 已能打开正文：请在该文章页点击“知乎正文导入”扩展按钮，再返回这里点击“读取已导入正文”。
+                  </p>
+                )}
+                {browserImportMsg && (
+                  <p className={cn("text-[10px]",
+                      browserImportState === "failed" ? "text-red-500" : "text-muted-foreground")}>
+                    {browserImportMsg}
+                  </p>
+                )}
                 {loginMsg && (
                   <p className={cn("text-[10px]",
                       loginState === "failed" ? "text-red-500" : "text-muted-foreground")}>

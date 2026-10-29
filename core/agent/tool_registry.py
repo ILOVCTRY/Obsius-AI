@@ -37,7 +37,7 @@ from typing import Any
 _ADDR_DESC = "函数地址，hex 字符串优先（如 \"0x401000\"）；十进制整数也收"
 # 逆向只读工具的 binary 入参口径（2026-10-13）：样本须**已分析**（有 headless 缓存）。
 # 未分析时工具快速失败回 [未分析] 而非静默触发数十分钟的全量分析。
-_BINARY_DESC = "已分析样本的二进制路径（未分析会回 [未分析]，本工具不自动触发分析）"
+_BINARY_DESC = "已分析样本的二进制路径：支持 /workspace/...（工作区根）、相对 scratch 路径及宿主绝对路径；由平台映射到宿主读取。未分析会回 [未分析]，本工具不自动触发分析"
 
 
 TOOL_GROUPS = ["执行", "文件", "黑板", "知识", "浏览器", "协作", "计划", "控制"]
@@ -451,7 +451,7 @@ tool(
             },
             'path': {
                 'type': 'string',
-                'description': '检索范围目录/文件，相对 scratch（如 ../spill）；缺省=整个工作区；也收工作区内绝对路径',
+                'description': '检索范围目录/文件，相对 scratch（如 ../spill）；搜索工作区产物目录用 /workspace/artifacts 或 ../artifacts，不要传裸 artifacts（会指向 scratch/artifacts）；缺省=整个工作区；也收工作区内绝对路径',
             },
             'regex': {
                 'type': 'boolean',
@@ -1735,7 +1735,8 @@ _BB_QUERY_DESC_CTF_HEAD = (
     '**默认只回本题**（本线程题目子树 + 未归属任何题目的条目）：别的题目的发现、'
     '附件子资产、执行事件一律不回传——多题共跑时那些条目对本题是纯噪声，会把'
     '你带偏到别人的打法上。assets 里仍能看到别的题的**题目行**（知道项目里还有'
-    '哪些题），但要跨题对照才传 cross_challenge=true。')
+    '哪些题），但要跨题对照才传 cross_challenge=true。'
+    '仅 CTF 支持用 what="assets", type="challenge" 查询题目根资产。')
 
 
 def _bb_query_desc_ctf(face) -> str:
@@ -1903,6 +1904,9 @@ def bb_query_schema_for(track: str | None, *, face=None, lean: bool = False) -> 
         # CTF：只摘 package_id 参数（分析包面已从 enum 裁掉）；cross_challenge 保留
         for k in _BB_QUERY_CTF_ONLY_PROPS:
             props.pop(k, None)
+        props["type"]["description"] = (
+            "assets 按类型过滤（host/domain/service/url/binary/challenge）；"
+            "challenge 仅 CTF 支持，返回题目根资产")
         desc = _bb_query_desc_ctf(face)
     else:
         # research（逆向）：cross_challenge 是 CTF 独占开关，此处不暴露

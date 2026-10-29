@@ -103,6 +103,30 @@ Defender `MPLog-*.log`、DetectionHistory、ASR 规则事件可能在 Security.e
 
 hosts 文件可检查行尾、异常空白和非文本字节；`.contact` 文件是 XML，检查 Notes 等字段。此类隐写线索先用十六进制/结构化解析确认，不要因 `strings` 输出异常就认定隐藏 payload。
 
+### 4.1 ShellBag：文件夹访问记录
+
+**判据**：要回答「用户浏览过哪些目录」而文件本身已删/已清空。
+
+ShellBag 存在注册表两处：
+
+```text
+HKCU\Software\Microsoft\Windows\Shell\BagMRU      ← 目录树（嵌套键）
+HKCU\Software\Microsoft\Windows\Shell\Bags         ← 视图设置（列宽等）
+HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU
+```
+
+`UsrClass.dat` 里的是**主体**（比 NTUSER.DAT 更全），解析用 `ShellBagsExplorer` 或 `python-registry` 递归遍历 `BagMRU` 的 `0`/`1`/`2`… 子键，每个键的默认值或 `NodeSlot` 对应一个文件夹，`MRUListEx` 给出访问顺序。
+
+```python
+from Registry import Registry
+reg = Registry.Registry("UsrClass.dat")
+key = reg.open(r"Local Settings\Software\Microsoft\Windows\Shell\BagMRU")
+for sub in key.subkeys():                 # 0,1,2... 每层一级目录
+    print(sub.name(), sub.value("MRUListEx").value() if sub.value("MRUListEx") else None)
+```
+
+**不成立**：只查了 `NTUSER.DAT` 没查 `UsrClass.dat` → 会漏掉大部分；也**不要**把 ShellBag 的「最后写入时间」当访问时间，它记录的是视图状态变更。
+
 ## 5. Windows 内存：先识别，再按问题选插件
 
 Volatility 3 先识别系统：

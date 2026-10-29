@@ -20,7 +20,7 @@
 | 服务端替我们发请求、回显内网结果 | [[web/漏洞分类/SSRF/SSRF 测试手册.md|SSRF/SSRF测试.md]] |
 | 前端过滤、CSP、原型链、DOM 汇聚点 | [[web/漏洞分类/客户端攻击.md|client-side.md]]、[[web/漏洞分类/高级客户端攻击.md|client-side-advanced.md]]、[[web/漏洞分类/XSS/XSS 测试手册.md|XSS/XSS测试.md]] |
 | 登录态、token、越权、会话固定 | [[web/漏洞分类/认证与会话/认证与访问控制攻击.md|认证与会话/auth-and-access.md]]、[[web/漏洞分类/认证与会话/JWT 与 JWE 令牌攻击.md|认证与会话/auth-jwt.md]]、[[web/漏洞分类/认证绕过/authbypass-authentication-flaws.md|认证绕过/认证绕过（登录-会话-密码重置-2FA）.md]]、[[web/漏洞分类/越权/越权漏洞（IDOR、权限绕过）测试手册.md|越权/越权漏洞（IDOR-权限绕过）.md]] |
-| 有源码可读、要系统性找洞 | [[web/漏洞分类/源码审计/源码白盒审计方法论（覆盖率矩阵与三策略）.md|源码审计/源码白盒审计方法论（覆盖率矩阵与三策略）.md]]、[[web/漏洞分类/源码审计/php代码审计.idx — 按需分段读取.md|源码审计/php代码审计.idx.md]] |
+| 有源码可读、要系统性找洞 | [[web/漏洞分类/源码审计/源码白盒审计方法论（覆盖率矩阵与三策略）.md|源码审计/源码白盒审计方法论（覆盖率矩阵与三策略）.md]]、[[web/实战打法/PHP 代码审计.md|实战打法/PHP 代码审计.md]] |
 | 只有黑盒流量、不清楚入口 | [[web/漏洞分类/污点分析/污点分析与数据流追踪手册（source→sink）.md|污点分析/污点分析与数据流追踪（source→sink）.md]]、[[web/漏洞分类/控制缺失审计/控制缺失型审计手册（端点-权限矩阵与认证旁路）.md|控制缺失审计/控制缺失型审计（端点-权限矩阵与认证旁路）.md]] |
 | 特定框架/组件/历史 CVE | [[web/漏洞分类/Web 框架与产品已知漏洞索引.md|cves.md]] |
 | 协议层异常（走私、HPP、HTTP2、WebSocket） | `HTTP请求走私/HTTP 请求走私测试.md`、`HTTP参数污染/HTTP 参数污染（HPP）测试.md`、`HTTP2攻击/HTTP2 攻击测试.md`、`WebSocket/WebSocket 安全.md` |
@@ -40,7 +40,7 @@
 | `POP链` `wakeup` `字符逃逸` `SoapClient` `原生类` `魔术方法` | [[web/漏洞分类/反序列化/反序列化测试（deserialization）.md|反序列化/反序列化测试.md]] |
 | `Jinja2` `Twig` `Smarty` `__mro__` `__subclasses__` `__globals__` | [[web/漏洞分类/注入类/服务端高级技巧.md|注入类/server-side-advanced.md]] |
 | `None算法` `KID注入` `JKU` `HS256` `RS256` `密钥爆破` | [[web/漏洞分类/认证与会话/JWT 与 JWE 令牌攻击.md|认证与会话/auth-jwt.md]] |
-| `弱类型` `preg_match` `变量覆盖` `extract` `strcmp` `md5碰撞` `intval` | [[web/漏洞分类/源码审计/php代码审计.idx — 按需分段读取.md|源码审计/php代码审计.idx.md]] |
+| `弱类型` `preg_match` `变量覆盖` `extract` `strcmp` `md5碰撞` `intval` | [[web/漏洞分类/类型混淆/PHP 类型混淆（松散比较）全手法.md|类型混淆/PHP 类型混淆（松散比较）全手法.md]] |
 | `WebShell` `蚁剑` `MIME绕过` `图片马` `.htaccess` `解析漏洞` | [[web/漏洞分类/文件上传/文件上传漏洞测试手册.md|文件上传/文件上传漏洞.md]] |
 | `CSP` `nonce` `prototype pollution` `DOM clobbering` | [[web/漏洞分类/高级客户端攻击.md|client-side-advanced.md]]、[[web/漏洞分类/原型链污染/原型链污染测试.md|原型链污染/原型链污染（Prototype Pollution）测试.md]] |
 | `gopher` `CRLF` `Host头` `缓存投毒` `开放重定向` | `CRLF注入/CRLF 注入测试.md`、`Host头注入/Host 头注入与密码重置毒化.md`、[[web/漏洞分类/缓存投毒/缓存投毒与缓存欺骗测试.md|缓存投毒/缓存投毒测试.md]]、[[web/漏洞分类/开放重定向/开放重定向全手法（按校验方式选绕过）.md|开放重定向/开放重定向测试.md]] |

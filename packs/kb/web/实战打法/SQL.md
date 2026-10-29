@@ -2618,6 +2618,6 @@ azzzz < mysql
 ## 相关资源
 
 - **工具**: [[web/工具手册/sqlmap 速查表.md|sqlmap速查手册]] — 参见本文 L288-L670 章节
-- **靶场WP**: [[web/赛事专题/靶场复盘/SQLI-LABS.md|SQLI-LABS靶场WP]]
+- **注入判据**: [[web/漏洞分类/注入类/SQL 注入全手法（按「什么被挡住」索引）.md|SQL 注入全手法（按「什么被挡住」索引）]]
 - **代码审计**: [[web/实战打法/PHP 代码审计.md|php代码审计.md]] — SQL注入 WITH ROLLUP 绕过 (L990-L1112)
 - **哈希碰撞**: `misc/载荷与字典/CTF常用脚本及工具__md5爆破__md5-brust.py` — 配合SQL注入写webshell

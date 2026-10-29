@@ -6965,7 +6965,7 @@ Writeup: [https://www.qwesec.com/2023/11/buuctfWeb.html#%E5%89%8D%E7%BD%AE%E7%9F
 
 ## 相关资源
 
-- **靶场WP**: [[web/赛事专题/靶场复盘/ctfshow 反序列化 WP 汇总.md|ctfshow-反序列化WP]]
+- **反序列化判据**: [[web/漏洞分类/反序列化/反序列化测试（deserialization）.md|反序列化测试（deserialization）]] | [[web/漏洞分类/注入类/反序列化与竞争条件.md|反序列化与竞争条件]]
 - **脚本**: `misc/载荷与字典/CTF常用脚本及工具__python-Picke序列化__1.py` — Pickle反序列化利用
 - **文件包含**: [[web/实战打法/文件包含.md|文件包含.md]] — phar伪协议触发反序列化
 - **代码审计**: [[web/实战打法/PHP 代码审计.md|php代码审计.md]] — 魔术方法/变量覆盖审计

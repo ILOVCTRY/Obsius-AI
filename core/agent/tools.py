@@ -31,7 +31,7 @@ from core.agent.tool_registry import (AGENT_TOOLS, TOOL_GROUPS, _ADDR_DESC,
                                       _PLAN_TOOLS, _SPILL_SKIP, REGISTRY,
                                       agent_tool_group, bb_query_what_for)
 from core.blackboard import Blackboard
-from core.blackboard.assets import register_asset, register_challenge
+from core.blackboard.assets import CHALLENGE_TYPE, register_asset, register_challenge
 from core.blackboard.attackpath import _intent_in_site, _subtree_ids
 from core.blackboard.intents import (declare_intent as _declare_intent,
                                      close_intent as _close_intent,
@@ -1588,10 +1588,26 @@ class ToolDispatcher:
         root = _resolve_read_path(path, ws, scratch) if path else ws
         try:
             root = root.resolve()
-        except OSError:
-            return f"[错误] 路径不存在: {path}（相对 scratch 解析）"
+        except OSError as exc:
+            return (f"[错误] 路径解析失败: {path}；实际解析路径: {root}；原因: {exc}。"
+                    "相对路径以 scratch 为基准；/workspace/ 表示工作区根。")
         if not root.exists():
-            return f"[错误] 路径不存在: {path}（相对 scratch 解析）"
+            message = (f"[错误] 路径不存在: {path}；实际解析路径: {root}。"
+                       "相对路径以 scratch 为基准；/workspace/ 表示工作区根。")
+            # 只建议已存在的工作区内路径，不静默切换检索范围。
+            raw_path = Path(path) if path else None
+            if raw_path is not None and not raw_path.anchor:
+                try:
+                    candidate = (ws / raw_path).resolve()
+                    relative = candidate.relative_to(ws)
+                    if candidate.exists():
+                        suggested = f"/workspace/{relative.as_posix()}"
+                        message += (f" 工作区根下存在对应路径；如需搜索它，请显式传入 "
+                                    f"path={json.dumps(suggested, ensure_ascii=False)}"
+                                    "（未自动切换目录）。")
+                except (OSError, ValueError):
+                    pass  # 无法确认候选位于工作区内时，不给出未经验证的建议。
+            return message
         try:
             if regex:
                 rx = re.compile(pattern)
@@ -3170,9 +3186,11 @@ class ToolDispatcher:
             return (f"[错误] 非法 min_severity: {min_severity}"
                     f"（允许: {', '.join(_BB_SEVERITIES)}）")
         if what == "assets":
-            if type is not None and type not in _BB_ASSET_TYPES:
+            asset_types = (_BB_ASSET_TYPES + (CHALLENGE_TYPE,)
+                           if self.track == "ctf" else _BB_ASSET_TYPES)
+            if type is not None and type not in asset_types:
                 return (f"[错误] 非法 type: {type}"
-                        f"（允许: {', '.join(_BB_ASSET_TYPES)}）")
+                        f"（允许: {', '.join(asset_types)}）")
             if status is not None and status not in _BB_ASSET_STATUSES:
                 return (f"[错误] 非法 assets status: {status}"
                         f"（允许: {', '.join(_BB_ASSET_STATUSES)}）")
@@ -4429,6 +4447,17 @@ class ToolDispatcher:
 
     # ---------- 反编译组合服务（§9；func_kb 查重在这里机制级强制） ----------
 
+    def _resolve_binary_path(self, binary: str) -> str:
+        """将工具路径转成宿主路径；文件缺失也保留确定的工作区映射。"""
+        ws = self.workspace_root
+        if ws is None:
+            return binary
+        ws = ws.resolve()
+        posix = str(binary).replace("\\", "/")
+        if posix == _DOCKER_WS_MOUNT or posix.startswith(_DOCKER_WS_MOUNT + "/"):
+            return str((ws / posix[len(_DOCKER_WS_MOUNT):].lstrip("/")).resolve())
+        return str(_resolve_read_path(binary, ws, ws / "scratch"))
+
     def _tool_decompile(self, binary: str, address: int | str | None = None,
                         name: str | None = None) -> str:
         if self.decompiler is None:
@@ -4438,6 +4467,7 @@ class ToolDispatcher:
                 address = _coerce_addr(address)
             except ValueError as e:
                 return f"[错误] {e}"
+        binary = self._resolve_binary_path(binary)
         sha = _file_sha(binary)
         if sha and address is not None:
             known = self.bb.lookup_func(self.project_id, sha, address)
@@ -4467,6 +4497,7 @@ class ToolDispatcher:
                            min_size: int | None = None) -> str:
         if self.decompiler is None:
             return self._DECOMPILER_UNWIRED
+        binary = self._resolve_binary_path(binary)
         result = self.decompiler.list_functions(binary, name_contains=name_contains,
                                                 min_size=min_size)
         if self._decompile_result_ok(result):
@@ -4477,6 +4508,7 @@ class ToolDispatcher:
                              limit: int | None = None) -> str:
         if self.decompiler is None:
             return self._DECOMPILER_UNWIRED
+        binary = self._resolve_binary_path(binary)
         result = self.decompiler.strings_for(binary, q=pattern, limit=limit or 200)
         if self._decompile_result_ok(result):
             self.last_progress_step = self._step
@@ -4491,6 +4523,7 @@ class ToolDispatcher:
                 address = _coerce_addr(address)
             except ValueError as e:
                 return f"[错误] {e}"
+        binary = self._resolve_binary_path(binary)
         result = self.decompiler.xrefs_for_func(binary, address=address, name=name)
         if self._decompile_result_ok(result):
             self.last_progress_step = self._step
@@ -4505,6 +4538,7 @@ class ToolDispatcher:
                 address = _coerce_addr(address)
             except ValueError as e:
                 return f"[错误] {e}"
+        binary = self._resolve_binary_path(binary)
         result = self.decompiler.disasm(binary, address=address, name=name)
         if self._decompile_result_ok(result):
             self.last_progress_step = self._step
