@@ -6,6 +6,7 @@ Agent 无裸 shell：一切命令经 run(cmd, runtime)。
 - 每次执行（含拒绝）落黑板事件流，带 runtime 标签（§7 审计层）。
 """
 
+import hashlib
 import json
 import os
 import shlex
@@ -18,6 +19,7 @@ from typing import Any
 
 from core.blackboard.store import Blackboard
 from core.runtime import pathguard, rateguard
+from core.runtime.danger_rules import check_dangerous
 from core.runtime.backends import (
     DEFAULT_PENTEST_IMAGE,
     BackendError,
@@ -288,6 +290,26 @@ class ExecutionGateway:
             if not scope_verdict.allowed:
                 raise _audit_deny("策略拒绝：" + scope_verdict.reason)
 
+        # ②'危险命令闸门（2026-10-30，项目开发轨配套，全轨生效）：静态规则命中
+        #    结构性破坏/不可逆/系统级命令 → 一次性人工审批（与 net=real 同语义）。
+        #    已携带本项目内 approved approval_id → 放行，执行后由下方统一消费；
+        #    否则自动提交（同项目同命令 pending 去重复用）并拒绝——批准后
+        #    Agent 带 approval_id 重试。系统级执行（无项目上下文）一律拒绝。
+        danger_hit = check_dangerous(cmd)
+        if danger_hit:
+            if not (approval_id
+                    and self._approval_approved(approval_id, project_id=project_id)):
+                aid = self._submit_danger_approval(
+                    cmd, danger_hit, project_id=project_id, session_id=session_id,
+                    author=author)
+                raise _audit_deny(
+                    "策略拒绝：危险命令需人工审批（命中规则 "
+                    f"{danger_hit[0]}：{danger_hit[1]}）。"
+                    + (f"已提交一次性审批 approval_id={aid}。" if aid
+                       else "本执行无项目上下文，危险命令一律拒绝。")
+                    + "批准后用 run_cmd 参数 approval_id 重试本命令（执行后审批即"
+                    "失效）；批准前请勿变体绕过或重复执行，可先做其它无依赖工作。")
+
         # ③ 网络模式缺省：sandbox 默认 none，其余 runtime 默认 bridge。
         #    real 网络属于高风险出网，必须携带当前项目中已批准的单次审批；
         #    校验放在实际执行前，避免工具层或调用方绕过审批直接出网。
@@ -538,6 +560,44 @@ class ExecutionGateway:
                     (approval_id,))
         except Exception:  # noqa: BLE001 —— 消费失败不影响执行结果
             pass
+
+    def _submit_danger_approval(
+        self, cmd: str, danger: tuple[str, str], *,
+        project_id: str | None, session_id: str | None, author: str,
+    ) -> str:
+        """危险命令 → 一次性人工审批（2026-10-30）。
+
+        无 bb / 无项目上下文 → 返回空串（调用方拒绝文案已含「一律拒绝」）。
+        自动建审前按「同项目、同命令哈希、仍 pending」去重复用，防 Agent
+        重试同命令刷出多张审批卡。approved → consumed 由执行成功路径统一消费
+        （`run()` 尾部），与 net=real 审批同语义。建审失败不阻断拒绝判断。
+        """
+        if not self.bb or not project_id:
+            return ""
+        rid, desc = danger
+        h = hashlib.sha256(cmd.encode("utf-8", "replace")).hexdigest()[:16]
+        try:
+            rows = self.bb.conn.execute(
+                "SELECT id, action FROM approvals WHERE project_id=? "
+                "AND status='pending' ORDER BY created_at DESC",
+                (project_id,)).fetchall()
+            for row in rows:
+                try:
+                    act = json.loads(row["action"])
+                except (TypeError, ValueError):
+                    continue
+                if (isinstance(act, dict) and act.get("op") == "command_approval"
+                        and act.get("cmd_hash") == h):
+                    return row["id"]
+            appr = self.bb.request_approval(
+                project_id,
+                {"op": "command_approval", "kind": "dangerous_command",
+                 "cmd": cmd[:1000], "rule": rid, "rule_desc": desc[:200],
+                 "cmd_hash": h, "session_id": session_id or ""},
+                risk="high", requested_by=author or "system", session_id=session_id)
+            return str(appr.get("id") or "")
+        except Exception:  # noqa: BLE001 —— 建审失败不阻断执行判断
+            return ""
 
 
 def allowed_runtimes_names(threat_class: str) -> list[str]:

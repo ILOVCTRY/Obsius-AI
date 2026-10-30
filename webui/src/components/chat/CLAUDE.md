@@ -39,6 +39,11 @@
   **取台账不取事件载荷**：事件里 flag 被截到 120 字符，拿它做复制会复制出半截串。
   徽章「可回环复算 / 仅形态判定」由 `flag.transform` 是否为空决定，这是人类判断「像不像答案」
   的唯一机械依据。
+- `ApprovalCard.tsx` — **审批问答卡**（LiveRoom/工作台内联）：op 专属文案三态——
+  `spawn_session`（开新会话窗）/`scope_expand`（范围扩展）/`command_approval`（**危险命令
+  审批，2026-10-30**：`asCommandApprovalAction` 解析 op=command_approval，渲染命中规则+
+  命令全文+「批准后该命令可执行一次」提示，批准走 `api.decideApproval`）。未知 op 回退
+  JSON 原文，不崩不丢信息。
 - `TeamCard.tsx`（**2026-10-06**）— **会话内团队卡**：直播间「指挥」对话流里呈现 Team
   （`core/team` 域，任务机制退役后的新执行单元）。两形态对齐 cc-haha Agent Teams 参考图——
   待确认态（`draft`/`ready`）：`等待人工确认 · 尚未启动成员 · N 位成员` + 团队名 + 「查看并配置」；

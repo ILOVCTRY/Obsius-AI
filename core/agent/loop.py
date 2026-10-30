@@ -167,6 +167,8 @@ _INBOX_SUBSCRIPTIONS: dict[str, tuple[str, ...]] = {
     "finding_update": ("claim", "resume", "step"),
     "authorization_result": ("claim", "resume", "step", "chat"),
     "approval_rejected": ("claim", "resume", "step", "chat"),
+    # 2026-10-30：危险命令审批批准回执——步边界即读到，立即带 approval_id 重试
+    "approval_granted": ("claim", "resume", "step", "chat"),
     "human_note": ("claim", "resume", "chat"),
     "agent_message": ("claim", "resume", "step", "chat"),
     "task_receipt": ("claim", "resume", "step", "chat"),
@@ -2352,6 +2354,26 @@ class AgentSession:
             note = str(p.get("note", "")).strip()
             tail = f"：{note[:300]}" if note else "（未附理由）"
             lines.append(f"❌ {head}被人类拒绝{tail}——不要继续等待，按当前边界换路。")
+        if not lines:
+            return None
+        return "\n---\n".join(lines)
+
+    def _approval_granted_notice(self, inbox_rows: list[dict[str, Any]]) -> str | None:
+        """拼「危险命令审批已批准」消息（2026-10-30，kind='approval_granted'）：
+        网关自动建审的 command_approval 被人类批准后回流——信息式注入，Agent
+        读到即用 run_cmd 的 approval_id 参数重试该命令（一次性，执行后失效）。"""
+        lines: list[str] = []
+        for r in inbox_rows:
+            if r.get("kind") != "approval_granted":
+                continue
+            p = r.get("payload") or {}
+            aid = str(p.get("approval_id", ""))
+            cmd = str(p.get("cmd", "")).strip()
+            head = (f"✅ 危险命令审批已批准（approval_id={aid}）。"
+                    "请用 run_cmd 参数 approval_id 重试该命令（一次性审批，执行后即失效）")
+            if cmd:
+                head += f"：\n```\n{cmd[:300]}\n```"
+            lines.append(head)
         if not lines:
             return None
         return "\n---\n".join(lines)

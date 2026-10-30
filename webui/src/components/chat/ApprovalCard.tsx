@@ -32,6 +32,29 @@ function asScopeExpandAction(a: Approval): ScopeExpandAction | null {
     session_id: typeof o.session_id === "string" ? o.session_id : undefined }
 }
 
+/** 危险命令审批（2026-10-30）：网关静态规则命中的结构性破坏/系统级命令 */
+type CommandApprovalAction = {
+  op: "command_approval"
+  kind: "dangerous_command"
+  cmd: string
+  rule?: string
+  rule_desc?: string
+  session_id?: string
+}
+
+function asCommandApprovalAction(a: Approval): CommandApprovalAction | null {
+  const o = a.action as Record<string, unknown>
+  if (o?.op !== "command_approval" || typeof o.cmd !== "string") return null
+  return {
+    op: "command_approval",
+    kind: "dangerous_command",
+    cmd: o.cmd,
+    rule: typeof o.rule === "string" ? o.rule : undefined,
+    rule_desc: typeof o.rule_desc === "string" ? o.rule_desc : undefined,
+    session_id: typeof o.session_id === "string" ? o.session_id : undefined,
+  }
+}
+
 export function asSpawnAction(a: Approval): SpawnSessionAction | null {
   const o = a.action as Record<string, unknown>
   if (o && o.op === "spawn_session" && typeof o.role === "string") {
@@ -116,6 +139,7 @@ export function ApprovalCard({ approval, roleName, onDecide, showChat = true }: 
 
   const spawn = asSpawnAction(approval)
   const scope = asScopeExpandAction(approval)
+  const danger = asCommandApprovalAction(approval)
   const done = result !== null
 
   const submit = async () => {
@@ -171,6 +195,18 @@ export function ApprovalCard({ approval, roleName, onDecide, showChat = true }: 
               {spawn.reason || "（编排未填写理由，建议拒绝）"}
             </p>
           </>
+        ) : danger ? (
+          <>
+            <div className="flex items-center gap-2 text-xs font-medium text-(--status-error)"><AlertTriangle size={14} className="shrink-0" />危险命令需人工审批</div>
+            <div className="mt-1 grid gap-1.5 rounded bg-card/60 p-2 text-[11px]">
+              <div className="flex items-center gap-2"><ShieldCheck size={12} className="text-muted-foreground" /><span className="text-muted-foreground">命中规则</span><code className="text-foreground">{danger.rule}</code></div>
+              {danger.rule_desc && <div><span className="text-muted-foreground">说明：</span>{danger.rule_desc}</div>}
+              <div><span className="text-muted-foreground">命令：</span></div>
+              <pre className="overflow-auto whitespace-pre-wrap break-all rounded border border-border bg-background p-2 font-mono text-[11px] text-foreground">{danger.cmd}</pre>
+              {danger.session_id && <div><span className="text-muted-foreground">会话 ID：</span><code>{danger.session_id}</code></div>}
+            </div>
+            <p className="mt-2 flex items-start gap-1.5 rounded border border-(--status-approval)/40 bg-(--status-approval)/10 p-2 text-[11px] text-(--status-approval)">批准后该命令可执行一次（一次性审批）；Agent 将带 approval_id 重试，执行后审批即失效。</p>
+          </>
         ) : (
           <pre className="overflow-auto rounded bg-card/60 p-2 font-mono text-[11px]">{JSON.stringify(approval.action, null, 2)}</pre>
         )}
@@ -185,7 +221,7 @@ export function ApprovalCard({ approval, roleName, onDecide, showChat = true }: 
       <div className="mt-2 space-y-1.5">
         <Choice selected={choice === "approved"} onClick={() => setChoice("approved")} disabled={busy || done}
           tone="ok" title="批准"
-          desc={spawn ? "自动建窗并提交跑队列" : scope ? "扩展当前项目 scope，并记录审计事件" : "执行该动作，全程落审计事件"} />
+          desc={spawn ? "自动建窗并提交跑队列" : scope ? "扩展当前项目 scope，并记录审计事件" : danger ? "放行该命令一次（一次性审批，执行后失效）" : "执行该动作，全程落审计事件"} />
         <Choice selected={choice === "rejected"} onClick={() => setChoice("rejected")} disabled={busy || done}
           tone="danger" title="拒绝"
           desc="不动作，Agent 下一轮经事件可见后自行改道" />
@@ -215,7 +251,8 @@ export function ApprovalCard({ approval, roleName, onDecide, showChat = true }: 
 
       {error && <p className="mt-2 text-[11px] text-(--status-error)">{error}</p>}
       {scope && result?.status === "approved" && result.executed !== false && <p className="mt-2 flex items-center gap-1.5 text-[11px] text-(--status-ok)"><ShieldCheck size={13} />已批准，项目 scope 已扩展并记录审计事件</p>}
-      {result && !scope && <ExecNote approval={approval} result={result} />}
+      {danger && result?.status === "approved" && result.executed !== false && <p className="mt-2 flex items-center gap-1.5 text-[11px] text-(--status-ok)"><ShieldCheck size={13} />已批准，Agent 收到回执后将带 approval_id 重试该命令</p>}
+      {result && !scope && !danger && <ExecNote approval={approval} result={result} />}
     </div>
   )
 }

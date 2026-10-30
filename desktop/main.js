@@ -407,14 +407,32 @@ async function fetchZhihuArticle(url) {
 // 返回 { url, title, html }；超时抛明确错误。
 async function pollZhihuArticle(wc, timeoutMs) {
   const deadline = Date.now() + timeoutMs
+  // **为什么不用 executeJavaScript**：Electron 的 `executeJavaScript` 会等页面
+  // `did-finish-load` 完成才执行，而知乎的 load 事件实测要 20s+（慢资源拖累），
+  // 正文在 `dom-ready`（不到 1s）时已渲染。改用 CDP `Runtime.evaluate`：dom-ready
+  // 后立即可执行，正文一出现马上提取——抓取从 20s+ 降到 2~3s。
+  await new Promise((resolve) => {
+    if (wc.isDestroyed()) return resolve()
+    let settled = false
+    const finish = () => { if (!settled) { settled = true; resolve() } }
+    const timer = setTimeout(finish, 2000)
+    wc.once("dom-ready", () => { clearTimeout(timer); finish() })
+  })
+  const dbg = wc.debugger
+  if (!wc.isDestroyed() && dbg && !dbg.isAttached()) {
+    try { dbg.attach("1.3") } catch (_) { /* 页面已销毁等场景直接跳过 */ }
+  }
+  const evalJs = async (expression) => {
+    const res = await dbg.sendCommand("Runtime.evaluate", { expression, returnByValue: true })
+    if (res?.exceptionDetails) throw new Error("知乎页面脚本执行异常")
+    return res?.result?.value
+  }
   let sawChallenge = false
   while (Date.now() < deadline) {
     if (wc.isDestroyed()) throw new Error("知乎文章标签页已关闭，请重试")
-    // 页面导航后 JS 环境可能尚未就绪（executeJavaScript 会被挂起），超时不应致命：
-    // 跳过本轮继续轮询，等页面真正可用。
     let info
     try {
-      info = await withTimeout(wc.executeJavaScript(`(() => {
+      info = await withTimeout(evalJs(`(() => {
         const body = (document.body ? document.body.innerText : "").slice(0, 5000);
         const richtext = document.querySelector(".Post-RichText, .RichText");
         const url = location.href;
@@ -427,9 +445,9 @@ async function pollZhihuArticle(wc, timeoutMs) {
           isUnhuman: /unhuman|安全验证|人机验证/i.test(body + " " + url),
           isLogin: /请先登录|登录后查看|登录后阅读|sign in/i.test(body) || /\\/signin/.test(url),
         };
-      })()`), 5000, "读取知乎页面状态超时")
+      })()`), 1500, "读取知乎页面状态超时")
     } catch (_) {
-      await new Promise((r) => setTimeout(r, 2000))
+      await new Promise((r) => setTimeout(r, 300))
       continue
     }
     if (info.is40362 || info.isUnhuman || info.isLogin) {
@@ -438,16 +456,16 @@ async function pollZhihuArticle(wc, timeoutMs) {
         sawChallenge = true
         logLine(`知乎桌面抓取遇到人工场景 expected=${info.url} 40362=${info.is40362} unhuman=${info.isUnhuman} login=${info.isLogin}`)
       }
-      await new Promise((r) => setTimeout(r, 2000))
+      await new Promise((r) => setTimeout(r, 1000))
       continue
     }
     if (info.richtextLen >= 200) {
       const html = await withTimeout(
-        wc.executeJavaScript('"<!doctype html>" + document.documentElement.outerHTML'),
-        5000, "读取知乎文章页面超时（5 秒）")
+        evalJs('"<!doctype html>" + document.documentElement.outerHTML'),
+        3000, "读取知乎文章页面超时（3 秒）")
       return { url: info.url, title: info.title, html }
     }
-    await new Promise((r) => setTimeout(r, 2000))
+    await new Promise((r) => setTimeout(r, 300))
   }
   throw new Error(sawChallenge
     ? "知乎要求安全验证或登录，请在弹开的标签页中手动完成，再点击重试"

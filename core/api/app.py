@@ -7659,6 +7659,32 @@ def create_app(
                 log.exception("authorization 回流失败 approval=%s", approval_id)
         return {"notified": sid or None}
 
+    def _exec_approved_command_approval(
+            bb: Blackboard, pid: str, action: dict, approval_id: str) -> dict:
+        """批准危险命令审批单（2026-10-30）：**纯回流**——批准即放行，执行仍由
+        Agent 用 run_cmd 的 approval_id 参数重试（网关执行后一次性 consumed）。
+        结果经收件箱 approval_granted 回流提交会话，Agent 下个步边界读到后
+        立即带 approval_id 重试，不再空等。"""
+        sid = str(action.get("session_id") or "")
+        if sid:
+            try:
+                ok = bb.inbox_post(
+                    pid, sid, "approval_granted", approval_id,
+                    {"approval_id": approval_id,
+                     "cmd": str(action.get("cmd") or "")[:400],
+                     "rule": str(action.get("rule") or "")})
+                if ok:  # 事件流同步可见（与 authorization 回执同款 message.inbox 卡）
+                    bb.append_event(
+                        pid, "message.inbox",
+                        {"to_session": sid, "kind": "approval_granted",
+                         "ref_id": approval_id,
+                         "title": "✅ 危险命令审批已批准",
+                         "by": "system"},
+                        session_id=sid, author="system")
+            except Exception:  # noqa: BLE001 —— 回流失败不影响批准
+                log.exception("command_approval 回流失败 approval=%s", approval_id)
+        return {"notified": sid or None}
+
     # 审批 op 处理器白名单（批 4，红线）：批准后动作只准字典分派，绝不 eval。
     # 2026-10-06 任务退役：delegate_window/cancel_task/requeue_task 三 op 移除；
     # spawn_session（纯开窗单）、phase_transition、authorization 保留。
@@ -7666,6 +7692,9 @@ def create_app(
         "spawn_session": _exec_approved_spawn_session,
         "phase_transition": _exec_approved_phase_transition,
         "authorization": _exec_approved_authorization,
+        # 2026-10-30：危险命令一次性审批（网关自动建审；批准=纯回流，执行待
+        # Agent 带 approval_id 重试，网关执行后 consumed）。
+        "command_approval": _exec_approved_command_approval,
     }
 
     @app.post("/api/approvals/{approval_id}/decide")

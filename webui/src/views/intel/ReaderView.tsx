@@ -466,7 +466,7 @@ export function ReaderView({ url, title, onClose, onOpenExternal }: {
               <div className="flex flex-col items-center gap-2 py-20 text-xs text-muted-foreground">
                 <span className="animate-pulse">正在提取正文…</span>
                 <span className="text-[10px] opacity-70">
-                  部分站点需要浏览器渲染，首次可能等待 20 秒左右
+                  部分站点需要浏览器渲染，请稍候
                 </span>
               </div>
             )}

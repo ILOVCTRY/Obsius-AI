@@ -2978,7 +2978,9 @@ tool(
         '申请行为边界授权：受当前授权边界限制打不下去时向人类显式申请，不要默默记死路了事。'
         '三类：scope_expand=扩大授权目标（新目标打之前先申请；批准后自行 bb_add_asset 登记）；'
         'impact_escalate=影响证明升级（如从探测升级到拿权限证明）；'
-        'rating_override=突破收录口径（发现真实影响但按评级规则到不了 vuln/high，申请按更高口径登记）。'
+        'rating_override=突破收录口径（发现真实影响但按评级规则到不了 vuln/high，申请按更高口径登记）；'
+        'dangerous_command=危险命令预授权（收到「[危险命令需人工审批]」拒绝时可主动申请；'
+        '批准后用 run_cmd 的 approval_id 重试，一次性）。'
         '**恒人类决策**（L2 也不自动批），结果投递回你的收件箱（authorization_result/approval_rejected）。'
         'rating_override 是口径受限时的**显式**出口，**不得作为常规抬级手段**'
         '（定级仍以实证危害为准，证据不足宁低勿高——finding-severity-calibration）。'
@@ -2993,11 +2995,12 @@ tool(
                     'scope_expand',
                     'impact_escalate',
                     'rating_override',
+                    'dangerous_command',
                 ],
             },
             'scope_request': {
                 'type': 'string',
-                'description': '申请内容：新目标清单/申请升级到的影响证明等级/申请突破的口径与目标评级',
+                'description': '申请内容：新目标清单/申请升级到的影响证明等级/申请突破的口径与目标评级/需批准执行的危险命令全文',
             },
             'justification': {
                 'type': 'string',

@@ -9,7 +9,7 @@ packs/
 ├─ kb/                    # 唯一内容根
 │  ├─ skills/<name>/      # 技能（扁平、cc 风格自包含）：SKILL.md + references/scripts/examples/assets
 │  │                      #   registry 只扫 kb/skills/*/SKILL.md；kb 资料树里的 SKILL.md 不收
-│  ├─ <track>/            # 场景轨 ctf/pentest/redteam/research：
+│  ├─ <track>/            # 场景轨 ctf/pentest/redteam/research/dev（dev=项目开发，2026-10-30 新增）：
 │  │                      #   track.yaml / task_types.yaml / profiles/<id>.yaml（场景档）/
 │  │                      #   phases/<phase>.yaml（阶段剧本）/ dimensions.yaml（测试维度）
 │  ├─ <方向>/             # kb 知识方向 web/binary/crypto/forensics/misc/cloud（资料树，不进 registry）

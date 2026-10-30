@@ -4522,7 +4522,8 @@ class ToolDispatcher:
         return (f"步数预算已增补：{old} → {self.max_steps}。请继续规划收尾，"
                 "优先完成当前任务再考虑新动作。")
 
-    _AUTH_KINDS = ("scope_expand", "impact_escalate", "rating_override")
+    _AUTH_KINDS = ("scope_expand", "impact_escalate", "rating_override",
+                   "dangerous_command")
 
     def _tool_request_authorization(self, kind: str, scope_request: str,
                                     justification: str,
@@ -4549,7 +4550,9 @@ class ToolDispatcher:
             risk="high", requested_by=self.author, session_id=self.session_id)
         hint = {"scope_expand": "批准后请自行 bb_add_asset 登记新目标（登记后即可按预算作业）",
                 "impact_escalate": "批准后按批准的影响证明等级继续作业",
-                "rating_override": "批准后按批准的口径重新登记/patch 该发现"}[kind]
+                "rating_override": "批准后按批准的口径重新登记/patch 该发现",
+                "dangerous_command": "批准后请用 run_cmd 的 approval_id 参数重试该命令"
+                                     "（一次性审批，执行后即失效）"}[kind]
         return (f"[已提交审批] approval_id={appr['id']}（authorization/{kind}，risk=high）\n"
                 f"{hint}；结果将投递回你的收件箱，等待期间可继续其他无依赖工作。")
 
