@@ -1365,22 +1365,25 @@ export interface BlueprintModule {
   status: BlueprintModuleStatus
 }
 
-/** 功能树节点（v36 独立表）：单向树，parent_id=null 为根 */
+/** 功能图节点（v36 独立表；v53 升级：node_type=feature/folder/file，path 工作区相对路径） */
 export interface FeatureTreeNode {
   id: string
   name: string
   parent_id: string | null
   status: BlueprintNodeStatus
+  node_type: "feature" | "folder" | "file"
+  path: string
   desc: string
   func_addresses: string[]
 }
 
-/** 功能树（分析阶段产物，独立于蓝图，可被多蓝图复用为施工图纸） */
+/** 功能图（v36 独立产物；v53 dev 轨：一张图=一个功能，图级验收 status） */
 export interface FeatureTree {
   id: string
   project_id: string
   binary_sha256: string
   name: string
+  status: BlueprintNodeStatus
   nodes: FeatureTreeNode[]
   created_at: string
   updated_at: string

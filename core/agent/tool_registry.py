@@ -2262,20 +2262,22 @@ tool(
     group='黑板',
     flags=(),
     description=(
-        '建/取当前样本的功能树（每项目每样本唯一，幂等）。功能树是分析阶段独立产物（不嵌在蓝图里）：'
-        '自顶向下拆业务功能为节点（如「存档校验」「金币结算」），每个节点可挂函数地址与描述。'
-        '后续蓝图可通过 feature_tree_id 引用该树作为施工图纸；业务逻辑块通过 feature_node_id 下钻某节点。'
+        '建/取功能图（每项目每功能 key 唯一，幂等）。dev 轨：binary_sha256 存功能 key'
+        '（留空=项目级图），一张图=一个功能——先把功能拆成图，再挂实现它的文件夹/文件'
+        '（bb_feature_node，node_type=folder/file）或子功能节点。功能图的通过验收'
+        '（status）是人类职责，本工具不提供改 status 入口。'
+        '（逆向轨沿用：目标样本 sha256 对应一棵功能树，分析阶段先建树再下钻。）'
     ),
     input_schema={
         'type': 'object',
         'properties': {
             'binary_sha256': {
                 'type': 'string',
-                'description': '目标样本 sha256（留空=项目级树）',
+                'description': '功能 key（dev）/ 目标样本 sha256（逆向）；留空=项目级图',
             },
             'name': {
                 'type': 'string',
-                'description': '树名（可空）',
+                'description': '图名（一个功能一张图，建议填写功能名）',
             },
         },
     },
@@ -2286,8 +2288,10 @@ tool(
     group='黑板',
     flags=(),
     description=(
-        '功能树节点增删改（分析阶段产物）。op=add/update/delete：'
-        'add 必传 name，parent_id 留空为根；update 必传 node_id，可改 name/desc/parent_id/func_addresses'
+        '功能图节点增删改（v53：节点=文件夹/文件/子功能）。op=add/update/delete：'
+        'add 必传 name，parent_id 留空为根；node_type=feature/folder/file——folder 挂目录'
+        '（子节点再挂 file）、file 挂工作区相对路径（path，即实现该功能的直接代码）；'
+        'update 必传 node_id，可改 name/desc/parent_id/func_addresses/node_type/path'
         '（Agent 不可改 status——通过验收是人类职责）；delete 必传 node_id，级联删子节点。'
         '防环：update 时新父不能是自身或自身后代。'
     ),
@@ -2311,6 +2315,15 @@ tool(
             'parent_id': {
                 'type': ['string', 'null'],
                 'description': 'add 时留空=根节点；update 时可改父',
+            },
+            'node_type': {
+                'type': 'string',
+                'enum': ['feature', 'folder', 'file'],
+                'description': 'add/update 可用；file 挂工作区相对路径（path）',
+            },
+            'path': {
+                'type': 'string',
+                'description': '工作区相对路径（node_type=folder/file 时填写）',
             },
             'desc': {
                 'type': 'string',

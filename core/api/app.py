@@ -645,6 +645,15 @@ class SampleLinkIn(BaseModel):
     directory: str = Field(min_length=1, max_length=4096)
 
 
+class WorkspacePathIn(BaseModel):
+    """POST .../workspace/path：设置/清除项目执行工作区目录（2026-10-30）。
+
+    directory 必须是绝对路径（校验同 SampleLinkIn）；null/空串 = 清除，
+    恢复项目默认工作区（workspaces/<slug>/）。不复制、不扫描，只写 meta.workspace。
+    """
+    directory: str | None = Field(default=None, max_length=4096)
+
+
 class FofaConfigIn(BaseModel):
     """PUT /api/fofa/config：key 传空串/缺省 = 不修改（防回显误覆盖）；"""
     base_url: str | None = None
@@ -3441,17 +3450,23 @@ def create_app(
         return app.state.sample_packages
 
     def _exec_workspace(proj: Project) -> Path:
-        """执行工作区（2026-10-24「选择分析包 = 工作区」）。
+        """执行工作区（2026-10-24「选择分析包 = 工作区」；2026-10-30 加 meta.workspace）。
 
-        关联目录包（用户自选的大文件夹）即本项目的执行根：agent 的 run_cmd
-        相对路径、scratch、产物都落它下面，用户挑的目录与「干活的地方」是同一个，
-        不用再把几十 GB 样本复制进项目。无关联包 / 目录已不可用 → 项目工作区
-        （行为与引入前完全一致，存量项目零影响）。
+        优先级：`meta["workspace"]`（「工作区」按钮设置的外部目录，仍存在则用之）
+        → 关联目录包（用户自选的大文件夹，即本项目的执行根）→ 项目工作区。
+        目录不可用时逐级回退，存量项目零影响。
 
         只换**执行根**（cwd/scratch/pathguard 边界）；平台自有数据目录（黑板、
         快照、decompiler 缓存、sample_packages 元数据）仍固定在 `proj.path`——
         那些是平台不变量，不能随用户目录漂移，也不能被写进用户的原始目录。
         """
+        ws = str(proj.meta.get("workspace") or "").strip()
+        if ws:
+            try:
+                if Path(ws).is_dir():
+                    return Path(ws)
+            except OSError:
+                pass
         try:
             linked = _package_store().exec_workspace(proj.path)
         except Exception:  # noqa: BLE001 —— 包元数据损坏不得让会话开不起来
@@ -6078,6 +6093,41 @@ def create_app(
         )[0]
         return {"job_id": job_id, "directory": directory}
 
+    @app.post("/api/projects/{pid}/workspace/path")
+    def set_workspace_path(pid: str, body: WorkspacePathIn):
+        """设置项目执行工作区目录（2026-10-30，项目开发轨配套，全轨可用）。
+
+        把任意已存在目录设为 agent 会话的 cwd/scratch/写边界根——不复制、
+        不扫描（区别于「选择分析包」：不生成包身份哈希/版本元数据），只写
+        meta.workspace。directory=null/空 = 清除，恢复项目默认工作区。
+
+        **立即全局生效**：写入后遍历 `app.state.agents` 刷新本项目所有内存
+        会话的 dispatcher 工作区（下一个工具调用即生效）；对话线程（ChatTurn）
+        每轮新构造时实时读 meta，无需刷新。正在执行的命令保持原 cwd 不受影响。
+        """
+        proj = _project(pid)
+        directory = (body.directory or "").strip() or None
+        if directory:
+            try:
+                directory = str(_package_store().validate_link_directory(proj.path, directory))
+            except SamplePackageError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        app.state.store.update_workspace(pid, directory, project=proj)
+        target = None if directory is None else Path(directory)
+        for sid, agent in list(app.state.agents.items()):
+            if getattr(agent, "project_id", None) != pid:
+                continue
+            try:
+                agent.exec_workspace = target
+                agent.dispatcher.exec_workspace = target
+            except Exception:  # noqa: BLE001 —— 单个会话刷新失败不影响结果
+                log.exception("刷新会话工作区失败 session=%s", sid)
+        proj.bb.append_event(
+            pid, "workspace.set",
+            {"workspace": directory or "", "by": "human"}, author="system")
+        return {"workspace": directory or None,
+                "exec_workspace": str(_exec_workspace(proj))}
+
     @app.get("/api/projects/{pid}/sample-packages/current")
     def current_sample_package(pid: str):
         proj = _project(pid)
@@ -7125,7 +7175,7 @@ def create_app(
             raise HTTPException(404, f"蓝图不存在: {bid}")
         return row
 
-    # ---------- 功能树（v36：分析阶段产物，独立于蓝图） ----------
+    # ---------- 功能树/功能图（v36 独立产物；v53 dev 轨升级为功能图） ----------
 
     class FeatureNodeIn(BaseModel):
         name: str
@@ -7133,6 +7183,8 @@ def create_app(
         desc: str = ""
         func_addresses: list[str] = []
         status: str = "pending"
+        node_type: str = "feature"
+        path: str = ""
 
     class FeatureNodePatchIn(BaseModel):
         name: str | None = None
@@ -7140,6 +7192,8 @@ def create_app(
         status: str | None = None
         parent_id: str | None = None
         func_addresses: list[str] | None = None
+        node_type: str | None = None
+        path: str | None = None
 
     @app.get("/api/projects/{pid}/feature-trees")
     def list_feature_trees(pid: str, binary_sha256: str | None = None):
@@ -7149,7 +7203,7 @@ def create_app(
     def get_feature_tree(pid: str, tid: str):
         row = _project(pid).bb.get_feature_tree(pid, tid)
         if row is None:
-            raise HTTPException(404, f"功能树不存在: {tid}")
+            raise HTTPException(404, f"功能图不存在: {tid}")
         return row
 
     @app.post("/api/projects/{pid}/feature-trees", status_code=201)
@@ -7158,7 +7212,20 @@ def create_app(
         try:
             return bb.create_feature_tree(
                 pid, binary_sha256=str(body.get("binary_sha256", "")),
-                name=str(body.get("name", "")), author="human")
+                name=str(body.get("name", "")),
+                status=str(body.get("status", "pending")), author="human")
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+
+    @app.patch("/api/projects/{pid}/feature-trees/{tid}")
+    def patch_feature_tree(pid: str, tid: str, body: dict):
+        """v53 图级验收状态（pending/passed）——仅人工 UI 调用，Agent 工具层无此入口。"""
+        bb = _project(pid).bb
+        try:
+            return bb.update_feature_tree_status(
+                pid, tid, status=str(body.get("status", "pending")), author="human")
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from e
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
 
@@ -7169,7 +7236,8 @@ def create_app(
             return bb.add_feature_node(
                 pid, tid, body.name, parent_id=body.parent_id,
                 desc=body.desc, func_addresses=body.func_addresses,
-                status=body.status, author="human")
+                status=body.status, node_type=body.node_type, path=body.path,
+                author="human")
         except LookupError as e:
             raise HTTPException(404, str(e)) from e
         except ValueError as e:

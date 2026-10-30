@@ -3561,6 +3561,8 @@ class Blackboard:
     BLUEPRINT_MODULE_STATUSES = ("pending", "analyzed", "specd", "tested")
     # 功能树节点状态：pending=未验收 / passed=人类验收通过（绿色卡片）
     FEATURE_NODE_STATUSES = ("pending", "passed")
+    # v53 功能图节点类型：feature=子功能 / folder=文件夹 / file=文件（实现代码）
+    FEATURE_NODE_TYPES = ("feature", "folder", "file")
 
     @staticmethod
     def _normalize_modules(modules: Any) -> list[dict]:
@@ -3815,9 +3817,17 @@ class Blackboard:
         return d
 
     def create_feature_tree(self, project_id: str, binary_sha256: str = "",
-                            name: str = "", author: str = "human") -> dict:
-        """每项目每样本最多一棵树（UNIQUE 约束）；已存在则返回既有树。"""
+                            name: str = "", status: str = "pending",
+                            author: str = "human") -> dict:
+        """建/取功能图（每项目每 key 最多一张；UNIQUE 约束，已存在则返回既有图）。
+
+        v53：binary_sha256 在 dev 轨语义下存**功能 key**（''=项目级图）。图级验收
+        status（pending/passed）默认 pending——**Agent 工具层不收该参数**，通过验收
+        是人类 UI 职责（store 层保留参数供 core API 人工路径使用）。
+        """
         name = str(name).strip()
+        if status not in self.FEATURE_NODE_STATUSES:
+            raise ValueError(f"非法图状态: {status}")
         existing = self.conn.execute(
             "SELECT id FROM feature_trees WHERE project_id=? AND binary_sha256=?",
             (project_id, binary_sha256),
@@ -3827,13 +3837,34 @@ class Blackboard:
         tree_id = new_id("ft")
         with self._tx():
             self.conn.execute(
-                "INSERT INTO feature_trees(id,project_id,binary_sha256,name,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?)",
-                (tree_id, project_id, binary_sha256, name, now(), now()),
+                "INSERT INTO feature_trees(id,project_id,binary_sha256,name,status,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (tree_id, project_id, binary_sha256, name, status, now(), now()),
             )
         self.append_event(
             project_id, "feature_tree.created",
-            {"feature_tree_id": tree_id, "binary_sha256": binary_sha256},
+            {"feature_tree_id": tree_id, "binary_sha256": binary_sha256,
+             "status": status},
+            author=author,
+        )
+        return self.get_feature_tree(project_id, tree_id)  # type: ignore[return-value]
+
+    def update_feature_tree_status(self, project_id: str, tree_id: str, *,
+                                   status: str, author: str = "human") -> dict:
+        """v53 图级验收状态（pending/passed）。**仅人类路径可用**——Agent 工具层
+        没有对应工具，store 层保留该写入口供 core API 人工调用。"""
+        if status not in self.FEATURE_NODE_STATUSES:
+            raise ValueError(f"非法图状态: {status}")
+        row = self._owned_feature_tree(project_id, tree_id)
+        if row is None:
+            raise LookupError(f"功能图不存在: {tree_id}")
+        with self._tx():
+            self.conn.execute(
+                "UPDATE feature_trees SET status=?, updated_at=? WHERE id=?",
+                (status, now(), tree_id))
+        self.append_event(
+            project_id, "feature_tree.updated",
+            {"feature_tree_id": tree_id, "status": status},
             author=author,
         )
         return self.get_feature_tree(project_id, tree_id)  # type: ignore[return-value]
@@ -3842,16 +3873,22 @@ class Blackboard:
         self, project_id: str, tree_id: str, name: str,
         parent_id: str | None = None, desc: str = "",
         func_addresses: list[str] | None = None, status: str = "pending",
+        node_type: str = "feature", path: str = "",
         author: str = "human",
     ) -> dict:
-        """新增功能树节点。parent_id=None 为根；同树可多根（森林）。"""
+        """新增功能图节点。parent_id=None 为根；同树可多根（森林）。
+
+        v53：node_type 支持 feature/folder/file——folder 挂目录、file 挂工作区相对
+        路径（path），图内优先展示 folder。status 默认 pending（Agent 工具层不收）。"""
         if self._owned_feature_tree(project_id, tree_id) is None:
-            raise LookupError(f"功能树不存在: {tree_id}")
+            raise LookupError(f"功能图不存在: {tree_id}")
         name = str(name).strip()
         if not name:
             raise ValueError("节点 name 不能为空")
         if status not in self.FEATURE_NODE_STATUSES:
             raise ValueError(f"非法节点状态: {status}")
+        if node_type not in self.FEATURE_NODE_TYPES:
+            raise ValueError(f"非法节点类型: {node_type}（允许 {', '.join(self.FEATURE_NODE_TYPES)}）")
         if parent_id is not None:
             par = self.conn.execute(
                 "SELECT id FROM feature_tree_nodes WHERE id=? AND tree_id=?",
@@ -3862,17 +3899,18 @@ class Blackboard:
         node_id = new_id("fn")
         with self._tx():
             self.conn.execute(
-                "INSERT INTO feature_tree_nodes(id,tree_id,name,parent_id,status,desc,"
-                "func_addresses,seq,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,0,?,?)",
-                (node_id, tree_id, name, parent_id, status, str(desc),
+                "INSERT INTO feature_tree_nodes(id,tree_id,name,parent_id,status,node_type,"
+                "path,desc,func_addresses,seq,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,0,?,?)",
+                (node_id, tree_id, name, parent_id, status, node_type, str(path),
+                 str(desc),
                  json.dumps([str(a) for a in (func_addresses or [])], ensure_ascii=False),
                  now(), now()),
             )
         self.append_event(
             project_id, "feature_node.added",
             {"feature_tree_id": tree_id, "node_id": node_id, "name": name,
-             "parent_id": parent_id},
+             "parent_id": parent_id, "node_type": node_type, "path": str(path)},
             author=author,
         )
         return self.get_feature_tree(project_id, tree_id)  # type: ignore[return-value]
@@ -3880,6 +3918,7 @@ class Blackboard:
     def update_feature_node(
         self, project_id: str, tree_id: str, node_id: str, *,
         name: Any = UNSET, desc: Any = UNSET, status: Any = UNSET,
+        node_type: Any = UNSET, path: Any = UNSET,
         parent_id: Any = UNSET, func_addresses: Any = UNSET,
         author: str = "human",
     ) -> dict:
@@ -3904,6 +3943,13 @@ class Blackboard:
             if status not in self.FEATURE_NODE_STATUSES:
                 raise ValueError(f"非法节点状态: {status}")
             sets.append("status=?"); args.append(status); changed["status"] = status
+        if node_type is not UNSET:
+            if node_type not in self.FEATURE_NODE_TYPES:
+                raise ValueError(
+                    f"非法节点类型: {node_type}（允许 {', '.join(self.FEATURE_NODE_TYPES)}）")
+            sets.append("node_type=?"); args.append(node_type); changed["node_type"] = node_type
+        if path is not UNSET:
+            sets.append("path=?"); args.append(str(path)); changed["path"] = str(path)
         if parent_id is not UNSET:
             pid = str(parent_id or "") or None
             if pid is not None:

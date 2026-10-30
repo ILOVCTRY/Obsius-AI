@@ -9,7 +9,16 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 52
+SCHEMA_VERSION = 53
+
+# v52→v53（功能图工作台，dev 轨，2026-10-30）：功能树升级为**功能图**——
+# 一张图 = 一个功能（feature_trees 一行），图内节点 = 实现该功能的文件夹/文件/
+# 子功能（feature_tree_nodes）。二进制语义下 binary_sha256 存功能 key
+# （''=项目级图）；图级验收状态 status（pending/passed，人类 UI 改，Agent 不可
+# 自标）。node_type（feature/folder/file）+ path（工作区相对路径，folder 优先
+# 展示，file 可直接定位到实现代码）。历史数据回填：既有树 status=pending（新列
+# DEFAULT），节点 node_type 保持默认 feature、path 空——旧节点语义是「程序功能点」，
+# 不猜测成文件路径。
 
 # v51→v52（线程事件索引，child-events，2026-10-26）：events 增
 # `(project_id, author, id)` 复合索引，供 `bb_query(what="child_events")` 按
@@ -508,15 +517,15 @@ CREATE TABLE IF NOT EXISTS blueprints (
 );
 CREATE INDEX IF NOT EXISTS idx_blueprints_project ON blueprints(project_id, id);
 
--- v36 功能树（逆向分析阶段产物，与蓝图解耦）：一棵样本=一棵树（也可项目级），
--- 节点是程序功能点（单向树/森林）。人类验收后节点置 passed（绿）。
--- 业务逻辑块可挂到某节点（feature_node_id）做函数协作下钻；蓝图可引用 feature_tree_id
--- 作为施工图纸。唯一写入口 Blackboard.*_feature_node。
+-- v36 功能树（逆向分析阶段产物，与蓝图解耦）；v53 升级为功能图（dev 轨）：
+-- 一张图=一个功能，节点=实现该功能的文件夹/文件/子功能。人类验收（图级/节点级）
+-- 置 passed（绿）。唯一写入口 Blackboard.*_feature_node。
 CREATE TABLE IF NOT EXISTS feature_trees (
     id             TEXT PRIMARY KEY,
     project_id     TEXT NOT NULL REFERENCES projects(id),
-    binary_sha256  TEXT NOT NULL DEFAULT '',   -- 目标样本 sha256（''=项目级树）
-    name           TEXT NOT NULL DEFAULT '',   -- 树名（默认空，一个一样本一棵树）
+    binary_sha256  TEXT NOT NULL DEFAULT '',   -- 目标样本 sha256 / 功能 key（''=项目级图）
+    name           TEXT NOT NULL DEFAULT '',   -- 图名（一个功能一张图）
+    status         TEXT NOT NULL DEFAULT 'pending',  -- v53 图级验收：pending/passed
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     UNIQUE(project_id, binary_sha256)
@@ -529,6 +538,8 @@ CREATE TABLE IF NOT EXISTS feature_tree_nodes (
     name           TEXT NOT NULL,
     parent_id      TEXT,                       -- null=根节点；同树可多根（森林）
     status         TEXT NOT NULL DEFAULT 'pending',  -- pending/passed（人类验收）
+    node_type      TEXT NOT NULL DEFAULT 'feature',  -- v53：feature/folder/file
+    path           TEXT NOT NULL DEFAULT '',   -- v53：工作区相对路径（folder/file 用）
     desc           TEXT NOT NULL DEFAULT '',
     func_addresses TEXT NOT NULL DEFAULT '[]', -- JSON hex 地址数组
     seq            INTEGER NOT NULL DEFAULT 0, -- 同层排序
@@ -1062,7 +1073,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
       用 scripts/db_compact.py 批删 + VACUUM，放在迁移里会卡死启动。
     - v51→v52：events 增 idx_events_project_author（child-events 面按
       `author == thread_id` 取「某线程自己产生的事件」），由 DDL 的
-      IF NOT EXISTS 直接建，无 ALTER。"""
+      IF NOT EXISTS 直接建，无 ALTER。
+    - v52→v53：feature_trees 幂等补 status（图级验收，pending/passed）；feature_tree_nodes
+      幂等补 node_type（feature/folder/file）+ path（工作区相对路径）。历史行保持默认
+      值不回填（旧树节点语义是「程序功能点」，不猜测成文件路径）。"""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(projects)")}
     if "track" not in cols:
         conn.execute("ALTER TABLE projects ADD COLUMN track TEXT NOT NULL DEFAULT ''")
@@ -1123,6 +1137,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if lb_cols and "feature_node_id" not in lb_cols:  # v36（业务块挂功能节点）
         conn.execute(
             "ALTER TABLE logic_blocks ADD COLUMN feature_node_id TEXT NOT NULL DEFAULT ''")
+    ft_cols = {r[1] for r in conn.execute("PRAGMA table_info(feature_trees)")}
+    if ft_cols and "status" not in ft_cols:  # v53（功能图级验收状态）
+        conn.execute(
+            "ALTER TABLE feature_trees ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'")
+    ftn_cols = {r[1] for r in conn.execute("PRAGMA table_info(feature_tree_nodes)")}
+    if ftn_cols:
+        if "node_type" not in ftn_cols:  # v53（节点类型：feature/folder/file）
+            conn.execute(
+                "ALTER TABLE feature_tree_nodes ADD COLUMN node_type TEXT NOT NULL DEFAULT 'feature'")
+        if "path" not in ftn_cols:  # v53（工作区相对路径，folder/file 节点用）
+            conn.execute(
+                "ALTER TABLE feature_tree_nodes ADD COLUMN path TEXT NOT NULL DEFAULT ''")
     art_cols = {r[1] for r in conn.execute("PRAGMA table_info(artifacts)")}
     if art_cols and "meta" not in art_cols:  # v10（W3 产物归属元数据）
         conn.execute("ALTER TABLE artifacts ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")

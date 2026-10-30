@@ -5501,7 +5501,6 @@ class ChatTurn:
                             "type": "tool_result", "tool_use_id": tc.id,
                             "content": note})
                         continue
-                    t0 = time.perf_counter()
                     if tc.id in serial_results:
                         ok, result, started = serial_results[tc.id]
                     else:
@@ -5525,6 +5524,10 @@ class ChatTurn:
                         "content": tool_result_content(result)})
                     # 串行/单专家路径补 done 事件（单专家此前漏发，行会一直「运行中」
                     # 直到轮末落库；现与并行路径一致，实时即可收尾）。
+                    # duration_s 必须用 `started`（工具真正开始时刻，serial_results
+                    # 分支取的是前置执行段记录的 start，else 分支是 dispatch 前）——
+                    # 2026-10-30 修复：此前用本循环进入时刻算，普通工具执行完才进入
+                    # 该循环，相减恒 ≈0（前端工具行执行完统一显示 0s）。
                     self._emit("chat.tool", {
                         "phase": "done",
                         "name": tc.name, "tool_call_id": tc.id,
@@ -5534,7 +5537,7 @@ class ChatTurn:
                         "result_head": result[:_TOOL_RESULT_EVENT_HEAD],
                         "ok": ok,
                         "artifact_path": artifact_path,
-                        "duration_s": round(time.perf_counter() - t0, 2)})
+                        "duration_s": round(time.perf_counter() - started, 2)})
                 if tool_result_blocks:
                     messages.append({"role": "user",
                                      "content": tool_result_blocks})

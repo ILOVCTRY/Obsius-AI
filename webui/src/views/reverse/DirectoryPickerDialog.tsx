@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowUp, ChevronLeft, FolderOpen, HardDrive, Loader2, TriangleAlert } from "lucide-react"
 import { api } from "@/lib/api"
 import type { DirEntry, DirListing } from "@/lib/types"
@@ -16,7 +16,8 @@ import { cn } from "@/lib/utils"
  * sha256，这不是瞬时动作。故选定后先停在确认态，明确写出「将扫描 N 个子项，
  * 大目录可能需要几分钟」，而不是点一下就静默卡住。
  */
-export function DirectoryPickerDialog({ pid, open, onClose, onPick, busy = false, hint }: {
+export function DirectoryPickerDialog({ pid, open, onClose, onPick, busy = false, hint,
+  title, desc, confirmLabel, clearLabel, onClear }: {
   pid: string
   open: boolean
   onClose: () => void
@@ -24,6 +25,12 @@ export function DirectoryPickerDialog({ pid, open, onClose, onPick, busy = false
   /** 父级正在扫描：禁用确认并显示进度文案。 */
   busy?: boolean
   hint?: string | null
+  /** 定制文案（2026-10-30：「选择工作区」复用本弹层，默认保持「选择分析包」语义） */
+  title?: string
+  desc?: ReactNode
+  confirmLabel?: string
+  clearLabel?: string
+  onClear?: () => void
 }) {
   const [listing, setListing] = useState<DirListing | null>(null)
   const [loading, setLoading] = useState(false)
@@ -94,11 +101,11 @@ export function DirectoryPickerDialog({ pid, open, onClose, onPick, busy = false
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="选择分析包目录"
+      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title ?? "选择分析包目录"}
         className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border bg-popover shadow-xl outline-none">
         <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2">
           <FolderOpen className="size-4" />
-          <span className="text-sm font-medium">选择分析包目录</span>
+          <span className="text-sm font-medium">{title ?? "选择分析包目录"}</span>
           <span className="min-w-0 flex-1" />
           <button type="button" className="rounded border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent"
             onClick={onClose}>关闭</button>
@@ -106,8 +113,12 @@ export function DirectoryPickerDialog({ pid, open, onClose, onPick, busy = false
 
         <div className="shrink-0 space-y-2 border-b px-4 py-2">
           <p className="text-[11px] text-muted-foreground">
-            选中的目录会<b className="font-semibold text-foreground">原地</b>登记为分析包并作为执行工作区（agent 的 cwd），
-            不会复制任何文件。大目录首次扫描要算全量哈希，可能需要几分钟。
+            {desc ?? (
+              <>
+                选中的目录会<b className="font-semibold text-foreground">原地</b>登记为分析包并作为执行工作区（agent 的 cwd），
+                不会复制任何文件。大目录首次扫描要算全量哈希，可能需要几分钟。
+              </>
+            )}
           </p>
           <div className="flex flex-wrap items-center gap-2">
             {nativeAvailable && (
@@ -166,9 +177,18 @@ export function DirectoryPickerDialog({ pid, open, onClose, onPick, busy = false
               {manual || selected || "（未选择）"}
             </span>
             <Button size="sm" className="h-7 text-[11px]" disabled={busy || !(manual || selected).trim()} onClick={confirm}>
-              {busy ? "扫描中…" : "使用此目录"}
+              {busy ? "扫描中…" : (confirmLabel ?? "使用此目录")}
             </Button>
           </div>
+          {onClear && clearLabel && (
+            <div className="flex items-center justify-between gap-2">
+              <Button size="sm" variant="outline" className="h-7 text-[11px] text-muted-foreground"
+                onClick={onClear}>
+                {clearLabel}
+              </Button>
+              <span className="text-[10px] text-muted-foreground">恢复后回到项目默认工作区</span>
+            </div>
+          )}
           {hint && (
             <p className="flex items-start gap-1 text-[10px] text-(--status-approval)">
               <TriangleAlert className="mt-0.5 size-3 shrink-0" />{hint}

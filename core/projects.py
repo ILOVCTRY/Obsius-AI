@@ -747,6 +747,25 @@ class ProjectStore:
         p.meta = meta
         return view_meta(meta)
 
+    def update_workspace(self, key: str, directory: str | None, *,
+                         project: Project | None = None) -> dict:
+        """设置项目执行工作区目录（2026-10-30，项目开发轨配套，全轨可用）：
+        meta["workspace"]=绝对路径；None=清除恢复项目默认工作区（剥键）。
+        目录合法性在 API 层校验（复用 sample_packages.validate_link_directory
+        ——绝对路径/存在/是目录/非盘根/不在平台内部目录）。黑板 projects 行
+        无此列，单一真相源 project.json。"""
+        p = project or self.open_project(key)
+        meta = json.loads((p.path / PROJECT_FILE).read_text(encoding="utf-8"))
+        d = (directory or "").strip()
+        if d:
+            meta["workspace"] = d
+        else:
+            meta.pop("workspace", None)
+        (p.path / PROJECT_FILE).write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        p.meta = meta
+        return view_meta(meta)
+
     # ---------- 对话化编排器 meta（M2/M3，§6.4；单一真相源 project.json） ----------
 
     def update_phase_goal(self, key: str, goal: dict | None, *,

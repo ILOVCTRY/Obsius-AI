@@ -5,7 +5,7 @@ import {
 } from "react"
 import { createPortal } from "react-dom"
 import {
-  AlertTriangle, Bot, Check, ChevronDown, ChevronRight, CircleSlash, Clock3, Cpu, Gauge, Globe,
+  AlertTriangle, Bot, Check, ChevronDown, ChevronRight, CircleSlash, Clock3, Cpu, FolderOpen, Gauge, Globe,
   Loader2, Plug, Plus, RefreshCw, RotateCcw, Send, Sparkles, Square, Trash2,
   Wrench, X, Zap,
 } from "lucide-react"
@@ -23,6 +23,7 @@ import { MarkdownView } from "@/components/settings/MarkdownView"
 import { WorkbenchContextRail } from "@/components/workbench/WorkbenchContextRail"
 import { ActivityGroup } from "@/components/chat/ActivityGroup"
 import { ApprovalCard } from "@/components/chat/ApprovalCard"
+import { DirectoryPickerDialog } from "@/views/reverse/DirectoryPickerDialog"
 import { AttachmentChipRow } from "@/components/chat/AttachmentChip"
 import { CandidateFlagCard } from "@/components/chat/CandidateFlagCard"
 import { FileCardList } from "@/components/chat/FileCard"
@@ -130,6 +131,20 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   // App 侧传的是 setActiveTid，引用恒定，不会因重渲反复触发。
   useEffect(() => { onThreadChange?.(tid) }, [tid, onThreadChange])
   const [workDir, setWorkDir] = useState<string | null>(null)
+  // 2026-10-30：对话框「工作区」弹层（选择外部目录为执行工作区 / 恢复默认）
+  const [wsOpen, setWsOpen] = useState(false)
+  const applyWorkspace = useCallback(async (dir: string | null) => {
+    try {
+      const r = await api.setWorkspaceDir(pid, dir)
+      setWorkDir(r.exec_workspace ? r.exec_workspace : null)
+      setWsOpen(false)
+      setErr(null)
+      // 有线程则重拉 chatThread（其 work_dir 与后端一致）；无线程直接靠上面的 set 已更新
+      reloadRef.current?.()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    }
+  }, [pid])
   const [input, setInput] = useState(() => workbenchState?.pid === pid
     ? chatWorkbenchDraft(workbenchState, workbenchState.agentId, workbenchState.tid) : "")
   const workbenchStateRef = useRef(workbenchState)
@@ -1653,6 +1668,14 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                   </button>
                 )
               })}
+              <button className={cn("wb-cap", wsOpen && "is-active")}
+                title={workDir
+                  ? `执行工作区：${workDir}\n点击更换目录或恢复默认（立即对运行中会话生效）`
+                  : "设置执行工作区目录（Agent 的 cwd / 写边界根，立即生效）"}
+                onClick={() => setWsOpen(true)}>
+                <FolderOpen size={12} />
+                工作区
+              </button>
               <button className={cn("wb-usage", usageLevel)}
                 title="上下文用量（点击看明细，或输入 /context）" onClick={() => setUsageOpen((v) => !v)}>
                 <UsageRing pct={usagePct} />
@@ -1916,6 +1939,20 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
 
       {/* 右栏：会话上下文 + 漏洞/发现（默认收起） */}
       <WorkbenchContextRail pid={pid} tid={tid} workDir={workDir} track={meta?.track} />
+
+      {/* 工作区目录弹层（2026-10-30，全轨显示）：选择外部目录为执行工作区 / 恢复默认 */}
+      <DirectoryPickerDialog
+        pid={pid}
+        open={wsOpen}
+        onClose={() => setWsOpen(false)}
+        title="选择工作区目录"
+        desc={<>选中的目录将作为 Agent 的<b className="font-semibold text-foreground">执行工作区</b>（cwd / 写边界根），不复制不扫描，设置后立即对运行中会话生效；平台数据（黑板 / 产物）仍留在项目内。</>}
+        confirmLabel="设为工作区"
+        clearLabel="恢复默认工作区"
+        hint={workDir ? `当前执行工作区：${workDir}` : null}
+        onClear={workDir ? () => void applyWorkspace(null) : undefined}
+        onPick={(path) => void applyWorkspace(path)}
+      />
     </div>
   )
 }

@@ -41,6 +41,7 @@ import { AgentWorkbenchView } from "@/views/AgentWorkbenchView"
 import { ArtexWorkbenchView } from "@/views/ArtexWorkbenchView"
 import { Blackboard } from "@/views/Blackboard"
 import { ReverseWorkbench } from "@/views/reverse/ReverseWorkbench"
+import { FeatureGraphView } from "@/views/dev/FeatureGraphView"
 import { RevCompact } from "@/views/reverse/RevCompact"
 import { deriveWorkbenchProfile } from "@/lib/workbench"
 import type { ChatWorkbenchState } from "@/lib/chatWorkbenchDrafts"
@@ -821,11 +822,13 @@ export default function App() {
             // 打通 main→wrapper→黑板的高度链（rev 三栏/评估攻击链画布都需要定高；
             // 列表/资产/函数库内部本就是 ScrollArea flex-1）。
             <ErrorBoundary key={pid}>
-              <div className={cn(profile === "rev-generic" ? "h-full w-full overflow-hidden" : "h-full w-full", view !== "board" && "hidden")}>
-                {profile === "rev-generic"
-                  ? <ReverseWorkbench key={pid} pid={pid} active={view === "board"} track={meta?.track} />
-                  : <Blackboard key={pid} pid={pid} track={meta?.track} capabilities={meta?.directions}
-                                defaultView={boardViewOf(meta)} />}
+              <div className={cn(profile === "rev-generic" || meta?.track === "dev" ? "h-full w-full overflow-hidden" : "h-full w-full", view !== "board" && "hidden")}>
+                {meta?.track === "dev"
+                  ? <FeatureGraphView key={pid} pid={pid} />
+                  : profile === "rev-generic"
+                    ? <ReverseWorkbench key={pid} pid={pid} active={view === "board"} track={meta?.track} />
+                    : <Blackboard key={pid} pid={pid} track={meta?.track} capabilities={meta?.directions}
+                                  defaultView={boardViewOf(meta)} />}
               </div>
             </ErrorBoundary>
           )}

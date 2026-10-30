@@ -317,6 +317,13 @@ export const api = {
     http<SamplePackageLinkResponse>(`/api/projects/${pid}/sample-packages/link`, {
       method: "POST", body: JSON.stringify({ directory }),
     }),
+  /** 设置项目执行工作区目录（2026-10-30，对话框「工作区」按钮）：不复制不扫描，
+   *  立即对运行中会话生效（下一个工具调用即换目录）。directory=null 清除恢复默认。 */
+  setWorkspaceDir: (pid: string, directory: string | null) =>
+    http<{ workspace: string | null; exec_workspace: string }>(
+      `/api/projects/${pid}/workspace/path`, {
+        method: "POST", body: JSON.stringify({ directory: directory ?? null }),
+      }),
   uploadSamplePackage: (pid: string, file: File) => {
     const form = new FormData()
     form.append("file", file)
@@ -607,27 +614,33 @@ export const api = {
       method: "PATCH", body: JSON.stringify(body),
     }),
 
-  // 功能树（v36：分析阶段产物，独立于蓝图，可被多蓝图复用）
+  // 功能图（v36 独立产物，可被多蓝图复用；v53 dev 轨：一张图=一个功能）
   featureTrees: (pid: string, sha?: string) => {
     const q = sha ? `?binary_sha256=${encodeURIComponent(sha)}` : ""
     return http<FeatureTree[]>(`/api/projects/${pid}/feature-trees${q}`)
   },
   featureTree: (pid: string, tid: string) =>
     http<FeatureTree>(`/api/projects/${pid}/feature-trees/${tid}`),
-  createFeatureTree: (pid: string, body: { binary_sha256?: string; name?: string }) =>
+  createFeatureTree: (pid: string, body: { binary_sha256?: string; name?: string; status?: string }) =>
     http<FeatureTree>(`/api/projects/${pid}/feature-trees`, {
       method: "POST", body: JSON.stringify(body),
     }),
+  patchFeatureTree: (pid: string, tid: string, body: { status?: string }) =>
+    http<FeatureTree>(`/api/projects/${pid}/feature-trees/${tid}`, {
+      method: "PATCH", body: JSON.stringify(body),
+    }),
   addFeatureNode: (pid: string, tid: string, body: {
     name: string; parent_id?: string | null; desc?: string;
-    func_addresses?: string[]; status?: BlueprintNodeStatus
+    func_addresses?: string[]; status?: BlueprintNodeStatus;
+    node_type?: string; path?: string
   }) =>
     http<FeatureTree>(`/api/projects/${pid}/feature-trees/${tid}/nodes`, {
       method: "POST", body: JSON.stringify(body),
     }),
   patchFeatureNode: (pid: string, tid: string, nid: string, body: {
     name?: string; desc?: string; status?: BlueprintNodeStatus;
-    parent_id?: string | null; func_addresses?: string[]
+    parent_id?: string | null; func_addresses?: string[];
+    node_type?: string; path?: string
   }) =>
     http<FeatureTree>(`/api/projects/${pid}/feature-trees/${tid}/nodes/${encodeURIComponent(nid)}`, {
       method: "PATCH", body: JSON.stringify(body),

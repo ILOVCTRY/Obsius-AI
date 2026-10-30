@@ -4210,8 +4210,9 @@ class ToolDispatcher:
 
     def _tool_bb_feature_tree_create(self, binary_sha256: str = "",
                                      name: str = "") -> str:
-        """建/取该样本的功能树（每项目每样本唯一）。分析阶段先建树再下钻，
-        避免重复分析；后续蓝图可引用 feature_tree_id 作为施工图纸。"""
+        """建/取该功能的功能图（每项目每 key 唯一）。dev 轨：binary_sha256 存功能
+        key（''=项目级图），一张图=一个功能；先建图再挂节点（文件夹/文件/子功能），
+        后续实现与验收都围绕图推进。"""
         try:
             r = self.bb.create_feature_tree(
                 self.project_id, binary_sha256=binary_sha256,
@@ -4219,17 +4220,22 @@ class ToolDispatcher:
         except ValueError as e:
             return f"[错误] {e}"
         self.last_progress_step = self._step
-        return (f"feature_tree={r['id']} nodes={len(r.get('nodes', []))}"
-                "——用 bb_feature_node add 增功能节点（Agent 不可改 status，验收是人类职责）")
+        return (f"feature_tree={r['id']} name={r.get('name') or '(未命名)'} "
+                f"nodes={len(r.get('nodes', []))}——用 bb_feature_node add 挂功能节点"
+                "（Agent 不可改图/节点 status，通过验收是人类职责）")
 
     def _tool_bb_feature_node(self, tree_id: str, op: str,
                               name: str = "", node_id: str = "",
                               parent_id: str | None = None,
                               desc: str = "",
-                              func_addresses: list[str] | None = None) -> str:
-        """功能树节点操作（分析阶段产物）。op=add/update/delete。
-        - add: 必传 name，parent_id=None 为根；返回新节点 id
-        - update: 必传 node_id，可改 name/desc/parent_id/func_addresses
+                              func_addresses: list[str] | None = None,
+                              node_type: str = "feature",
+                              path: str = "") -> str:
+        """功能图节点操作（v53：节点=文件夹/文件/子功能）。op=add/update/delete。
+        - add: 必传 name；parent_id=None 为根。node_type=feature/folder/file：
+          folder 挂目录（子节点再挂 file）、file 挂工作区相对路径（path）——
+          「实现该功能的直接代码」用 file 节点表达
+        - update: 必传 node_id，可改 name/desc/parent_id/func_addresses/node_type/path
           （Agent **不可**改 status——通过验收是人类职责）
         - delete: 必传 node_id，级联删除子节点"""
         bb = self.bb
@@ -4238,10 +4244,11 @@ class ToolDispatcher:
                 r = bb.add_feature_node(
                     self.project_id, tree_id, name, parent_id=parent_id,
                     desc=desc, func_addresses=func_addresses or [],
+                    node_type=node_type, path=path,
                     author=self.author)
                 nid = next(n["id"] for n in r["nodes"]
                            if n["name"] == name and n.get("parent_id") == parent_id)
-                return f"node={nid} added to feature_tree={tree_id}"
+                return f"node={nid} ({node_type}) added to feature_tree={tree_id}"
             if op == "update":
                 if not node_id:
                     return "[错误] update 需 node_id"
@@ -4254,8 +4261,12 @@ class ToolDispatcher:
                     kw["parent_id"] = parent_id or None
                 if func_addresses is not None:
                     kw["func_addresses"] = func_addresses
+                if node_type:
+                    kw["node_type"] = node_type
+                if path != "":
+                    kw["path"] = path
                 if not kw:
-                    return "[错误] update 至少需一个可改字段（name/desc/parent_id/func_addresses）"
+                    return "[错误] update 至少需一个可改字段（name/desc/parent_id/func_addresses/node_type/path）"
                 bb.update_feature_node(
                     self.project_id, tree_id, node_id,
                     author=self.author, **kw)
