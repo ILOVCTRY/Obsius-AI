@@ -93,7 +93,7 @@ def skill_group(name: str) -> str:
     （``-rev`` 命中 ``android-rev``/``dotnet-rev``）、以及 ``xxx*`` 通配前缀。
     """
     n = (name or "").strip().lower()
-    if n in ("triage", "总入口分诊") or n.endswith("-triage") or n.endswith("分诊"):
+    if n in ("triage", "总入口分诊", "CTF 题目分诊入口") or n.endswith("-triage") or n.endswith("分诊"):
         return "分诊"
     for prefixes, group in _SKILL_GROUP_RULES:
         for p in prefixes:

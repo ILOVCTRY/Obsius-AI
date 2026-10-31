@@ -48,6 +48,15 @@ EVENT_DONE = "chat.expert.background_done"
 # 触发点 2：主控收尾时手上还有未交出的后台结果。
 EVENT_UNREAD = "chat.background_unread"
 
+# 触发点 3：子线程**中途**产出进展（ctf-progress-wake，2026-10-31 Nan 要求）：
+# 除首轮分诊外，CTF 主控的子线程返回 `deliver`、或为本题登记 `bb_add_finding`
+# 时都要唤醒主控——主控可能已收尾（idle），进展只躺在实例内存/账本里没人读。
+#
+# 与触发点 1/2 的区别：那两条是「子轮**跑完**」，本条是「子轮**还在跑**、但
+# 有值得主控立刻看到的东西」。判「要不要叫醒」的逻辑仍在 app 层（主控 running
+# 就跳过——它自己的并发等待/收尾等待循环会在下一步读到），core 层只广播事实。
+EVENT_PROGRESS = "chat.expert.event"
+
 # 唤醒轮注入的 user 消息前缀。前端据此渲染成「系统提示」而不是「我说的话」
 # （`ChatTurn.run` 无条件把入参落成 role=user，没有别的区分通道）。
 #
@@ -143,6 +152,44 @@ def unread_text(*, pending: list[dict], controller_hint: str = "") -> str:
         "",
         "**这不是新任务**：是上一轮已派出工作的回执。读完它们，把结论补进你"
         "刚才的判定——如果某条改变了结论，以它为准。",
+    ]
+    if controller_hint:
+        lines += ["", controller_hint]
+    return "\n".join(lines)
+
+
+def progress_text(*, kind: str = "deliver", head: str = "",
+                  expert: str = "", child_tid: str = "",
+                  controller_hint: str = "") -> str:
+    """触发点 3 的唤醒文案：子线程还在后台跑，但已有进展值得主控处理。
+
+    ``kind``：``deliver``（阶段交付）或 ``finding``（bb_add_finding 登记）。
+    两种都是「子线程仍在跑」的中间态——所以文案必须写明**它还在跑**，
+    否则主控会误以为子轮已收尾、跑去重派同一方向（那正是触发点 1/2 的
+    文案要压制的浪费形态）。
+
+    **必须写明「不要重派」**：这条进展来自一条**还活着**的线程，重派只会
+    让两个线程在同一方向重复劳动；该做的动作是「读完进展 → 决定是否
+    `ctf_notify` 同步给其它线程 / 继续派工 / 收尾」。
+    """
+    lead = ("你派出的专家交付了阶段性成果"
+            if kind == "deliver"
+            else "你派出的专家为本题登记了新发现")
+    lines = [
+        f"{WAKE_TAG}{lead}",
+        "",
+        "- 专家：{expert or '（未记录）'}",
+        f"- 线程：{child_tid or '（未记录）'}",
+        "",
+        "进展内容（开头）：",
+        "```",
+        _clip(head),
+        "```",
+        "",
+        "**这条线程还在后台继续跑**——这不是它的收尾，是中间进展。",
+        "**不要重派它所在的方向**（两个线程重复劳动只会烧预算）。",
+        "读完进展后决定：它是否改变了你的判断 → 用 `ctf_notify` 把关键信息"
+        "同步给正在跑同一方向/相关方向的线程；有新的面 → 继续派工。",
     ]
     if controller_hint:
         lines += ["", controller_hint]

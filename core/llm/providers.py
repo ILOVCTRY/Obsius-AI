@@ -502,7 +502,7 @@ class ProviderStore:
         实例，不能构造后改属性（`with_fallback` 包装器会把赋值吞在自己身上）。
 
         ``fallback``（provider-failover，2026-10-21）：默认给实例挂上「其它启用
-        供应商」的兜底链（`core/llm/fallback.py`）——某家重试 11 次仍失败就按序
+        供应商」的兜底链（`core/llm/fallback.py`）——某家重试 3 次仍失败就按序
         换下一家，全链失败才抛。**探活/自检路径必须传 False**：那里要测的是
         「这一家通不通」，静默换家会把结论变成假的。
         """

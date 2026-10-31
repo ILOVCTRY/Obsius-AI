@@ -454,18 +454,25 @@ class CtfSession:
     # ---------- 方向准入 ----------
 
     def plan(self, directions: list[dict], *, breadth_starved: bool = False,
-             default_expert: str = "worker") -> DispatchPlan:
+             default_expert: str = "worker", allow_race: bool = False) -> DispatchPlan:
         """给定 LLM 提出的方向，产出「准派 / 拦下」计划。
 
         ``directions`` 每项 ``{subgoal|task, expert?, need?}``。**同一方向键只
         准一次**（重复提交会被合并，防 LLM 换个措辞重派同一件事）。
+
+        ``allow_race``（ctf-pool-race，2026-10-31 Nan 要求）：线程池有空位时，
+        同一方向允许**第二次**准派（多线程跑一个方向「抽卡」，先拿到 flag 算数）。
+        置位后放宽两处：① 本轮内同键重复不再被 `seen_this_round` 拒；② 方向
+        互斥（`claims.claim`）对已被占用的方向不再拦。判死/已解出/已退役等
+        **状态闸一条不放**——竞速只放开「并发」，不放开「别派已判死的方向」。
         """
         with self._lock:
             return self._plan_locked(directions, breadth_starved=breadth_starved,
-                                     default_expert=default_expert)
+                                     default_expert=default_expert,
+                                     allow_race=allow_race)
 
     def _plan_locked(self, directions: list[dict], *, breadth_starved: bool,
-                     default_expert: str) -> DispatchPlan:
+                     default_expert: str, allow_race: bool = False) -> DispatchPlan:
         self.rounds += 1
         self._persist_rounds()
         now = self._clock()
@@ -508,7 +515,7 @@ class CtfSession:
             need = raw.get("need")
             need = int(need) if isinstance(need, (int, float)) and need > 0 else None
 
-            if key and key in seen_this_round:
+            if key and key in seen_this_round and not allow_race:
                 plan.rejected.append({
                     "key": key, "subgoal": subgoal,
                     "reason": "与本轮另一条方向归一后相同（换个说法不算新方向）"})
@@ -563,9 +570,12 @@ class CtfSession:
                                           "reason": f"让位（回队尾，稍后再来）：{verdict.reason}"})
                     continue
 
-            # 方向互斥（同方向已有他人在做 → 不重复派）
+            # 方向互斥（同方向已有他人在做 → 不重复派）。`allow_race` 时放宽：
+            # 池子有空位、想多线程跑同一方向「抽卡」，已占用的方向不再拦
+            # （claim 仍调用以登记/续租占用，只是失败不拒派）。状态闸在上面
+            # 已经走完——竞速永远不会绕过「已判死/已解出/已退役」。
             claim = self.claims.claim(subgoal, self.holder)
-            if not claim.granted:
+            if not claim.granted and not allow_race:
                 plan.rejected.append({"key": key, "subgoal": subgoal,
                                       "reason": claim.describe(subgoal)})
                 continue
@@ -666,6 +676,50 @@ class CtfSession:
         return "\n".join(parts)
 
     # ---------- 记账 ----------
+
+    def record_delivery(self, sub_thread_id: str, content: str,
+                        *, next_step: str = "") -> bool:
+        """把子专家的 **deliver 正文**记为该方向的「当前结论」（2026-10-31）。
+
+        **为什么不能只等 `record()`**：`record` 只在子轮**收尾**时写
+        `last_summary`，而 `deliver` 的语义是「结论已出、子轮继续跑」。于是
+        `_triage_concluded_locked()`（判据=分诊方向的 `last_summary` 是否含结论）
+        看不见这次交付——实测 chat-945e57f9024a：子线程 22547 交付了完整分诊
+        卡片，主控 22725/22767 两次 `ctf_dispatch` 仍被拒「分诊还没得出结论」，
+        主控只好反复 `ask_expert` 催子线程去 `close_intent`+`bb_add_finding`，
+        把 finding 当成交付凭据（用户裁决：交付就该算结论）。
+
+        落两处：①内存 `st.last_summary`（本轮的闸立刻放行）；②`sync` 到账本
+        （下一轮 `CtfSession` 重建时从 `last_summary` 恢复，跨轮同样认）。
+        """
+        text = str(content or "").strip()
+        if not text or not sub_thread_id:
+            return False
+        with self._lock:
+            try:
+                group = self.ledger.group_for_sub_thread(sub_thread_id) if self.ledger else None
+            except Exception:  # noqa: BLE001 —— 账本故障不影响内存调度
+                log.exception("ctf record_delivery 查组失败 sub=%s", sub_thread_id)
+                group = None
+            key = str((group or {}).get("key") or "")
+            st = self.dirs.get(key) if key else None
+            if st is None:
+                # 账本里没挂上（子线程由 `call_expert` 直派、未走 run 记账）：
+                # 退回按「最近一个同名分诊方向」匹配没有意义，直接放弃——
+                # 宁可闸继续拦，也不把结论错挂到别的方向。
+                return False
+            st.last_summary = text[:1000]
+            st.last_progress_at = self._clock()
+            try:
+                if self.ledger is not None and group:
+                    # 只写 `last_summary`：组表没有独立的 last_progress 列
+                    # （`_load` 把 first_epoch 当作进度时刻），多带一个不存在的
+                    # 列会让整条 UPDATE 报错、连结论都写不进去。
+                    self.ledger.update_group(
+                        str(group.get("id") or ""), last_summary=st.last_summary)
+            except Exception:  # noqa: BLE001
+                log.exception("ctf record_delivery 落账失败 group=%s", key)
+            return True
 
     def record(self, subgoal: str, summary: str, *, ok: bool = True,
                flags_added: int = 0, correct: int | None = None,
@@ -862,6 +916,86 @@ class CtfSession:
                 if ptoks and ptoks <= toks:
                     return self._still_dispatchable_locked(pk)
         return False
+
+    def judge_direct(self, subgoal: str, *, expert: str = "worker",
+                     allow_race: bool = False) -> tuple[bool, str]:
+        """``call_expert`` 不走准派计划时的**直派校验**（2026-10-31 Nan 要求）。
+
+        背景：此前 CTF 主控只要没先 ``ctf_dispatch`` 提过这个方向，``call_expert``
+        就一律返回「该方向不在本轮准派计划内」。模型在解题途中发现新面时被这一道
+        卡死，只能回头再提交一次方向——多烧一轮，且常被模型误读成「工具坏了」。
+
+        现在的口径：**未进计划的方向放行**，但代码侧的状态判定一条不丢——
+        判死、已解出、已完成使命、被他人占用一律继续拦。放行时把该方向自动补登记
+        进状态表/租约，这样 ``record()`` 收尾能落到正确的方向键上（否则 passes 从 0
+        起、放弃判据失效，等于放开死磕）。
+
+        ``allow_race``（ctf-pool-race，2026-10-31）：线程池有空位时放宽「被他人
+        占用」这一条（多线程跑同一方向「抽卡」）；判死/已解出/已退役照拦。
+
+        返回 ``(放行?, 拦下理由)``；理由为空表示放行。
+        """
+        key = key_of(subgoal)
+        if not key:
+            return True, ""      # 抽不出方向 → 宁可放过也不锁死
+        with self._lock:
+            plan = self._last_plan
+            # 已在本轮计划内（含方向族包含）→ 保持原口径，一条都不放宽
+            if plan is not None:
+                if key in plan.keys:
+                    ok = self._still_dispatchable_locked(key)
+                    return ok, ("" if ok else self._block_reason_locked(key))
+                toks = set(key.split())
+                for pk in plan.keys:
+                    ptoks = set((pk or "").split())
+                    if ptoks and ptoks <= toks:
+                        ok = self._still_dispatchable_locked(pk)
+                        return ok, ("" if ok else self._block_reason_locked(pk))
+            # 计划外：状态闸照旧。已登记方向的状态判定与 plan() 完全同口径。
+            st = self.dirs.get(key)
+            if st is not None:
+                ok = self._still_dispatchable_locked(key)
+                if not ok:
+                    return False, self._block_reason_locked(key)
+            else:
+                shadow = self._shadow_of(key)
+                if shadow is not None:
+                    return False, (f"该方向族已被判死（{dir_label(shadow, limit=20)}："
+                                   f"{shadow.last_summary[:60] or '见 ctf_review'}）；"
+                                   "换个说法不算新方向，要换就换**证据来源**完全不同的面")
+            # 方向互斥：同方向已有他人在跑 → 不重复派。`allow_race` 时放宽
+            # （池子有空位、同方向竞速「抽卡」）；状态闸已在上边走完，竞速
+            # 不会绕过判死/已解出/已退役。
+            claim = self.claims.claim(subgoal, self.holder)
+            if not claim.granted and not allow_race:
+                return False, claim.describe(subgoal)
+            # 补登记（模型直派的方向也要进状态表，否则收尾记账落不到它身上）
+            now = self._clock()
+            if st is None:
+                st = DirectionState(subgoal=subgoal_of(subgoal) or subgoal, key=key,
+                                    expert=expert, need=None, first_at=now,
+                                    last_progress_at=now, last_flag_at=now)
+                self.dirs[key] = st
+            elif expert:
+                st.expert = expert
+            self._persist_state(st)
+            self._last_plan = DispatchPlan(granted=[{
+                "key": key, "subgoal": subgoal, "expert": st.expert,
+                "task": self._task_text(st, subgoal), "attest": False}],
+                keys={key}, rejected=[])
+        return True, ""
+
+    def _block_reason_locked(self, key: str) -> str:
+        """**调用方必须已持锁**。给 ``judge_direct`` 一条可读的拦下理由。"""
+        st = self.dirs.get(key)
+        if st is None:
+            return "该方向当前不可派发"
+        if st.status == STATUS_SOLVED:
+            return "该方向 flag 已拿满（台账已解出），别再派"
+        if st.status == STATUS_RETIRED:
+            return "该分诊方向已完成使命（已有载体/格式结论），不要续派"
+        return (f"代码已判定放弃该方向（{st.last_summary[:60] or '见 ctf_review'}）；"
+                "要换就换**证据来源**完全不同的面")
 
     def _still_dispatchable_locked(self, key: str) -> bool:
         """**调用方必须已持锁**。在计划内，且**当前状态**仍允许派发。
@@ -1110,6 +1244,12 @@ class CtfSession:
         """
         return any(is_triage(st.subgoal) and triage_concluded(st.last_summary)
                    for st in self.dirs.values())
+
+    def triage_concluded(self) -> bool:
+        """公开只读版（ctf-pool-pulse，2026-10-31）：runtime 的池纪律按
+        「分诊未决 1 条 / 分诊决后 5 条」定目标，这里回答「决了没有」。"""
+        with self._lock:
+            return self._triage_concluded_locked()
 
     def _triage_summary_locked(self) -> tuple[str, str] | None:
         """找最近一次「分诊方向」的回执（subgoal, summary）；没有则 None。

@@ -39,9 +39,9 @@ from core.runtime.recovery import (
 )
 
 #: docker runtime 的 workspace 挂载约定（pentest-tools-container-m0）：
-#: 宿主 <workspace> 挂容器 /workspace 读写，cwd 固定 /workspace/scratch
+#: 宿主 <workspace> 挂容器 /workspace 读写，cwd 固定 /workspace（工作区根，
+#: 2026-10-30 由 /workspace/scratch 改根——容器内命令直接看到项目根，见 run()）。
 _DOCKER_WS_MOUNT = "/workspace"
-_DOCKER_WS_SCRATCH = "/workspace/scratch"
 
 #: run_cmd 缺省超时的本机覆盖层（config/runtime.json）。
 #: 2026-10-26 投诉 D：原缺省 120s 对长任务（全端口 nmap、大字典爆破、批量抓取）
@@ -255,11 +255,13 @@ class ExecutionGateway:
 
         workspace（工作区隔离，§7 2026-09-17）：host/wsl/docker 执行时传项目
         workspace 根——
-        ①写目标逃逸工作区 → 网关硬拒（pathguard，只拦写不拦读）；
-        ②cwd 强制 = <workspace>/scratch（临时中间文件统一去处）；
+        ①写目标逃逸工作区 → 网关硬拒（pathguard，只拦写不拦读；
+           docker 跳过——容器只挂载工作区一卷，容器内写不触达宿主其它文件）；
+        ②cwd 强制 = <workspace> 根（2026-10-30 由 /scratch 改根：命令首屏即项目
+           根，scratch 仍建为临时文件去处）；
         ③TEMP/TMP 重定向 = <workspace>/.tmp（host）；WSL 用 TMPDIR 前缀等价处理；
         docker（2026-09-23 容器化 M0）挂载 <workspace>:/workspace 读写、
-        cwd=/workspace/scratch，bash+工具链全 Linux 语义；sandbox 零挂载不落盘。
+        cwd=/workspace，bash+工具链全 Linux 语义；sandbox 零挂载不落盘。
         """
         timeout = timeout or self._effective_default_timeout()
         started = time.monotonic()
@@ -340,29 +342,29 @@ class ExecutionGateway:
                     "（docker 默认 bridge 已可出网）。")
 
         # ③' 工作区隔离（§7 2026-09-17）：host/wsl/docker 有文件系统边界问题；
-        #     docker 容器化 M0（2026-09-23）挂 workspace 卷并对齐 scratch 相对路径习惯
+        #     docker 容器化 M0（2026-09-23）挂 workspace 卷。cwd 一律 = 工作区根
+        #     （2026-10-30 改根，取消 /scratch：命令首屏即项目根；scratch 仍建为
+        #     临时文件去处）。docker 容器内写（/tmp、容器层路径）不触达宿主，只
+        #     通过 /workspace 卷访问宿主工作区，故跳过写拦截（见 would_deny）。
         exec_cmd = cmd
         cwd: str | None = None
         env: dict[str, str] | None = None
         mounts: list[tuple[str, str]] | None = None
-        scratch_str = ""
         if workspace is not None and runtime in ("host", "wsl", "docker"):
             ws = Path(workspace)
             scratch = ws / "scratch"
             tmp = ws / ".tmp"
             scratch.mkdir(parents=True, exist_ok=True)
             tmp.mkdir(parents=True, exist_ok=True)
-            posix = runtime in ("wsl", "docker")
-            scratch_str = windows_to_wsl_path(scratch) if runtime == "wsl" else str(scratch)
             if runtime == "host":
-                cwd = str(scratch)
+                cwd = str(ws)
                 env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp)}
             elif runtime == "wsl":  # wsl：cwd 走 --cd（WSL 侧路径）；TMPDIR 前缀重定向
-                cwd = scratch_str
+                cwd = windows_to_wsl_path(ws)
                 wsl_tmp = windows_to_wsl_path(tmp)
                 exec_cmd = f"export TMPDIR={shlex.quote(wsl_tmp)}; {cmd}"
             else:  # docker：整卷挂载（容器内 bash/Linux 语义，路径以 /workspace 为根）
-                cwd = _DOCKER_WS_SCRATCH
+                cwd = _DOCKER_WS_MOUNT
                 mounts = [(str(ws), _DOCKER_WS_MOUNT)]
                 if str(environment_id or session_id or "").startswith("ctf-"):
                     # CTF Docker 的传统 /tmp 映射到项目 .tmp，跨命令、主控
@@ -478,28 +480,26 @@ class ExecutionGateway:
             )
         if net is not None and net not in NET_MODES and net != "bridge":
             return f"非法网络模式: {net}"
-        if workspace is not None and runtime in ("host", "wsl", "docker"):
+        if workspace is not None and runtime in ("host", "wsl"):
+            # host/wsl 直接触达宿主机文件：写逃逸工作区根 → 拒（读不拦）。
+            # docker 跳过（2026-10-30）：容器只挂载 workspace 一卷（/workspace），
+            # 容器内写 /tmp、容器层路径都不触达宿主其它文件——不存在可逃逸的
+            # 写目标；若未来加挂载卷，需重新审视此处的拦截面。
             ws = Path(workspace)
-            posix = runtime in ("wsl", "docker")
-            # docker 容器侧路径以 /workspace 为根（挂载约定，pentest-tools-container-m0）
-            scratch_str = (windows_to_wsl_path(ws / "scratch") if runtime == "wsl"
-                           else str(ws / "scratch") if runtime == "host"
-                           else _DOCKER_WS_SCRATCH)
+            posix = runtime == "wsl"
+            # 相对路径解析基准 = 工作区根（cwd，2026-10-30 由 /scratch 改根）
+            scratch_str = windows_to_wsl_path(ws) if runtime == "wsl" else str(ws)
             ws_str = (windows_to_wsl_path(ws) if runtime == "wsl"
-                      else str(ws) if runtime == "host" else _DOCKER_WS_MOUNT)
+                      else str(ws))
             escapes = pathguard.workspace_escapes(
                 cmd, scratch=scratch_str, workspace=ws_str, posix=posix,
-                # CTF Docker 的 /tmp 映射到项目 .tmp，允许题目工具使用
-                # 传统临时路径，同时保证跨命令/同项目容器可复用。
-                allow_posix_tmp=(runtime == "docker"
-                                  and str(environment_id or "").startswith("ctf-")),
             )
             if escapes:
                 return (
                     "工作区隔离：命令试图写入工作区外（"
                     + ", ".join(escapes[:5])
-                    + "）。改用相对路径写当前工作目录（scratch，可随时清理），"
-                    "正式产物走 bb_add_artifact。"
+                    + "）。改用绝对路径写工作区根内任意目录（临时文件建议写 "
+                    "scratch/，可随时清理），正式产物走 bb_add_artifact。"
                 )
         return rateguard.check_rate(cmd)
 

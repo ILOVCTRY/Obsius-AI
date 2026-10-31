@@ -15,7 +15,9 @@ from core.llm.provider import (LLMResponse, ToolCall, Usage, LLMError,
 from core.llm.retry import (COOLDOWN_BACKOFF, HTTP_5XX_ATTEMPTS,
                             HTTP_5XX_BACKOFF, HTTP_5XX_RETRIES, HTTP_5XX_STATUS,
                             RATE_LIMIT_ATTEMPTS, RATE_LIMIT_BACKOFF,
-                            RATE_LIMIT_RETRIES, is_channel_verification_error,
+                            RATE_LIMIT_RETRIES, STREAM_IDLE_TIMEOUT,
+                            cancellable_stream, stream_idle_error,
+                            is_channel_verification_error,
                             is_model_cooldown_error, retry_note,
                             sleep_cancellable)
 from core.llm.sdk_engine import RawFallback, build_openai_transports
@@ -28,14 +30,14 @@ log = logging.getLogger(__name__)
 # Cloudflare 专有暂态状态：520=边缘代理从源站拿到未知/无效响应，524=已连上源站
 # 但源站在边缘超时窗口内没返回。与标准 5xx 一并纳入统一重试预算（2026-10-07
 # 拉齐：原 520/524 各自 5 次专用预算，现并入标准口径，见下方 OPENAI_5XX_RETRYABLE）。
-# 2026-10-08 与 Anthropic 路径拉齐：连接类共 11 次尝试（首次 + 10 次重试），
-# 退避 2/4/8/16/30s 封顶（原 5 次尝试）。
-OPENAI_CONNECTION_ATTEMPTS = 11
+# 2026-10-08 与 Anthropic 路径拉齐连接类预算；2026-10-30 用户定稿：从 11 次降到
+# 3 次尝试（首次 + 2 次重试）——3 次仍失败交给 FallbackProvider 换下一家。
+OPENAI_CONNECTION_ATTEMPTS = 3
 OPENAI_CONNECTION_BACKOFF = (2.0, 4.0, 8.0, 16.0, 30.0)
-# 上游暂态状态（标准 5xx 500/502/503/504 + Cloudflare 520/524）：共 11 次尝试
-# （首次 + 10 次重试），退避封顶 30s——与 Anthropic 路径共享 HTTP_5XX_* 口径。
-# 2026-10-10：429 由「刻意不重试」改为 11 次尝试（首次 + 10 次重试），30s 固定退避
-# ——与 Anthropic 路径拉齐，见 retry.RATE_LIMIT_*。
+# 上游暂态状态（标准 5xx 500/502/503/504 + Cloudflare 520/524）：共 3 次尝试
+# （首次 + 2 次重试，2026-10-30 用户定稿，原 11 次），退避封顶 30s——与
+# Anthropic 路径共享 HTTP_5XX_* 口径。429/冷却/渠道风控同 3 次预算，
+# 见 retry.RATE_LIMIT_*。
 OPENAI_5XX_RETRYABLE = tuple(sorted(HTTP_5XX_STATUS | {520, 524}))
 OPENAI_5XX_ATTEMPTS = HTTP_5XX_ATTEMPTS
 OPENAI_5XX_RETRIES = HTTP_5XX_RETRIES
@@ -126,8 +128,9 @@ class OpenAICompatProvider:
             """重试上游暂态状态（500/502/503/504/520/524 / 429 / 400 模型冷却
             / 400 渠道校验风控）或瞬时连接断开，其他错误立即返回。
 
-            四类暂态状态统一 10 次重试预算（2026-10-07 拉齐：520/524 原为 5 次
-            专用预算，现并入标准 5xx 口径；2026-10-10 429 亦并入 11 次尝试；
+            四类暂态状态统一预算（2026-10-30 用户定稿降为 3 次尝试 = 首次 +
+            2 次重试；2026-10-07 拉齐：520/524 原为 5 次
+            专用预算，现并入标准 5xx 口径；2026-10-10 429 亦并入同一预算；
             2026-10-16 渠道校验拦截并入，与冷却同口径）。返回
             ``(status, data, note)``——``note`` 是重试耗尽后的计数后缀
             （``retry_note``），非重试类错误为空串，供错误文案显式带出「试了几次」。
@@ -180,8 +183,8 @@ class OpenAICompatProvider:
                 err_text = (json.dumps(data, ensure_ascii=False)
                             if isinstance(data, dict) else "")
                 if is_channel_verification_error(status, err_text):
-                    # 与「模型冷却」同口径：11 次尝试 + 30s 固定退避（冷却
-                    # 约 3-5 分钟自行恢复，快节奏退避无意义）。
+                    # 与「模型冷却」同口径：3 次尝试 + 30s 固定退避（风控
+                    # 约 3-5 分钟自行恢复，预算耗尽即换下一家供应商）。
                     channel_used += 1
                     if channel_used >= RATE_LIMIT_ATTEMPTS:
                         return status, data, retry_note(channel_used - 1,
@@ -194,7 +197,7 @@ class OpenAICompatProvider:
                         status, str(err_obj.get("message", "")),
                         str(err_obj.get("code", ""))):
                     # 400/413「模型全账号冷却」（2026-10-10）：与 Anthropic 路径
-                    # 同口径——按暂态故障处理，11 次尝试 + 30s 固定退避。
+                    # 同口径——按暂态故障处理，3 次尝试 + 30s 固定退避。
                     cooldown_used += 1
                     if cooldown_used >= RATE_LIMIT_ATTEMPTS:
                         return status, data, retry_note(cooldown_used - 1,
@@ -271,6 +274,10 @@ class OpenAICompatProvider:
             # request_with_retries() 抛出；这里补上同一套有限重试。已经产生增量
             # 时不能重发，否则会把前半段内容重复推送给 UI。
             emitted = {"value": False}
+            # 无帧超时标记（2026-10-31）：_consume_stream 的看门狗关流后，
+            # 读阻塞抛出的 ConnectionError 与本文件既有的流中断分支同型——
+            # 用这个槽位把「是挂起不是断流」带出来，避免误入连接重试。
+            idle_hit = {"value": False}
 
             def _watch(callback):
                 def _wrapped(delta):
@@ -287,6 +294,7 @@ class OpenAICompatProvider:
                         _watch(on_thinking),
                         _watch(on_text),
                         should_cancel,
+                        idle_hit=idle_hit,
                     )
                 except RawFallback as fb:
                     # SDK 事件解析失败 / 零事件（网关 SSE 缺 event: 行、忽略
@@ -299,6 +307,7 @@ class OpenAICompatProvider:
                         _watch(on_thinking),
                         _watch(on_text),
                         should_cancel,
+                        idle_hit=idle_hit,
                     )
             except (TimeoutError, ConnectionError,
                     http.client.IncompleteRead, ssl.SSLError) as exc:
@@ -308,6 +317,12 @@ class OpenAICompatProvider:
                         close()
                     except Exception:  # noqa: BLE001
                         pass
+                # 无帧超时（2026-10-31）：上游「连接不断、数据不来」，重发同一条
+                # 请求大概率还是挂住——直接上报，不烧连接退避。查看门狗计时。
+                if idle_hit["value"]:
+                    raise stream_idle_error(
+                        STREAM_IDLE_TIMEOUT,
+                        partial=bool(emitted["value"]))
                 if emitted["value"] or stream_attempt + 1 >= OPENAI_CONNECTION_ATTEMPTS:
                     if emitted["value"]:
                         # 已吐增量后中断：半截内容已上屏，流不可重放。打 partial 标记
@@ -541,7 +556,8 @@ class OpenAICompatProvider:
                 out.append({"role": m.get("role", "user"), "content": content})
         return out
 
-    def _consume_stream(self, stream, on_thinking, on_text, should_cancel):
+    def _consume_stream(self, stream, on_thinking, on_text, should_cancel,
+                        idle_hit: dict[str, bool] | None = None):
         text = ""
         thinking = ""
         calls: dict[Any, dict[str, Any]] = {}
@@ -577,98 +593,127 @@ class OpenAICompatProvider:
             return c
 
         usage = Usage()
-        for raw in stream:
-            line = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-            line = line.strip()
-            if not line:
-                continue
-            # Responses SSE includes metadata frames such as
-            # ``event: response.created`` before each JSON data frame.
-            if line.startswith(("event:", "id:", "retry:", ":")):
-                continue
-            if not line.startswith("data:"):
-                if not text and not thinking and not calls:
-                    return self._parse(json.loads(line))
-                continue
-            value = line[5:].strip()
-            if value == "[DONE]":
-                break
-            evt = json.loads(value)
-            if should_cancel and should_cancel():
-                raise LLMError("已中断")
-            if self.format == CHAT_COMPLETIONS:
-                # 末帧 usage（stream_options.include_usage 触发；该帧 choices 通常为空）
-                if evt.get("usage"):
-                    usage = parsing.openai_usage_to_usage(
-                        evt["usage"], input_key="prompt_tokens",
-                        output_key="completion_tokens",
-                        details_key="prompt_tokens_details")
-                for choice_position, choice in enumerate(evt.get("choices", [])):
-                    choice_index = choice.get("index", choice_position)
-                    d = choice.get("delta", {})
-                    chunk = d.get("content") or ""
-                    text += chunk
-                    if chunk and on_text:
-                        on_text(chunk)
-                    rc = d.get("reasoning_content") or d.get("reasoning") or ""
-                    thinking += rc
-                    if rc and on_thinking:
-                        on_thinking(rc)
-                    for fallback_index, tc in enumerate(d.get("tool_calls", [])):
-                        f = tc.get("function", {})
-                        tc_index = tc.get("index", fallback_index)
-                        key = ("chat", choice_index, tc_index)
-                        call_id = str(tc.get("id") or "")
-                        if call_id and key in calls and calls[key].get("id") not in ("", call_id):
-                            raise LLMError("Chat Completions tool call id changed within index")
-                        c = calls.setdefault(key, {"id": call_id, "name": f.get("name", ""), "arguments": ""})
-                        if call_id:
-                            c["id"] = call_id
-                        c["name"] = c["name"] or f.get("name", "")
-                        c["arguments"] += f.get("arguments", "")
-            else:
-                typ = evt.get("type", "")
-                if typ == "response.output_text.delta":
-                    chunk = evt.get("delta", "")
-                    text += chunk
-                    if on_text:
-                        on_text(chunk)
-                elif typ == "response.reasoning_summary_text.delta":
-                    chunk = evt.get("delta", "")
-                    thinking += chunk
-                    if on_thinking:
-                        on_thinking(chunk)
-                elif typ == "response.output_item.added":
-                    item = evt.get("item") or {}
-                    if item.get("type") == "function_call":
-                        call_id = str(item.get("call_id") or "")
-                        if call_id and call_id in call_aliases:
-                            raise LLMError(f"工具调用 id 重复: {call_id}")
-                        merge_call(item)
-                elif typ == "response.function_call_arguments.delta":
-                    item_id = str(evt.get("item_id") or evt.get("call_id") or "")
-                    c = merge_call({"call_id": evt.get("call_id"), "arguments": ""}, item_id=item_id)
-                    c["arguments"] += evt.get("delta", "")
-                elif typ == "response.function_call_arguments.done":
-                    item_id = str(evt.get("item_id") or evt.get("call_id") or "")
-                    c = merge_call({"call_id": evt.get("call_id"), "arguments": evt.get("arguments")}, item_id=item_id)
-                    if evt.get("name"):
-                        c["name"] = str(evt["name"])
-                elif typ == "response.output_item.done":
-                    item = evt.get("item") or {}
-                    if item.get("type") == "function_call":
-                        merge_call(item, item_id=str(evt.get("item_id") or ""))
-                elif typ == "response.completed":
-                    response = evt.get("response") or {}
-                    usage = parsing.openai_usage_to_usage(
-                        response.get("usage") or {}, input_key="input_tokens",
-                        output_key="output_tokens",
-                        details_key="input_tokens_details")
-                    # 某些网关省略 output_item.done，只在最终 response.output
-                    # 中返回完整 function_call；这里作为最后一道元数据补全。
-                    for item in response.get("output", []) or []:
+        # 等待首个分片期间的旁路中止（2026-10-30 事故修复）：模型还没回内容时
+        # 迭代阻塞在 socket 读取上，should_cancel 永远轮不到；看门狗探到中止即
+        # close() 流，读阻塞随即抛异常 → 下面 catch-all 转「已中断」。
+        stream, _watchdog_stop = cancellable_stream(
+            stream, should_cancel, idle_timeout=STREAM_IDLE_TIMEOUT)
+        _touch = getattr(_watchdog_stop, "touch", None)
+        try:
+            for raw in stream:
+                if _touch is not None:
+                    _touch()  # 收到帧即重置无帧计时（2026-10-31 静默期修复）
+                line = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                line = line.strip()
+                if not line:
+                    continue
+                # Responses SSE includes metadata frames such as
+                # ``event: response.created`` before each JSON data frame.
+                if line.startswith(("event:", "id:", "retry:", ":")):
+                    continue
+                if not line.startswith("data:"):
+                    if not text and not thinking and not calls:
+                        return self._parse(json.loads(line))
+                    continue
+                value = line[5:].strip()
+                if value == "[DONE]":
+                    break
+                evt = json.loads(value)
+                if should_cancel and should_cancel():
+                    raise LLMError("已中断")
+                if self.format == CHAT_COMPLETIONS:
+                    # 末帧 usage（stream_options.include_usage 触发；该帧 choices 通常为空）
+                    if evt.get("usage"):
+                        usage = parsing.openai_usage_to_usage(
+                            evt["usage"], input_key="prompt_tokens",
+                            output_key="completion_tokens",
+                            details_key="prompt_tokens_details")
+                    for choice_position, choice in enumerate(evt.get("choices", [])):
+                        choice_index = choice.get("index", choice_position)
+                        d = choice.get("delta", {})
+                        chunk = d.get("content") or ""
+                        text += chunk
+                        if chunk and on_text:
+                            on_text(chunk)
+                        rc = d.get("reasoning_content") or d.get("reasoning") or ""
+                        thinking += rc
+                        if rc and on_thinking:
+                            on_thinking(rc)
+                        for fallback_index, tc in enumerate(d.get("tool_calls", [])):
+                            f = tc.get("function", {})
+                            tc_index = tc.get("index", fallback_index)
+                            key = ("chat", choice_index, tc_index)
+                            call_id = str(tc.get("id") or "")
+                            if call_id and key in calls and calls[key].get("id") not in ("", call_id):
+                                raise LLMError("Chat Completions tool call id changed within index")
+                            c = calls.setdefault(key, {"id": call_id, "name": f.get("name", ""), "arguments": ""})
+                            if call_id:
+                                c["id"] = call_id
+                            c["name"] = c["name"] or f.get("name", "")
+                            c["arguments"] += f.get("arguments", "")
+                else:
+                    typ = evt.get("type", "")
+                    if typ == "response.output_text.delta":
+                        chunk = evt.get("delta", "")
+                        text += chunk
+                        if on_text:
+                            on_text(chunk)
+                    elif typ == "response.reasoning_summary_text.delta":
+                        chunk = evt.get("delta", "")
+                        thinking += chunk
+                        if on_thinking:
+                            on_thinking(chunk)
+                    elif typ == "response.output_item.added":
+                        item = evt.get("item") or {}
                         if item.get("type") == "function_call":
+                            call_id = str(item.get("call_id") or "")
+                            if call_id and call_id in call_aliases:
+                                raise LLMError(f"工具调用 id 重复: {call_id}")
                             merge_call(item)
+                    elif typ == "response.function_call_arguments.delta":
+                        item_id = str(evt.get("item_id") or evt.get("call_id") or "")
+                        c = merge_call({"call_id": evt.get("call_id"), "arguments": ""}, item_id=item_id)
+                        c["arguments"] += evt.get("delta", "")
+                    elif typ == "response.function_call_arguments.done":
+                        item_id = str(evt.get("item_id") or evt.get("call_id") or "")
+                        c = merge_call({"call_id": evt.get("call_id"), "arguments": evt.get("arguments")}, item_id=item_id)
+                        if evt.get("name"):
+                            c["name"] = str(evt["name"])
+                    elif typ == "response.output_item.done":
+                        item = evt.get("item") or {}
+                        if item.get("type") == "function_call":
+                            merge_call(item, item_id=str(evt.get("item_id") or ""))
+                    elif typ == "response.completed":
+                        response = evt.get("response") or {}
+                        usage = parsing.openai_usage_to_usage(
+                            response.get("usage") or {}, input_key="input_tokens",
+                            output_key="output_tokens",
+                            details_key="input_tokens_details")
+                        # 某些网关省略 output_item.done，只在最终 response.output
+                        # 中返回完整 function_call；这里作为最后一道元数据补全。
+                        for item in response.get("output", []) or []:
+                            if item.get("type") == "function_call":
+                                merge_call(item)
+        except Exception as e:
+            # 看门狗在等待首个分片时被停止信号触发关流 → 读阻塞抛出的异常类型
+            # 因 SDK/网关而异；中止标志已置时统一转「已中断」，交上层既有
+            # except LLMError + self._aborted() 分支落「已按人类要求停止」。
+            if should_cancel is not None and should_cancel():
+                raise LLMError("已中断") from None
+            # 无帧超时（2026-10-31）：看门狗判定上游挂住后关流。已吐增量按
+            # partial 上报（上层走「接着续写/重发本 step」），未吐增量按连接类
+            # 上报——但**不在这里重试**，外层据 idle_hit 直接抛。
+            if _watchdog_stop is not None and getattr(
+                    _watchdog_stop, "idle_expired", lambda: False)():
+                if idle_hit is not None:
+                    idle_hit["value"] = True
+                raise stream_idle_error(
+                    STREAM_IDLE_TIMEOUT,
+                    partial=bool(text or thinking or calls)) from e
+            raise
+        finally:
+            if _watchdog_stop is not None:
+                _watchdog_stop.set()
         # 推理回声清理（2026-10-09 事故）：中转把同一段推理同时经 output_text 与
         # reasoning_summary 下发时，text 只是 thinking 的复制品——清空 text，避免
         # 下游把它当「纯文本终稿」收轮（实测 52545 字符逐字相同→轮次提前终止）。

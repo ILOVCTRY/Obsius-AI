@@ -8,12 +8,14 @@
 
 ## llm_failover.py：跨供应商兜底记录
 
-`core/llm/fallback.py` 在「某家重试 11 次仍失败」时换下一家，本模块把这条链路
+`core/llm/fallback.py` 在「某家重试 3 次仍失败」时换下一家，本模块把这条链路
 变成可查事实。三类事件（同一张表，诊断页「模型兜底」页签读它）：
 
 - `llm.provider_failed`：**每一家**失败一条（含最后一家）。payload 带
   `category`（与 `retry.classify_provider_error` 同源）/`status`/`error`/
-  `elapsed_ms`/`index`/`chain`/`next_provider`/`final`；
+  `elapsed_ms`/`index`/`chain`/`next_provider`/`final`。**连续挂起强制换家**
+  （2026-10-31）：`error` 文案带「连续 N 次挂起，判定该供应商不可用」——
+  一眼区分「上游报错」与「看门狗累计触发换家」；
 - `llm.failover`：真正换家一条（`from`→`to` + 两边 model + category）；
 - `llm.failover.exhausted`：全链耗尽（真正停止）一条（`chain`/`tried`/最后错误）。
 

@@ -1931,7 +1931,18 @@
 .wb-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border: 1px solid var(--theme-raw-69747d9905); border-radius: 999px; background: var(--theme-raw-c789243b14); color: var(--primary); font-family: var(--font-mono); font-size: 9px; font-weight: 700; letter-spacing: .06em; }
 .wb-badge.is-ghost { border-color: var(--border); background: transparent; color: var(--muted-foreground); }
 .wb-badge.is-error { border-color: var(--theme-raw-e310b6607e); background: var(--theme-raw-a62bc70460); color: var(--theme-raw-064fe55174); }
-.wb-stream { --stream-pad-top: 20px; min-height: 0; flex: 1; overflow-y: auto; padding: var(--stream-pad-top) 24px 8px; }
+/* 消息栏底部横滚条（2026-10-31 用户报「消息栏出现滑轮、明明没有很宽的东西」）：
+   根因是 CSS Overflow 规范的隐式联动——`overflow-y: auto` 会把另一轴的计算值
+   从 visible 变成 auto，于是**任何**横向溢出都会在底部拉出一条横滚条。
+   溢出来源是 prose 里的长不可断 token：sha256/URL/一长串 `chat-xxxxxxxx` 反引号
+   代码、无空格的命令行。浏览器只在空格/连字符处换行，这类 token 会直接把内容盒
+   撑出容器（父级 grid 是 minmax(0,1fr)，拦不住**内容**溢出）。
+   两道修法同时在 `overflow-wrap` 上生效：它是**继承属性**，所以只写在 `.wb-stream`
+   一处就能覆盖所有后代正文（`pre` 是 `white-space:pre` 不受影响，且自带
+   `overflow-x:auto` 自己的横滚——代码块、markdown 表格各自滚，不会被这里裁掉）。
+   `overflow-x: hidden` 只是兜底：万一还有漏网元素，宁可裁掉一点边也不让整栏
+   多出一条横滚条（横滚会让 sticky 待办卡与右对齐元信息的横向定位全部错位）。 */
+.wb-stream { --stream-pad-top: 20px; min-height: 0; flex: 1; overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere; padding: var(--stream-pad-top) 24px 8px; }
 .wb-timeline { display: grid; grid-template-columns: minmax(0, 1fr); max-width: 812px; margin: 0 auto; }
 /* 轮次失败错误卡片（2026-10-01）：分类标题 + 建议 + 可折叠技术细节 */
 
@@ -1977,6 +1988,25 @@
 .wb-todo-item.is-doing .wb-todo-glyph { color: var(--status-approval); }
 .wb-todo-item.is-doing span:last-child { color: var(--foreground); font-weight: 600; }
 .wb-todo.is-collapsed { margin-bottom: 8px; }
+/* 待办卡内的「本会话开启的子会话」（2026-10-31）：点一条即切到那条线程看全过程。
+   视觉沿用侧栏线程条（wb-thread）的圆点+等宽字体，尺寸压小一档以免盖过待办。 */
+.wb-todo-sessions { margin-top: 2px; padding: 5px 6px 7px; border-top: 1px solid var(--theme-raw-c9c199ec46); }
+.wb-todo-sessions-head { display: flex; gap: 6px; align-items: center; padding: 0 5px 3px; color: var(--muted-foreground); font-size: 9px; font-weight: 700; letter-spacing: .04em; }
+.wb-todo-sessions-count { margin-left: auto; color: var(--muted-foreground); font-family: var(--font-mono); font-size: 9px; }
+.wb-todo-session { display: flex; width: 100%; min-width: 0; gap: 6px; align-items: center; padding: 4px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; text-align: left; transition: background .14s, border-color .14s; }
+.wb-todo-session:hover { background: var(--theme-raw-9de7753430); border-color: var(--theme-raw-c3f45ad04a); }
+.wb-todo-session.is-active { border-color: var(--theme-raw-c3f45ad04a); background: var(--theme-raw-c789243b14); }
+.wb-todo-session:focus-visible { outline: 1px solid var(--primary); outline-offset: 1px; }
+.wb-todo-session-agent { flex: 0 0 auto; color: var(--primary); font-family: var(--font-mono); font-size: 9px; }
+.wb-todo-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); font-size: 11px; }
+.wb-todo-session-status { flex: 0 0 auto; font-family: var(--font-mono); font-size: 9px; font-weight: 700; }
+.wb-todo-session-status.is-running { color: var(--status-running); }
+.wb-todo-session-status.is-error { color: var(--status-error); }
+/* 删除一条子会话（释放主控的 spawn 名额）：平时隐身，悬停才浮现，误触代价大 */
+.wb-todo-session-del { display: inline-grid; flex: 0 0 auto; width: 16px; height: 16px; place-items: center; border-radius: 4px; color: var(--muted-foreground); opacity: 0; transition: opacity .14s, color .14s, background .14s; }
+.wb-todo-session:hover .wb-todo-session-del { opacity: .75; }
+.wb-todo-session-del:hover, .wb-todo-session-del:focus-visible { opacity: 1; color: var(--status-error); background: var(--theme-raw-a4dcc6a258); }
+.wb-todo-sessions-note { padding: 3px 6px 0; color: var(--muted-foreground); font-family: var(--font-mono); font-size: 9px; }
 .wb-running-experts { margin: -7px 0 14px; padding: 8px 13px 9px; border: 1px solid var(--theme-raw-c9c199ec46); border-top: 1px solid var(--border); border-radius: 0 0 8px 8px; background: oklch(var(--surface-1-lch) / .94); }
 .wb-running-experts-head { display: flex; gap: 7px; align-items: center; color: var(--muted-foreground); font-size: 10px; font-weight: 650; }
 .wb-running-experts-head .wb-dot { width: 6px; height: 6px; flex: 0 0 6px; }

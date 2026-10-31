@@ -13,9 +13,10 @@ import type { ChatAgent } from "./types"
 /** 默认智能体 = 渗透测试主控（原 chat-orchestrator，2026-10-25 改名）。 */
 export const ORCHESTRATOR = "pentest-controller"
 
-/** 控制器类智能体（与后端 CONTROLLER_IDS 同序同集合）：头像/图标按它们分档。 */
+/** 控制器类智能体（与后端 CONTROLLER_IDS 同序同集合）：头像/图标按它们分档。
+ *  dev-controller（软件开发主控）2026-10-30 归入——与后端一致，主控恒优先。 */
 export const CONTROLLER_IDS = [ORCHESTRATOR, "ctf-controller", "aggressive-controller",
-                               "artex-controller"] as const
+                               "artex-controller", "dev-controller"] as const
 
 export const isControllerAgent = (id: string) => (CONTROLLER_IDS as readonly string[]).includes(id)
 

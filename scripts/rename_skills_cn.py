@@ -27,7 +27,7 @@ SKILLS = ROOT / "packs" / "kb" / "skills"
 # 分组：01-入口分诊 / 02-方向深挖 / 03-后渗透 / 04-专项
 MAPPING: dict[str, tuple[str, str]] = {
     # ---- 01 入口分诊 ----
-    "triage":            ("总入口分诊", "01-入口分诊"),
+    "triage":            ("CTF 题目分诊入口", "01-入口分诊"),
     "file-triage":       ("附件分诊",   "01-入口分诊"),
     # ---- 02 方向深挖 ----
     "web-strike-entry":  ("外网打点入口",   "02-方向深挖"),

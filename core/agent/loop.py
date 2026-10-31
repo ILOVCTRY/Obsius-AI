@@ -26,7 +26,8 @@ from typing import Any
 
 from core.agent.retention import omitted_note, retain
 from core.agent.session_state import SessionState, state_proxy
-from core.agent.tool_registry import REGISTRY, bb_query_schema_for
+from core.agent.tool_registry import (REGISTRY, bb_query_schema_for,
+                                      run_cmd_schema_for)
 from core.agent.tools import (
     AGENT_TOOLS,
     HARD_REJECT_PREFIXES,
@@ -68,15 +69,25 @@ def _llm_tool_schemas(tools: list[dict[str, Any]],
                       track: str | None) -> list[dict[str, Any]]:
     """下发 LLM 前的工具面后处理：bb_query 的 what 面按轨裁剪
     （track-query-split，2026-10-13——渗透与逆向互相用不到的面不下发，
-    详见 tool_registry.py 的 `_BB_QUERY_TRACK_WHAT` 家族表）。其余工具原样
-    透传；track 未知/空=零裁剪原样返回（与裁剪前行为一致）。返回新 list，
-    共享的 schema dict 不被原地改。"""
+    详见 tool_registry.py 的 `_BB_QUERY_TRACK_WHAT` 家族表）；run_cmd 的
+    description 按轨渲染（run-cmd-dev-host，2026-10-30——dev 轨必须 host）。
+    其余工具原样透传；track 未知/空=零裁剪原样返回（与裁剪前行为一致）。
+    返回新 list，共享的 schema dict 不被原地改。"""
     if not tools:
         return tools
-    if "bb_query" not in {t.get("name") for t in tools}:
+    names = {t.get("name") for t in tools}
+    if "bb_query" not in names and "run_cmd" not in names:
         return tools
-    return [bb_query_schema_for(track) if t.get("name") == "bb_query" else t
-            for t in tools]
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        n = t.get("name")
+        if n == "bb_query":
+            out.append(bb_query_schema_for(track))
+        elif n == "run_cmd":
+            out.append(run_cmd_schema_for(track))
+        else:
+            out.append(t)
+    return out
 
 
 def _face_of(tools: list[dict[str, Any]] | None) -> frozenset[str]:
@@ -222,9 +233,11 @@ STRICT_PROMPT_TAIL = """
    不要凭记忆复述文件。**需要具体命令、判据、payload 时用 kb_search 检索知识库 →
    kb_open 读正文**（技能给打法纪律，知识库给细粒度细节，二者互补）；
    已知测试点名称时 route_lookup 可直接定位对应模块。
-9. 执行环境速查：cwd 已由服务端固定到本项目 scratch（host/wsl/docker 均是，docker
-   容器内对应 /workspace/scratch）——命令一律 **用相对路径，禁止手动 cd**（尤其不要拼
-   cd /mnt/...）。runtime 语义：docker=Linux 渗透工具箱（bash + nmap/sqlmap/dirsearch/
+9. 执行环境速查：cwd 已由服务端固定到本项目工作区根（host/wsl/docker 均是，
+   docker 容器内对应 /workspace；2026-10-30 由 /workspace/scratch 改根）——命令
+   **用相对工作区根的路径，禁止手动 cd**（尤其不要拼 cd /mnt/...）。临时中间
+   文件写 scratch/（可随时清理），正式产物走 bb_add_artifact。runtime 语义：
+   docker=Linux 渗透工具箱（bash + nmap/sqlmap/dirsearch/
    ffuf/python3 全套，能力清单显示 pentest-box 镜像就绪时渗透/扫描/文本命令首选）；
    host=宿主原生（Windows 上是 PowerShell，sed/awk 等 unix 语法在此不可用——仅 Windows
    目标特调）；wsl=bash + unix 工具链（docker 不可用时的兜底）；sandbox=加固沙箱
@@ -532,16 +545,18 @@ def _attachment_lines(attachments: Any,
     """附件清单行（2026-09-19 附件随发）：任务 context.attachments 与
     human_note payload.attachments 共用渲染。
 
-    **路径形态 = `/workspace/<工作区相对路径>`（2026-10-17 修）**：原先渲染裸
-    相对路径（`artifacts/attachments/<file>`），但所有消费方的基准都是
-    **scratch**——read_file/search_files 相对路径基于 scratch 解析、run_cmd
-    的 cwd 恒为 `<ws>/scratch`（host: 真实路径 / docker: /workspace/scratch
-    / wsl: /mnt/<盘>/…/scratch）→ 附件在 `<ws>/artifacts/` 下，裸相对路径
-    **谁都读不到**（实测：探针 `read_file artifacts/attachments/x.zip` 全部
-    「文件不存在」，只有一个瞎猜 `/workspace/...` 的探针读到了）。
+    **路径形态 = `/workspace/<工作区相对路径>`（2026-10-17 修；2026-10-30 基准
+    改工作区根）**：原先渲染裸相对路径（`artifacts/attachments/<file>`），但所有
+    消费方的基准都是 **scratch**——read_file/search_files 相对路径基于 scratch
+    解析、run_cmd 的 cwd 恒为 `<ws>/scratch`（host: 真实路径 / docker:
+    /workspace/scratch / wsl: /mnt/<盘>/…/scratch）→ 附件在 `<ws>/artifacts/` 下，
+    裸相对路径**谁都读不到**（实测：探针 `read_file artifacts/attachments/x.zip`
+    全部「文件不存在」，只有一个瞎猜 `/workspace/...` 的探针读到了）。基准改根后
+    （2026-10-30）附件裸相对路径 `artifacts/attachments/…` 即落在
+    `<ws>/artifacts/…`，与 `/workspace/` 形态一致。
     `/workspace/` 是系统内约定的「工作区根」：读工具 `_resolve_read_path` 会把
-    它映射回宿主工作区，docker run_cmd 里它本来就是挂载根；host/wsl 会话若用
-    run_cmd，写 `../<相对路径>`（cwd 同为 scratch，同样可达）。
+    它映射回宿主工作区，docker run_cmd 里它本来就是挂载根；host/wsl 会话的
+    run_cmd cwd 同为工作区根，同样可达。
     附件本体读放开（无 pathguard 拦截），仅写受拦。
 
     **zip 附件给解压指引（2026-10-19 修）**：多题共跑/同题重开时 LLM 用
@@ -599,7 +614,7 @@ def _attachment_lines(attachments: Any,
                     f"unpack_attachment(path=\"/workspace/{path}\")——服务端完成"
                     "清旧残留+安全解压+结构化清单，替代 run_cmd 拼 unzip（unzip -o "
                     "只覆盖同名文件，上轮分析残留会整批混进 ls 输出）；之后 read_file/"
-                    f"search_files 用相对 scratch 路径 att-{sha12}/... 读")
+                    f"search_files 用 scratch/att-{sha12}/... 读")
         else:
             lines.append(line)
             # 图片附件给看图指引（vision 通道，2026-10-19）：此前附件一律只渲染
@@ -1477,9 +1492,16 @@ class AgentSession:
         messages.append({"role": "user", "content": "\n".join(parts)})
         final_text: str | None = None
         max_steps = min(self.dispatcher.max_steps, self.config.chat_max_steps)
+        # 轮次上限（2026-10-31 修复）：伪工具推回允许少量额外轮次。旧逻辑
+        # nudge 条件带 `step < max_steps` 把**末步泄漏**掐死——模型在预算最后
+        # 一轮把工具调用写成正文时直接 giveup 落「本轮中止」，连重发的机会都
+        # 没有（与 chat 链路 2026-10-31 修复同款事故）。修复：预算已尽时推回
+        # 授予 ≤PSEUDO_TC_MAX 步额外轮次（重试+收尾的余量），**正常轮（无
+        # 泄漏）的步数上限不变**。推回本身有次数上限，封顶后必然退出。
+        round_cap = max_steps
         step = 0
         pseudo_tc_nudges = 0  # 伪工具调用推回数（2026-10-20）
-        while step < max_steps:
+        while step < round_cap:
             if self._abort_req.is_set():
                 self._abort_req.clear()  # 无任务：只清标志，不走 _abort_current_task
                 return None  # drain 已消费，回复丢弃（abort 语义：本轮作废）
@@ -1512,13 +1534,17 @@ class AgentSession:
                 self.bb.append_event(
                     self.project_id, "agent.chat.pseudo_toolcall",
                     {"session_id": self.session["id"], "step": step,
-                     "phase": "nudge" if (pseudo_tc_nudges < PSEUDO_TC_MAX
-                                          and step < max_steps) else "giveup",
+                     "phase": "nudge" if pseudo_tc_nudges < PSEUDO_TC_MAX
+                     else "giveup",
                      "chars": len(leak_text), "clean_chars": len(clean),
                      "nudges": pseudo_tc_nudges, "total": PSEUDO_TC_MAX},
                     session_id=self.session["id"], author=self.session["id"])
-                if not clean and pseudo_tc_nudges < PSEUDO_TC_MAX and step < max_steps:
+                if not clean and pseudo_tc_nudges < PSEUDO_TC_MAX:
                     pseudo_tc_nudges += 1
+                    if step >= max_steps:
+                        # 预算已尽才升上限（首推即升满，防多步推回在 +1 弹性里
+                        # 来回弹）；未到预算上限的推回不占额外轮次。
+                        round_cap = max_steps + PSEUDO_TC_MAX
                     messages.append({"role": "assistant",
                                      "content": "（工具调用格式错误，已丢弃）"})
                     messages.append({"role": "user", "content": PSEUDO_TC_NUDGE})

@@ -109,6 +109,59 @@ def list_threads(bb, project_id: str, agent_id: str | None = None) -> list[dict[
     return [_row(r) for r in rows]
 
 
+def list_children(bb, project_id: str, parent_thread_id: str) -> list[dict[str, Any]]:
+    """该线程 spawn 出来的子线程（2026-10-31）。
+
+    **只给工作台跳转用的最小字段**：`call_expert` 每派一个专家就是一条子线程，
+    主控线程的详情页要能列出「我开过哪些会话」并点进去看全过程。整行返回会把
+    2s 轮询的线程详情接口撑大（todo/usage/config 都是主控自己的，子线程用不上），
+    故只取 id/专家/状态/标题/任务首行。
+
+    排序用 **`rowid ASC`**（真实插入序 = 派发先后）：`created_at` 只到秒，
+    `call_expert` 同轮并发派出 3 个专家时三行同秒，按 created_at/id 排会变成
+    随机序（hex id 无大小含义），与消息流里的 call_expert 次序对不上。rowid
+    是插入单调递增的，同秒也稳定。`list_threads` 按 updated_at DESC 是
+    「最近活跃」，两种用途不同，别混用。
+
+    **不走 `_row()`**：它会给缺列补 `todo/usage/error/web_search` 默认值
+    （5 个用不上的键 × 每行，2s 轮询白传）。这里只要 SELECT 出来的那几列。
+    """
+    rows = bb.conn.execute(
+        "SELECT id, agent_id, status, title, spawned_task, created_at, updated_at"
+        " FROM chat_threads WHERE project_id=? AND parent_thread_id=?"
+        " ORDER BY rowid ASC",
+        (project_id, str(parent_thread_id or ""))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_children(bb, project_id: str, parent_thread_id: str) -> int:
+    """该线程名下的子线程总数（2026-10-31：主控 spawn 上限 8 的计数口径）。
+
+    **所有状态都算**（idle/running/error）：判死的线程照样能 `ask_expert` 续跑，
+    所以它仍然占着「一个可复用名额」。上限要治的是「一直新开不回头」，
+    不是「同时跑几个」——只数 running 的话，一个跑完一条又来一条照样能开出
+    几十条（babystar 实测 18 条）。
+    """
+    row = bb.conn.execute(
+        "SELECT COUNT(*) FROM chat_threads WHERE project_id=? AND parent_thread_id=?",
+        (project_id, str(parent_thread_id or ""))).fetchone()
+    return int(row[0] or 0)
+
+
+def count_running_children(bb, project_id: str, parent_thread_id: str) -> int:
+    """该线程名下**正在跑**的子线程数（ctf-pool-pulse，2026-10-31）。
+
+    与 `count_children`（全量，管名额上限）不同：这里数 running 是为了回答
+    「线程池现在有几条在干活」——CTF 主控的池纪律（分诊决后保持 5 条、可
+    同方向竞速）看的是这个数。
+    """
+    row = bb.conn.execute(
+        "SELECT COUNT(*) FROM chat_threads WHERE project_id=? AND parent_thread_id=?"
+        " AND status='running'",
+        (project_id, str(parent_thread_id or ""))).fetchone()
+    return int(row[0] or 0)
+
+
 def update_thread(bb, thread_id: str, *, title: str | None = None,
                   status: str | None = None,
                   todo: list[dict] | None = None,

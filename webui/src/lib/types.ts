@@ -2556,6 +2556,29 @@ export interface ChatThread {
    * 所以只在这条列表响应里出现，单独 `GET /chat/threads/{id}` 不带。
    */
   pending_flags?: number
+  /**
+   * 本线程 spawn 出来的子会话（2026-10-31）。
+   *
+   * 由 `GET /api/chat/threads/{tid}` 挂上（`store.list_children`，按派发先后
+   * 排序）；**无子线程/无手足时不带这个键**（不是空数组）。看**子线程**时后端
+   * 改列父线程的子线程（同一批手足，子代理不允许再 spawn），并把所属父线程
+   * 放进 `children_parent_id`。工作台的待办卡片用它列出「这个主控开过哪些
+   * 会话」，点一条即切到那条线程看全过程。
+   */
+  children?: ChatThreadChild[]
+  /** `children` 这批属于哪个线程（= 主控线程 id；看子线程时用于高亮当前行） */
+  children_parent_id?: string
+  created_at: string
+  updated_at: string
+}
+
+/** 子会话行（跳转用最小字段，不是完整 ChatThread）。 */
+export interface ChatThreadChild {
+  id: string
+  agent_id: string
+  status: "idle" | "running" | "error"
+  title: string
+  spawned_task?: string
   created_at: string
   updated_at: string
 }

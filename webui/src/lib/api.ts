@@ -317,6 +317,11 @@ export const api = {
     http<SamplePackageLinkResponse>(`/api/projects/${pid}/sample-packages/link`, {
       method: "POST", body: JSON.stringify({ directory }),
     }),
+  /** 当前生效执行工作区（2026-10-30）：打开项目即拉，按钮显示绝对路径。
+   *  workspace=显式设置目录（未设置 null）；exec_workspace=实际生效根。 */
+  workspacePath: (pid: string) =>
+    http<{ workspace: string | null; exec_workspace: string }>(
+      `/api/projects/${pid}/workspace/path`),
   /** 设置项目执行工作区目录（2026-10-30，对话框「工作区」按钮）：不复制不扫描，
    *  立即对运行中会话生效（下一个工具调用即换目录）。directory=null 清除恢复默认。 */
   setWorkspaceDir: (pid: string, directory: string | null) =>

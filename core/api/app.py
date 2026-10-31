@@ -2725,7 +2725,8 @@ def create_app(
           `chat_running` 还没摘除该 tid），而且会与自身 finally 死锁。
         """
         kind = str(ev.get("kind") or "")
-        if kind not in ("chat.expert.background_done", "chat.background_unread"):
+        if kind not in ("chat.expert.background_done", "chat.background_unread",
+                        "chat.expert.event"):
             return
         payload = ev.get("payload") or {}
         tid = str(payload.get("thread_id") or "")
@@ -2805,6 +2806,24 @@ def create_app(
                 controller_hint=_bg_wake_hint(proj, tid))
             dedupe = {"thread_id": tid, "tool_use_id": cid,
                       "expert": str(payload.get("expert") or "")}
+        elif kind == "chat.expert.event":
+            # 触发点 3（ctf-progress-wake，2026-10-31）：子线程**还在跑**、但
+            # 有进展（deliver / bb_add_finding）。去重键是 payload 里的
+            # tool_use_id——deliver 传的是「call_expert id + 交付序号」，每次
+            # 新交付都是新键；finding 传的是子线程那次 bb_add_finding 的调用 id。
+            cid = str(payload.get("tool_use_id") or "")
+            if not cid:
+                return "skip:empty"
+            if bg.already_woken(proj.bb, pid, cid):
+                return "skip:duplicate"
+            text = bg.progress_text(
+                kind=str(payload.get("kind") or "deliver"),
+                head=str(payload.get("head") or ""),
+                expert=str(payload.get("expert") or ""),
+                child_tid=str(payload.get("sub_thread_id") or ""),
+                controller_hint=_bg_wake_hint(proj, tid))
+            dedupe = {"thread_id": tid, "tool_use_id": cid,
+                      "kind": str(payload.get("kind") or "")}
         else:
             pending = payload.get("pending") or []
             if not pending:
@@ -2832,7 +2851,9 @@ def create_app(
         # 事件）——主控凭空多跑一轮 LLM。逐条记 id 让两侧的 `already_woken`
         # 互相看得见。
         try:
-            if kind == "chat.expert.background_done":
+            if kind in ("chat.expert.background_done", "chat.expert.event"):
+                # 触发点 1/3：单条去重键一次记完（progress 的键已含交付序号，
+                # 每次新交付各自记账、各自可唤醒）。
                 proj.bb.append_event(pid, bg.WAKE_EVENT, dedupe,
                                      session_id=None, author="expert-bg-wake")
             else:
@@ -2878,11 +2899,14 @@ def create_app(
             return ""
         aid = str(row.get("agent_id") or "")
         if aid == CTF_CONTROLLER_ID:
-            return ("接下来按 CTF 纪律走：拿到 flag → `ctf_submit_flag` 登记；"
+            return ("接下来按 CTF 池纪律走：分诊未决时保持 1 条线程、分诊决后"
+                    "保持 5 条（池子有空位可派同一方向的第二条线程竞速「抽卡」，"
+                    "先拿到 flag 算数）；拿到 flag → `ctf_submit_flag` 登记；"
                     "方向证伪 → `close_intent(outcome=\"dead_end\")` 并 "
-                    "`ctf_dispatch` 提新方向（**不要直接 call_expert**，不在准派"
-                    "计划内会被拒）；方向都做完、答案已登记 → `ctf_conclude` "
-                    "收尾；这题确实打不动 → `ctf_abandon`。")
+                    "`ctf_dispatch` 提新方向（计划外方向可直接 call_expert，代码"
+                    "会补登记，只拦已判死/已解出/被占用的）；某条线程有新进展 → "
+                    "决定是否 `ctf_notify` 同步给相关线程；方向都做完、答案已登记"
+                    " → `ctf_conclude` 收尾；这题确实打不动 → `ctf_abandon`。")
         if aid == ARTEX_CONTROLLER_ID:
             return ("接下来用 artex_plan / artex_hint 把结论并进规划，或 "
                     "artex_goal(action=\"prove\") 标记已达成目标。")
@@ -6093,6 +6117,19 @@ def create_app(
         )[0]
         return {"job_id": job_id, "directory": directory}
 
+    @app.get("/api/projects/{pid}/workspace/path")
+    def get_workspace_path(pid: str):
+        """当前生效的执行工作区（2026-10-30）：前端打开项目即显示绝对路径。
+
+        与 set_workspace_path 的响应同构：`workspace`=「工作区」按钮显式设置的
+        目录（未设置 null），`exec_workspace`=**实际生效**的执行工作区根
+        （`_exec_workspace` 三级回退：meta.workspace → 关联目录包 → 项目目录）。
+        读操作，不落事件。
+        """
+        proj = _project(pid)
+        return {"workspace": (str(proj.meta.get("workspace") or "").strip() or None),
+                "exec_workspace": str(_exec_workspace(proj).resolve())}
+
     @app.post("/api/projects/{pid}/workspace/path")
     def set_workspace_path(pid: str, body: WorkspacePathIn):
         """设置项目执行工作区目录（2026-10-30，项目开发轨配套，全轨可用）。
@@ -6812,18 +6849,28 @@ def create_app(
 
     def _open_scope_roots(proj: Project) -> list[Path]:
         roots = [Path(proj.path)]
+        # 执行工作区（2026-10-30 绝对路径化）：选了外部目录/关联分析包时，
+        # 文件卡与 /files/open 都要能触达它——否则工作区按钮显示对、点开却 422。
+        try:
+            roots.append(_exec_workspace(proj))
+        except Exception:  # noqa: BLE001 —— 工作区解析失败不拖垮文件打开
+            log.exception("解析执行工作区失败 project=%s", proj.id)
         for extra in (app.state.packs_root, app.state.tools_root):
             if extra:  # tools_root 可为 None（测试机不做工具探测）
                 roots.append(Path(extra))
         return [r.resolve() for r in roots]
 
     def _open_scope_path(proj: Project, raw: str) -> Path:
-        """scope 内相对/绝对路径 → resolve；越出全部 scope 根 422（防穿越）。"""
+        """scope 内相对/绝对路径 → resolve；越出全部 scope 根 422（防穿越）。
+
+        相对路径基准 = 执行工作区根（2026-10-30，与 run_cmd cwd 一致）；文件卡
+        已全绝对化，相对形态仅兼容旧回执。"""
         rel = str(raw or "").replace("\\", "/").strip()
         if not rel or "\x00" in rel:
             raise HTTPException(422, "文件路径非法")
         p = Path(rel)
-        target = p.resolve() if p.is_absolute() else (Path(proj.path).resolve() / p).resolve()
+        target = p.resolve() if p.is_absolute() else (
+            _exec_workspace(proj).resolve() / p).resolve()
         if not any(target.is_relative_to(root) for root in _open_scope_roots(proj)):
             raise HTTPException(422, f"路径越界（仅限项目工作区/packs/tools）: {raw}")
         return target
@@ -11444,9 +11491,14 @@ def create_app(
         rows = ([{"id": ORCHESTRATOR_ID, "kind": "orchestrator"}]
                 if expert_exists(app.state.packs_root, ORCHESTRATOR_ID, proj.track)
                 else [])
-        for eid in list_experts(app.state.packs_root, proj.track):
-            if eid in {"_generalist", ORCHESTRATOR_ID}:
-                continue
+        experts = [eid for eid in list_experts(app.state.packs_root, proj.track)
+                   if eid not in {"_generalist", ORCHESTRATOR_ID}]
+        # 主控排最上（controller-first，2026-10-30）：控制器类智能体（软件开发主控 /
+        # 渗透 / CTF / 激进 / ARTEX）是顶层对话入口，恒排在子专家前面——智能体选择器
+        # 里主控最显眼，打开项目默认也落在主控上（前端 pickAgent 与后端同序）。
+        from core.chat.runtime import CONTROLLER_IDS
+        experts.sort(key=lambda eid: 0 if eid in CONTROLLER_IDS else 1)
+        for eid in experts:
             rows.append({"id": eid, "kind": "expert"})
         out = []
         for r in rows:
@@ -11962,10 +12014,34 @@ def create_app(
         thread = chat_store.get_thread(proj.bb, tid)
         if thread is None:
             raise HTTPException(404, f"线程不存在: {tid}")
+        # 本主控开启过的会话线程（2026-10-31）：待办卡片据此列「我派出去的手脚」
+        # 并支持点击跳转。
+        #
+        # **看子线程时也列同一家人**：子代理不允许再 spawn（深度=1），所以它自己
+        # 没有子线程；若只查 `parent=tid`，点进任意子线程后这张卡就空了——用户
+        # 在子线程里看不出「主控还开了哪些会话」，也无法在兄弟线程间跳转。
+        # 故：自己没子线程且有父线程时，改查父线程的子线程（= 同一批手足）。
+        # `children_parent_id` 让前端知道这批属于谁（当前行可高亮）。
+        # 键只在**确实有兄弟/子线程**时才带（不制造空数组噪声）。
+        try:
+            children = chat_store.list_children(
+                proj.bb, str(thread["project_id"]), tid)
+            scope = tid
+            if not children and str(thread.get("parent_thread_id") or "").strip():
+                scope = str(thread["parent_thread_id"]).strip()
+                children = chat_store.list_children(
+                    proj.bb, str(thread["project_id"]), scope)
+            if children:
+                thread["children"] = children
+                thread["children_parent_id"] = scope
+        except Exception:  # noqa: BLE001 —— 附加信息，失败不影响线程详情本身
+            log.exception("线程子会话清单读取失败 tid=%s", tid)
         return {"thread": thread,
                 # work_dir：会话流文件卡把工具参数里的绝对路径落回工作区相对路径
-                # （后端 /files/open 收相对 scope 根的路径，2026-10-03）
-                "work_dir": str(Path(proj.path).resolve()),
+                # （后端 /files/open 收相对 scope 根的路径，2026-10-03；
+                #  2026-10-30 改为**执行工作区根**——否则「工作区」选了外部目录后
+                #  2s 轮询会把按钮显示打回项目根，绝对路径显示不住）
+                "work_dir": str(_exec_workspace(proj).resolve()),
                 "messages": chat_store.list_messages(proj.bb, tid, after_id=after_id)}
 
     @app.delete("/api/chat/threads/{tid}", status_code=204)
@@ -12032,6 +12108,24 @@ def create_app(
             # `post` 返回 False = 箱刚被释放（轮次恰好在这一瞬收尾）。此时不能
             # 当成插话（没人会读了），也不能丢消息——直接往下走正常起轮。
             if chat_inbox.post(tid, note):
+                # 插话也落库为一条 user 消息（2026-10-31 修复）：此前只投箱不
+                # 落库，前端消息流看不到插话（只有 composer 上方一行小字提示）。
+                # 落库后消息流/刷新/跨轮都可见，主控下一轮从历史读到它当人类
+                # 指令响应。当前轮仍走通知箱及时读到，两者不重复——本轮上下文
+                # 只含 notice 注入，历史要到下一轮 `_load_history` 才装载。
+                hit_text = text
+                if att_refs:
+                    try:
+                        from core.agent.loop import _attachment_lines
+                        _al = _attachment_lines(att_refs)
+                        if _al:
+                            hit_text = f"{hit_text}\n\n附件：\n" + "\n".join(_al)
+                    except Exception:  # noqa: BLE001 —— 附件渲染失败退回纯文本
+                        log.exception("插话附件渲染失败 thread=%s", tid)
+                try:
+                    chat_store.append_message(proj.bb, tid, "user", hit_text)
+                except Exception:  # noqa: BLE001 —— 落库失败不阻断插话投递
+                    log.exception("插话 user 消息落库失败 thread=%s", tid)
                 proj.bb.append_event(
                     pid, "chat.hit",
                     {"thread_id": tid, "text": text[:1500],

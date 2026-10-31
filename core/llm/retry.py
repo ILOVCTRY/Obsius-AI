@@ -1,25 +1,27 @@
 """LLM 传输层共享重试策略常量与可中断退避。"""
 
+import os
+import threading
 import time
+from typing import Any
 
 from core.llm.provider import ContextOverflowError, LLMError
 
 # 仅把已知的上游暂态状态纳入标准 5xx 重试；鉴权/参数类 5xx 不盲目重放。
 HTTP_5XX_STATUS = frozenset({500, 502, 503, 504})
-# 标准 5xx：共 11 次尝试（首次 + 10 次重试），退避封顶 30s——Anthropic/OpenAI
-# 两条路径统一口径（此前 Anthropic 侧为 30×已用次数的线性退避，10 次累计近 27 分钟）。
-# 2026-10-07 由「10 次尝试/9 次重试」提到 10 次重试；OpenAI 侧 Cloudflare 520/524
-# 一并并入该预算（原各自 5 次专用预算，见 openai_compat.OPENAI_5XX_RETRYABLE）。
-HTTP_5XX_RETRIES = 10
+# 标准 5xx：共 3 次尝试（首次 + 2 次重试），退避封顶 30s——Anthropic/OpenAI
+# 两条路径统一口径。2026-10-30 用户定稿：供应商级预算从 11 次降到 3 次，
+# 3 次仍失败就交给 FallbackProvider 换下一家，直到全链耗尽才停止。
+HTTP_5XX_RETRIES = 2
 HTTP_5XX_ATTEMPTS = HTTP_5XX_RETRIES + 1
 HTTP_5XX_BACKOFF = (2.0, 4.0, 8.0, 16.0, 30.0)
 
-# 429（配额/限流）：共 11 次尝试（首次 + 10 次重试），与标准 5xx 同预算。
-# 2026-10-10 由「共 2 次尝试」提到 11 次（两条 compat 路径统一口径；OpenAI 侧
-# 此前刻意不重试，现一并纳入）。退避另用 RATE_LIMIT_BACKOFF=30s 固定间隔——
-# 实测 ark 网关对大 max_tokens 请求有分钟级坏窗口，配额型 429 通常不会在几秒内
-# 恢复，故不做快节奏指数退避。
-RATE_LIMIT_RETRIES = 10
+# 429（配额/限流）：共 3 次尝试（首次 + 2 次重试），与标准 5xx 同预算。
+# 2026-10-30 用户定稿：与 5xx 一起从 11 次降到 3 次（原 429 单家最坏
+# 11×30s≈5 分钟，改 3 次后单家最坏 ≈1 分钟，切家更快）。退避另用
+# RATE_LIMIT_BACKOFF=30s 固定间隔——实测 ark 网关对大 max_tokens 请求有
+# 分钟级坏窗口，配额型 429 通常不会在几秒内恢复，故不做快节奏指数退避。
+RATE_LIMIT_RETRIES = 2
 RATE_LIMIT_ATTEMPTS = RATE_LIMIT_RETRIES + 1
 RATE_LIMIT_BACKOFF = 30.0
 
@@ -27,8 +29,8 @@ RATE_LIMIT_BACKOFF = 30.0
 # 故障**塞进 HTTP 400（实测文案：`model is unavailable on every account
 # (per-model cooldown), try another model`）。这类错误此前落 `can_retry=False`
 # 直接抛，还被 chat 层 `_classify_error` 判成 bad_request「历史消息结构问题」——
-# 方向完全跑偏。现按特征文案单独识别，走与 429 相同的 11 次尝试 + 30s 固定退避预算。
-# 已知局限：per-model cooldown 常为分钟级到小时级，30s×10 仍可能全落同一冷却窗内
+# 方向完全跑偏。现按特征文案单独识别，走与 429 相同的 3 次尝试 + 30s 固定退避预算。
+# 已知局限：per-model cooldown 常为分钟级到小时级，3 次仍可能全落同一冷却窗内
 # （与 2026-09-28 ark 坏窗口同构）；故同时把错误分类改指向「换模型/换供应商」，
 # 真正的跨模型 fallback 另议（见 docs/plans/）。
 _COOLDOWN_HINTS = ("per-model cooldown", "on every account",
@@ -60,9 +62,9 @@ def is_model_cooldown_error(status: int, message: str, code: str = "") -> bool:
 #    的 UA 会被网关以 401 API_KEY_REQUIRED 形式挡在渠检之前。
 # 这类错误此前落 chat 层 bad_request「历史消息结构问题」文案，方向跑偏
 # （新线程首条消息也照挂），且一次就抛不做冷却等待。现按特征单独识别，
-# 走与冷却同口径的 11 次尝试 + 30s 固定退避（总窗 5 分钟，覆盖实测
-# 3-5 分钟恢复期）。已知局限：与 per-model cooldown 同构，若网关风控
-# 超过 5 分钟仍会耗尽——此时文案指向「稍后重试/换供应商」。
+# 走与冷却同口径的 3 次尝试 + 30s 固定退避（单家总窗 ≈1 分钟，3 次仍失败
+# 交给 FallbackProvider 换下一家）。已知局限：与 per-model cooldown 同构，
+# 若网关风控超过恢复期仍会耗尽——此时文案指向「稍后重试/换供应商」。
 _CHANNEL_VERIFY_HINTS = ("conversation id missing", "channel verification",
                          "渠道校验", "请求被拦截", "请求已被拦截", "官方客户端",
                          "通路验证", "通路驗證", "通路校驗", "official client")
@@ -92,8 +94,8 @@ def is_retryable_http_5xx(status: int) -> bool:
 
 # ---------- 跨供应商兜底：错误分类（provider-failover，2026-10-21） ----------
 #
-# 传输层的 11 次重试只解决「同一家供应商的抖动」。当它是**真的不能用了**
-# （额度耗尽 / key 失效 / 渠道风控超过 5 分钟窗口 / 模型全池冷却），再试同一家
+# 传输层的 3 次重试只解决「同一家供应商的抖动」。当它是**真的不能用了**
+# （额度耗尽 / key 失效 / 渠道风控超过恢复窗口 / 模型全池冷却），再试同一家
 # 只是把用户钉在等待里——此时该换下一家供应商。`FallbackProvider`
 # （core/llm/fallback.py）用下面两个函数决定「换」还是「原样抛给上层」。
 #
@@ -257,12 +259,22 @@ def should_failover(e: BaseException) -> bool:
 # 一直转圈时点停止，最多 0.2s 就断），同时不至于空转烧 CPU。
 CANCEL_POLL_SLICE = 0.2
 
+# 流式「无帧超时」（2026-10-31 静默期事故修复）：SSE 建连后超过这个秒数
+# 收不到任何一行帧，就判定上游挂住、主动关流抛错，交上层既有 partial /
+# 连接重试自愈链处理。取值 120s 的依据：正常流式几乎不会 30s 不出 token，
+# 而 CTF 长思考链路实测单帧间隔峰值 60-90s，取 4 倍余量避免误杀；同时远小于
+# httpx 的 600s 硬读超时——事故实测一次挂 12 分钟，期间前端零事件。
+# 环境变量可覆盖（排查/临时放宽用）：CYBERSTRIKE_LLM_STREAM_IDLE_TIMEOUT。
+STREAM_IDLE_TIMEOUT = float(
+    os.environ.get("CYBERSTRIKE_LLM_STREAM_IDLE_TIMEOUT", "120") or 120)
+
+
 def sleep_cancellable(seconds: float, should_cancel=None) -> None:
     """退避等待，期间轮询 ``should_cancel``；命中立即抛 ``LLMError("已中断")``。
 
     2026-10-20 事故（用户实测「重试中点停止不会立刻停」）：此前所有退避都是
     ``time.sleep`` 裸睡——429 / 模型冷却 / 渠道校验固定 30s，5xx 封顶 30s，
-    每类各 10 次重试，最坏 **5 分钟**内点「停止」毫无反应。更糟的是
+    每类各 10 次重试（2026-10-30 已降为 2 次），最坏 **5 分钟**内点「停止」毫无反应。更糟的是
     ``should_cancel`` 原先只在**流式读取数据帧**时轮询
     （``openai_compat._consume_stream``）——重试期间上游回的是 429/5xx，
     压根没有流，回调一次都不会被调到。于是停止信号被彻底吞掉。
@@ -284,3 +296,70 @@ def sleep_cancellable(seconds: float, should_cancel=None) -> None:
         if left <= 0:
             return
         time.sleep(min(CANCEL_POLL_SLICE, left))
+
+
+def cancellable_stream(stream: Any, should_cancel=None,
+                       interval: float = CANCEL_POLL_SLICE,
+                       idle_timeout: float = 0.0):
+    """把阻塞式流式迭代包成可中断，返回 ``(stream, stop)``。
+
+    2026-10-30 事故（用户实测「模型还没回首个分片时点停止，卡很久才停」）：
+    ``should_cancel`` 此前只在**收到一个数据帧之后**轮询（``openai_compat`` /
+    ``anthropic_compat`` 的 ``_consume_stream`` 逐行判）——等待首个分片期间
+    迭代阻塞在 socket 读取上，中止信号要等首个分片到达（或 600s 读超时）
+    才被看到。这里加旁路看门狗：阻塞期间每 ``interval`` 秒探一次中止标志，
+    命中即 ``close()`` 底层流——读阻塞随即抛异常，由消费方在
+    「中止标志已置」语境下转成 ``LLMError("已中断")``（见两处
+    ``_consume_stream`` 的 catch-all）。
+
+    语义与 ``sleep_cancellable`` 一致：``should_cancel`` 为 None 时退化为
+    原样流（单测/离线调用不受影响）；看门狗线程 daemon，迭代结束必须调
+    ``stop()`` 停掉（即使漏调也不阻塞进程退出）。看门狗自身异常绝不影响主流程。
+
+    **流式无帧超时（2026-10-31 静默期事故修复）**：``idle_timeout > 0`` 时，
+    看门狗同时记录「最后一次收到帧的时刻」，超过 ``idle_timeout`` 秒没有新帧
+    就主动 ``close()`` 流。背景：上游网关会「连接不断、数据不来」地挂住——
+    实测 Nexora-deepseek 一次挂 12 分钟，直到 httpx 600s 读超时才结束，期间
+    前端零事件、用户以为死机。调用方每收到一行帧都要调 ``touch()`` 重置计时。
+    """
+    if should_cancel is None and idle_timeout <= 0:
+        return stream, None
+    stop = threading.Event()
+    last_frame = [time.monotonic()]
+
+    def _watch() -> None:
+        while not stop.wait(interval):
+            try:
+                if should_cancel is not None and should_cancel():
+                    close = getattr(stream, "close", None)
+                    if close is not None:
+                        close()
+                    return
+                if idle_timeout > 0 and time.monotonic() - last_frame[0] > idle_timeout:
+                    close = getattr(stream, "close", None)
+                    if close is not None:
+                        close()
+                    return
+            except Exception:  # noqa: BLE001 —— 看门狗故障不影响主流程
+                return
+
+    def touch() -> None:
+        last_frame[0] = time.monotonic()
+
+    def idle_expired() -> bool:
+        return idle_timeout > 0 and time.monotonic() - last_frame[0] > idle_timeout
+
+    threading.Thread(target=_watch, name="llm-stream-watchdog",
+                     daemon=True).start()
+    # 旧调用点只认 (stream, stop) 二元组并直接 stop.set()；把 touch/idle_expired
+    # 挂在 Event 实例上带回，避免改动所有调用方签名。
+    stop.touch = touch  # type: ignore[attr-defined]
+    stop.idle_expired = idle_expired  # type: ignore[attr-defined]
+    return stream, stop
+
+
+def stream_idle_error(seconds: float, partial: bool) -> LLMError:
+    """构造「无帧超时」错误。统一出口，调用方据 ``partial`` 属性分流。"""
+    return LLMError(
+        f"流式响应无数据（{seconds:.0f} 秒未收到新帧，上游疑似挂起）",
+        partial=partial)

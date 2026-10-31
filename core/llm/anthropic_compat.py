@@ -21,7 +21,9 @@ from core.llm.provider import (ContextOverflowError, LLMError, LLMResponse,
 from core.llm.retry import (COOLDOWN_BACKOFF, HTTP_5XX_ATTEMPTS,
                             HTTP_5XX_BACKOFF, HTTP_5XX_RETRIES, HTTP_5XX_STATUS,
                             RATE_LIMIT_ATTEMPTS, RATE_LIMIT_BACKOFF,
-                            RATE_LIMIT_RETRIES, is_channel_verification_error,
+                            RATE_LIMIT_RETRIES, STREAM_IDLE_TIMEOUT,
+                            cancellable_stream, stream_idle_error,
+                            is_channel_verification_error,
                             is_model_cooldown_error, retry_note,
                             sleep_cancellable)
 from core.llm.sdk_engine import RawFallback, build_anthropic_transports
@@ -50,14 +52,14 @@ StreamTransport = Callable[[str, dict[str, str], bytes], tuple[int, Any]]
 响应流 = SSE 逐行可迭代（字节行或 str 行均可，带 close 则用毕关闭）；
 HTTP 非 200 时第二元为解析后的错误 dict（与非流式 transport 对齐）。"""
 
-# 429 与标准上游 5xx 同预算：均 11 次尝试（首次 + 10 次重试），退避各自取共享常量
-# （429 用 30s 固定间隔，见 retry.RATE_LIMIT_BACKOFF）。
+# 429 与标准上游 5xx 同预算：均 3 次尝试（首次 + 2 次重试，2026-10-30 用户定稿，
+# 原 11 次），退避各自取共享常量（429 用 30s 固定间隔，见 retry.RATE_LIMIT_BACKOFF）。
 RETRYABLE_STATUS = {429, *HTTP_5XX_STATUS}
 MAX_RETRIES = RATE_LIMIT_ATTEMPTS  # 兼容旧测试/调用方：429 总尝试次数
 # 2026-09-28：backoff 3→30——实测 ark 网关对大 max_tokens 请求有分钟级坏窗口（同分钟
 # 小预算请求秒通、大预算挂起，坏窗口可持续 6 分钟+，实测 11:25-11:31 三连超时实例）。
 # 原 3/6s 间隔三次尝试全落同一窗口；30/60s 让后续尝试有机会跨入恢复窗口。
-# 2026-10-10：429 由「共 2 次尝试」提到 11 次（用户定稿），本常量保留为兼容别名，
+# 2026-10-30：429 预算由 11 次降到 3 次（用户定稿），本常量保留为兼容别名，
 # 取共享 retry.RATE_LIMIT_BACKOFF（含义由「基础间隔」变为「每次重试固定间隔」）。
 RETRY_BACKOFF = RATE_LIMIT_BACKOFF
 # 连接类故障（TCP 重置/断连/超时，如 WSAECONNRESET 10054 / TLS SSLEOFError）单独
@@ -67,10 +69,9 @@ RETRY_BACKOFF = RATE_LIMIT_BACKOFF
 # 连接重置/SSL EOF/超时统一抛成 httpx.TransportError，SDK 再包成 APIConnectionError
 # /APITimeoutError，sdk_engine._as_conn_error 转回 ConnectionError/TimeoutError
 # ——本预算分支口径不变。
-# 2026-10-08 用户定稿：连接类预算与 HTTP 5xx 拉齐——共 11 次尝试（首次 + 10 次重试），
-# 退避 5/10/20/30s 封顶。原为 4 次尝试（3 次重试），实测网关抖动/长连接重置在 4 次内
-# 未恢复即判死整轮，用户要求提到 10 次重试。
-CONN_RETRIES = 11                     # 连接类总尝试次数（10 次重试）
+# 2026-10-30 用户定稿：连接类预算与 5xx/429 统一降到 3 次尝试（首次 + 2 次重试，
+# 原 11 次）——3 次仍失败交给 FallbackProvider 换下一家。
+CONN_RETRIES = 3                      # 连接类总尝试次数（2 次重试）
 CONN_BACKOFF = (5.0, 10.0, 20.0, 30.0)  # 各次重试前退避（秒），超出长度按末值封顶
 
 class AnthropicCompatProvider:
@@ -355,6 +356,8 @@ class AnthropicCompatProvider:
                         # 包一层增量探针——若尚未吐出任何思考/文本增量（用户什么都没看到），
                         # 则安全重试（杀连接重发原请求）；已吐过增量维持不重试。
                         seen = {"emitted": False}
+                        # 无帧超时标记（2026-10-31）：见 openai_compat 同名槽位。
+                        idle_hit = {"value": False}
 
                         def _watch(cb):
                             def _inner(delta):
@@ -368,7 +371,8 @@ class AnthropicCompatProvider:
                                 return self._consume_stream(
                                     data, _watch(on_thinking) if on_thinking is not None else None,
                                     should_cancel,
-                                    _watch(on_text) if on_text is not None else None)
+                                    _watch(on_text) if on_text is not None else None,
+                                    idle_hit=idle_hit)
                             except RawFallback as fb:
                                 # SDK 事件解析失败（Ark SSE 尾部冗余）→ 用 tee 录制的
                                 # 原始字节重走自研 SSE 解析（raw_decode 容错），保住
@@ -380,9 +384,16 @@ class AnthropicCompatProvider:
                                     iter(fb.lines),
                                     _watch(on_thinking) if on_thinking is not None else None,
                                     should_cancel,
-                                    _watch(on_text) if on_text is not None else None)
+                                    _watch(on_text) if on_text is not None else None,
+                                    idle_hit=idle_hit)
                         except (TimeoutError, ConnectionError,
                                 http.client.IncompleteRead, ssl.SSLError) as e:
+                            # 无帧超时（2026-10-31）：上游挂起，重发同一条请求
+                            # 大概率仍是挂起——直接上报，不烧连接退避。
+                            if idle_hit["value"]:
+                                raise stream_idle_error(
+                                    STREAM_IDLE_TIMEOUT,
+                                    partial=bool(seen["emitted"])) from e
                             if not seen["emitted"]:
                                 # 尚无任何增量输出：可重试（重发不产生重复上屏）
                                 raise ConnectionError(f"流式传输中断（无增量，可重试）: {e}") from e
@@ -406,6 +417,7 @@ class AnthropicCompatProvider:
         on_thinking: Callable[[str], None] | None,
         should_cancel: Callable[[], bool] | None,
         on_text: Callable[[str], None] | None = None,
+        idle_hit: dict[str, bool] | None = None,
     ) -> LLMResponse:
         """消费 SSE 流：thinking_delta 逐帧回调 on_thinking；帧拼回与非流式同形的
         dict 后复用 _parse（tool_calls/usage 全兼容）。网关无视 stream 参数返回整份
@@ -413,9 +425,17 @@ class AnthropicCompatProvider:
         blocks: dict[int, dict[str, Any]] = {}  # index -> content block 累积
         stop_reason = ""
         usage: dict[str, int] = {}
+        # 等待首个分片期间的旁路中止（2026-10-30 事故修复）：模型还没回内容时
+        # 迭代阻塞在 socket 读取上，should_cancel 永远轮不到；看门狗探到中止即
+        # close() 流，读阻塞随即抛异常 → 下面 catch-all 转「已中断」。
+        stream, _watchdog_stop = cancellable_stream(
+            stream, should_cancel, idle_timeout=STREAM_IDLE_TIMEOUT)
+        _touch = getattr(_watchdog_stop, "touch", None)
         try:
             first = True
             for raw in stream:
+                if _touch is not None:
+                    _touch()  # 收到帧即重置无帧计时（2026-10-31 静默期修复）
                 line = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) \
                     else str(raw)
                 line = line.strip()
@@ -494,6 +514,23 @@ class AnthropicCompatProvider:
                 "usage": usage,
             }
             return self._parse(data)
+        except Exception as e:
+            # 看门狗在等待首个分片时被停止信号触发关流 → 读阻塞抛出的异常类型
+            # 因 SDK/网关而异；中止标志已置时统一转「已中断」，交上层既有
+            # except LLMError + self._aborted() 分支落「已按人类要求停止」。
+            if should_cancel is not None and should_cancel():
+                raise LLMError("已中断") from None
+            # 无帧超时（2026-10-31）：看门狗判定上游挂住后关流。已吐增量按
+            # partial 上报（上层走「接着续写/重发本 step」），未吐增量按连接类
+            # 上报，由外层既有连接重试分支接（不在此处重试）。
+            if _watchdog_stop is not None and getattr(
+                    _watchdog_stop, "idle_expired", lambda: False)():
+                if idle_hit is not None:
+                    idle_hit["value"] = True
+                raise stream_idle_error(
+                    STREAM_IDLE_TIMEOUT,
+                    partial=bool(blocks)) from e
+            raise
         finally:
             close = getattr(stream, "close", None)
             if close is not None:
@@ -501,6 +538,8 @@ class AnthropicCompatProvider:
                     close()
                 except Exception:  # noqa: BLE001 —— 关流失败不影响已组装结果
                     pass
+            if _watchdog_stop is not None:
+                _watchdog_stop.set()
 
     # ---------- 内部 ----------
 

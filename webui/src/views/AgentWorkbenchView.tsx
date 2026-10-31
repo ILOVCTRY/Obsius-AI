@@ -15,7 +15,8 @@ import { insertSampleRefText, readSampleDrop } from "@/lib/samples"
 import type { SampleDragRef } from "@/lib/samples"
 import { ORCHESTRATOR, isControllerAgent, pickAgent } from "@/lib/agents"
 import type {
-  AttachmentInfo, ChatAgent, ChatMcpServer, ChatMessage, ChatThread, ChatThreadError,
+  AttachmentInfo, ChatAgent, ChatMcpServer, ChatMessage, ChatThread, ChatThreadChild,
+  ChatThreadError,
   ModelInfo, Asset, ChallengeFlag,
 } from "@/lib/types"
 import type { Approval, DecideApprovalResult, ProjectDetail } from "@/lib/types"
@@ -32,7 +33,7 @@ import { SystemNote } from "@/components/chat/SystemNote"
 import { ThinkingBlock } from "@/components/chat/ThinkingBlock"
 import { useCandidateFlags } from "@/lib/useCandidateFlags"
 import { usePendingApprovals } from "@/lib/usePendingApprovals"
-import { mergeTargets, relToWorkdir, targetsFromProse, targetsFromTool, type FileTarget } from "@/lib/fileTargets"
+import { mergeTargets, targetsFromProse, targetsFromTool, type FileTarget } from "@/lib/fileTargets"
 import type { ActivityStep } from "@/lib/activity"
 import { parseTs, fmtDateTime } from "@/lib/datetime"
 import { EFFORT_GEARS, EFFORT_DEFAULT, EFFORT_HINT, EFFORT_LABEL, gearIndex,
@@ -46,6 +47,7 @@ import {
 } from "@/lib/chatWorkbenchDrafts"
 import { useNavRailSlot } from "@/lib/navRail"
 import { useEvents, type ThinkingFrame } from "@/lib/useEvents"
+import { CHIPS_CHANGED_EVENT, getChips } from "@/lib/workbenchChips"
 
 // 智能体工作台（K9，2026-09-29）：对话式挖洞入口（蛙池式）。
 // K9-UI（2026-09-29）：蛙池式结构语言 × 深色黑客风精修——左栏 agent 切换 +
@@ -63,11 +65,6 @@ import { useEvents, type ThinkingFrame } from "@/lib/useEvents"
 // 项目首屏闸门（App.bootstrap）和工作台必须用**同一套口径**，否则闸门预热的是
 // `list[0]`、工作台选的是控制器，两者对 CTF 项目不是同一个智能体 —— 闸门等于白等，
 // 用户看到「进去后没有会话线程」。见 lib/agents.ts 的文件头注释。
-const CHIPS = [
-  "对资产进行去重",
-  "对未测尽的资产继续进行测试",
-]
-
 type PanelTab = "agents" | "skills" | "mcp" | null
 type SlashState = { mode: "menu" | "skills" | "mcp" }
 /** 待发附件（粘贴/拖拽即上传；chip 三态 + 分片进度） */
@@ -127,10 +124,29 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   const [thread, setThread] = useState<ChatThread | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [loaded, setLoaded] = useState(false)
+  // 快捷建议 chips（按轨配置，2026-10-30）：设置页「快捷建议」按轨维护；
+  // 这里读当前项目轨的生效值，并监听设置页改动即时刷新。渲染在 flag 卡
+  // 下方、输入框上方（用户 2026-10-30 裁决排版：flag 卡在上、建议在下）。
+  const [chips, setChips] = useState<string[]>(() => getChips(meta?.track))
+  useEffect(() => {
+    const refresh = () => setChips(getChips(meta?.track))
+    refresh()
+    window.addEventListener(CHIPS_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(CHIPS_CHANGED_EVENT, refresh)
+  }, [meta?.track])
   // 当前线程 id 上报顶栏（2026-10-26，顶栏「会话 ID」胶囊）。
   // App 侧传的是 setActiveTid，引用恒定，不会因重渲反复触发。
   useEffect(() => { onThreadChange?.(tid) }, [tid, onThreadChange])
   const [workDir, setWorkDir] = useState<string | null>(null)
+  // 打开项目即拉当前生效执行工作区绝对路径（2026-10-30）：无线程也显示；
+  // 有线程时 chatThread 的 work_dir 与它同源（后端 _exec_workspace），一致不打架。
+  useEffect(() => {
+    let alive = true
+    api.workspacePath(pid).then((r) => {
+      if (alive) setWorkDir(r.exec_workspace || null)
+    }).catch(() => { /* 后端未通先保持 null，轮询/设置后自会补上 */ })
+    return () => { alive = false }
+  }, [pid])
   // 2026-10-30：对话框「工作区」弹层（选择外部目录为执行工作区 / 恢复默认）
   const [wsOpen, setWsOpen] = useState(false)
   const applyWorkspace = useCallback(async (dir: string | null) => {
@@ -361,7 +377,11 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     let alive = true
     api.chatAgents(pid).then((as) => {
       if (!alive) return
-      setAgents(as)
+      // 主控排最上（controller-first，2026-10-30）：后端 `_chat_agents` 已把控制器
+      // 类排前，这里再做一次稳定排序兜底（旧后端/顺序漂移时选择器里主控也最显眼）。
+      const sorted = [...as].sort((a, b) =>
+        Number(isControllerAgent(b.id)) - Number(isControllerAgent(a.id)))
+      setAgents(sorted)
       // 服务轨过滤后「默认主控」可能不在本轨列表里（2026-10-25）：initial
       // state 恒是渗透测试主控，若本轨不移它（如 CTF 项目）就必须落到真实
       // 存在的那个控制器上，否则首屏 agentId 指向不存在的智能体——发消息 422、
@@ -420,6 +440,20 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
         if (seq !== threadsSeq.current) return
         setThreads(rows)
         setThreadsLoaded(true)
+        // 首次自动选主控第一个会话（open-project-pick-first-thread，2026-10-30）：
+        // 进入项目且该智能体**从未选过线程**（selectedThreads 无记录 = 首次）且当前
+        // 没有选中线程、但存在历史会话 → 自动选中第一个，打开项目即有对话入口。
+        // 之后用户手动切线程/新建（selectedThreads 有记录）不会再触发；主控无会话
+        // 时保持空态（不擅自创建）。
+        const st = workbenchStateRef.current
+        const neverPicked = st?.pid === pid && st.selectedThreads?.[aid] === undefined
+        if (neverPicked && st?.tid === null && rows.length > 0) {
+          const base = chatWorkbenchStateForProject(st, pid, aid)
+          const nextState = selectChatWorkbenchThread(base, aid, rows[0].id)
+          publishWorkbenchState(nextState)
+          setTid(rows[0].id)
+          setInput(chatWorkbenchDraft(nextState, aid, rows[0].id))
+        }
       })
       .catch(() => {
         // **报错不清空**：宁可显示几秒前的旧列表，也比闪成「暂无线程」好。
@@ -427,7 +461,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
         if (seq !== threadsSeq.current) return
         setThreadsLoaded(true)
       })
-  }, [pid])
+  }, [pid, publishWorkbenchState])
 
   // 外部聚焦线程（goto-agents，M2）：agentId 切换会触发下面的重置 effect，故先存
   // ref、切到主控，由重置 effect 消费 ref 选中；agentId 已是主控时直接 setTid
@@ -718,34 +752,63 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   }, [events, tid, messages])
   // 传输层 524 重试进度：provider 通过 chat.retry 事件实时上报，避免长时间
   // 只显示「思考中」让人误以为请求已经卡死。
+  //
+  // **清除条件（2026-10-31 修复）**：旧实现只认「遇到更新的 user 消息」才
+  // 清——倒序扫描时把 chat.delta / chat.thinking / chat.tool / chat.usage 等
+  // 「连接已恢复」的进展事件全部跳过，导致重试成功后 UI 仍挂着「正在第 1/3 次
+  // 重试」直到本轮结束。实测：子线程 16:28:51 发 empty_response 重试，16:28:55
+  // 起已恢复 thinking/tool（连接已回复），但提示一直不清。
+  // 现在：扫描中遇到**本线程的进展事件**（流式增量 / 思考 / 工具 / 用量 /
+  // assistant 落库）即视为「连接已恢复」→ 返回 null。chat.retry 仍是本线程
+  // 最新事件时才显示「正在重试」。
   const liveRetry = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       const e = events[i]
+      const p = e.payload as { thread_id?: string; role?: string }
+      if (p?.thread_id !== tid) continue
       if (e.kind === "chat.retry") {
-        const p = e.payload as { thread_id?: string; attempt?: number; total?: number; status?: number }
-        if (p?.thread_id === tid) return p
+        const rp = e.payload as { attempt?: number; total?: number; status?: number }
+        return rp
       }
-      if (e.kind === "chat.message") {
-        const p = e.payload as { thread_id?: string; role?: string }
-        if (p?.thread_id === tid && p.role === "user") break
+      // 进展事件 = 连接已恢复：重试提示该消失（即使更早还有 chat.retry）。
+      // chat.message（非 user）也在其列：重试成功后模型返回**整块终稿**（非流式
+      // 供应商/一次性响应）时没有增量事件，只有 assistant 落库——它同样是
+      // 「连接已回复」的铁证（2026-10-31）。
+      if (e.kind === "chat.delta" || e.kind === "chat.thinking"
+          || e.kind === "chat.thinking.delta" || e.kind === "chat.tool"
+          || e.kind === "chat.usage"
+          || (e.kind === "chat.message" && p.role !== "user")) {
+        return null
       }
+      if (e.kind === "chat.message" && p.role === "user") break
     }
     return null
   }, [events, tid])
   // 跨供应商兜底（provider-failover，2026-10-21）：某家重试 11 次仍失败会自动换
   // 下一家，此时 chat.retry 的次数会从 1 重新数——**不解释一句会像回归**（用户只
   // 看到「又从头重试了」）。这里把本轮最近一次换家摆出来。
+  //
+  // 进展事件 = 连接已恢复（2026-10-31，与 liveRetry 同款修复）：倒序扫描跨过
+  // delta/thinking/tool/usage/assistant 命中更早的 llm.failover，会让提示在
+  // 换家后**已经恢复输出**时仍挂着（用户实测：连接已恢复还显示「已切到 …
+  // 继续重试」）。assistant 落库也在其列——非流式供应商/一次性响应没有增量
+  // 事件，只有整块终稿落库，它同样是「连接已回复」的铁证。
   const liveFailover = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       const e = events[i]
+      const p = e.payload as { thread_id?: string; role?: string }
+      if (p?.thread_id !== tid) continue
       if (e.kind === "llm.failover") {
-        const p = e.payload as { thread_id?: string; from?: string; to?: string; category?: string }
-        if (p?.thread_id === tid) return p
+        const fp = e.payload as { from?: string; to?: string; category?: string }
+        return fp
       }
-      if (e.kind === "chat.message") {
-        const p = e.payload as { thread_id?: string; role?: string }
-        if (p?.thread_id === tid && p.role === "user") break
+      if (e.kind === "chat.delta" || e.kind === "chat.thinking"
+          || e.kind === "chat.thinking.delta" || e.kind === "chat.tool"
+          || e.kind === "chat.usage"
+          || (e.kind === "chat.message" && p.role !== "user")) {
+        return null
       }
+      if (e.kind === "chat.message" && p.role === "user") break
     }
     return null
   }, [events, tid])
@@ -880,6 +943,17 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     setInput(chatWorkbenchDraft(nextState, agentId, nextId))
     setRefsDraft({ skills: [], mcps: [] })
   }, [tid, input, pid, agentId, publishWorkbenchState])
+
+  // 删除一条子会话（2026-10-31）：主控 spawn 名额上限 8，而左栏只列本智能体
+  // 的线程（子线程的 agent_id 是专家名，那里根本看不到）——没有这个入口，
+  // 到顶后的主控就永远开不出新线程。运行中的删不掉（后端 409，按钮也不出现）。
+  const deleteChildThread = useCallback((id: string) => {
+    if (!window.confirm("删除这条会话？它的消息记录会一并清掉（不可恢复）。")) return
+    void api.chatThreadDelete(id).then(() => {
+      if (tid === id) selectThread(thread?.children_parent_id ?? null)
+      reloadThreads(agentId)
+    }).catch((e: unknown) => setErr(errText(e)))
+  }, [tid, thread?.children_parent_id, selectThread, reloadThreads, agentId])
 
   // 附件随发（2026-10-08）：粘贴/拖拽即上传为 artifact（服务端同 sha 去重），
   // chip 三态 + 进度。2026-10-25：**不再有大小限制**——大于 32MB 自动走分片续传
@@ -1267,7 +1341,11 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
             <Hero agentName={currentAgent?.name} isOrch={isControllerAgent(agentId)} />
           ) : (
             <div className="wb-timeline">
-              {thread && thread.todo.length > 0 && <TodoCard todo={thread.todo} />}
+              {thread && (thread.todo.length > 0 || (thread.children?.length ?? 0) > 0) && (
+                <TodoCard todo={thread.todo} sessions={thread.children}
+                  activeId={tid} onOpen={selectThread}
+                  onDelete={deleteChildThread} />
+              )}
               {runningCallExperts.length > 0 && (
                 <RunningCallExperts calls={runningCallExperts} />
               )}
@@ -1296,7 +1374,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                           className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-foreground/90" />
                         {stopped && <span className="wb-badge is-ghost shrink-0">已停止</span>}
                       </div>
-                      <FileCardList targets={relTargets(mergeTargets(it.targets, it.known), workDir)}
+                      <FileCardList targets={mergeTargets(it.targets, it.known)}
                         pid={pid} />
                     </div>
                   )
@@ -1406,14 +1484,8 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
 
         {err && <div className="wb-err">{err}</div>}
 
-        {/* 底部 dock：chips + 输入大卡片 + 能力面板 */}
+        {/* 底部 dock：输入大卡片 + 能力面板 */}
         <div className="wb-dock">
-          <div className="wb-chips">
-            {CHIPS.map((c) => (
-              <button key={c} className="wb-chip" onClick={() => void send(c)}>{c}</button>
-            ))}
-          </div>
-
           {(refsDraft.skills.length > 0 || refsDraft.mcps.length > 0) && (
             <div className="wb-refs">
               {refsDraft.skills.map((s) => (
@@ -1587,6 +1659,17 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                   还有 {pendingApprovals.length - 1} 条待确认
                 </p>
               )}
+            </div>
+          )}
+
+          {/* 快捷建议 chips（按轨配置，2026-10-30）：贴在 flag/审批卡下方、
+              输入框上方——flag 卡在上、建议在下（用户 2026-10-30 裁决排版）。
+              内容来自设置页「快捷建议」（workbenchChips.ts），按项目轨区分。 */}
+          {chips.length > 0 && (
+            <div className="wb-chips">
+              {chips.map((c) => (
+                <button key={c} className="wb-chip" onClick={() => void send(c)}>{c}</button>
+              ))}
             </div>
           )}
 
@@ -2140,15 +2223,6 @@ function lastPersistedThinking(messages: ChatMessage[]): string {
   return ""
 }
 
-/** 文件卡目标归一：工具参数里的工作区绝对路径 → 相对路径（后端 /files/open 口径） */
-function relTargets(targets: FileTarget[], workDir: string | null): FileTarget[] {
-  return targets.map((t) => {
-    const rel = relToWorkdir(t.relPath, workDir)
-    return rel === t.relPath ? t
-      : { ...t, relPath: rel, name: rel.split("/").pop() ?? rel }
-  })
-}
-
 /** 思考深度滑块（v48，thinking-effort，2026-10-21）。
  *
  * 七档**等距吸附**：拖动时实时显示最近的档位名，松手才提交（`onChange`）。
@@ -2327,7 +2401,18 @@ function lastAssistantText(messages: ChatMessage[]): string {
   return ""
 }
 
-function TodoCard({ todo }: { todo: { id: string; title: string; status: string }[] }) {
+const CHILD_VISIBLE_MAX = 12
+
+function TodoCard({ todo, sessions = [], activeId, onOpen, onDelete }: {
+  todo: { id: string; title: string; status: string }[]
+  /** 本线程（或其父主控）spawn 过的子会话（`ChatThread.children`），不是 React 的 children */
+  sessions?: ChatThreadChild[]
+  /** 当前打开的线程 id（在 sessions 里时高亮，看子线程时可认位置） */
+  activeId?: string | null
+  onOpen?: (id: string) => void
+  /** 删掉一条子会话（= 释放一个 spawn 名额；运行中的不给删，后端也会 409） */
+  onDelete?: (id: string) => void
+}) {
   const [collapsed, setCollapsed] = useState(false)
   const done = todo.filter((t) => t.status === "completed").length
   const pct = todo.length ? Math.round((done / todo.length) * 100) : 0
@@ -2335,7 +2420,9 @@ function TodoCard({ todo }: { todo: { id: string; title: string; status: string 
     <div className={cn("wb-todo", collapsed && "is-collapsed")}>
       <div className="wb-todo-head">
         <CircleSlash size={11} /> 待办
-        <span className="wb-todo-count">{done}/{todo.length} 完成 · {pct}%</span>
+        {todo.length > 0 && (
+          <span className="wb-todo-count">{done}/{todo.length} 完成 · {pct}%</span>
+        )}
         <button type="button" className="wb-todo-toggle"
           aria-label={collapsed ? "展开待办清单" : "折叠待办清单"}
           aria-expanded={!collapsed}
@@ -2346,7 +2433,9 @@ function TodoCard({ todo }: { todo: { id: string; title: string; status: string 
       </div>
       {!collapsed && (
         <>
-          <div className="wb-todo-bar"><i style={{ width: `${pct}%` }} /></div>
+          {todo.length > 0 && (
+            <div className="wb-todo-bar"><i style={{ width: `${pct}%` }} /></div>
+          )}
           {todo.map((t) => (
             <div key={t.id} className={cn("wb-todo-item",
               t.status === "completed" && "is-done",
@@ -2357,6 +2446,51 @@ function TodoCard({ todo }: { todo: { id: string; title: string; status: string 
               <span>{t.title}</span>
             </div>
           ))}
+          {/* 本会话开启过的子会话（2026-10-31）：专家是主控的手脚，点一条直接
+              跳进去看全过程。只在该主控线程确实 spawn 过子线程时出现。
+              长任务可能开过几十条 → 只摊最近 12 条（按派发序），其余折叠成一行提示
+              以免 sticky 卡片吃掉整个视野。 */}
+          {sessions.length > 0 && (
+            <div className="wb-todo-sessions">
+              <div className="wb-todo-sessions-head">
+                <span>会话线程</span>
+                <span className="wb-todo-sessions-count">{sessions.length}</span>
+              </div>
+              {sessions.slice(-CHILD_VISIBLE_MAX).map((c) => (
+                <button key={c.id} type="button"
+                  className={cn("wb-todo-session", c.id === activeId && "is-active")}
+                  title={`${c.id} · ${c.title || c.spawned_task || ""}`}
+                  onClick={() => onOpen?.(c.id)}>
+                  <span className={cn("wb-dot",
+                    c.status === "running" && "is-running",
+                    c.status === "error" && "is-error")} />
+                  <span className="wb-todo-session-agent">{c.agent_id}</span>
+                  <span className="wb-todo-session-title">
+                    {c.title || c.spawned_task || "(未命名)"}
+                  </span>
+                  {c.status !== "idle" && (
+                    <span className={cn("wb-todo-session-status",
+                      c.status === "running" ? "is-running" : "is-error")}>
+                      {c.status}
+                    </span>
+                  )}
+                  {onDelete && c.status !== "running" && (
+                    <span role="button" className="wb-todo-session-del"
+                      title="删除该会话（释放一个子线程名额）"
+                      aria-label="删除该会话"
+                      onClick={(e) => { e.stopPropagation(); onDelete(c.id) }}>
+                      <X size={11} />
+                    </span>
+                  )}
+                </button>
+              ))}
+              {sessions.length > CHILD_VISIBLE_MAX && (
+                <div className="wb-todo-sessions-note">
+                  仅列最近 {CHILD_VISIBLE_MAX} 条（共 {sessions.length}）
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
     </div>

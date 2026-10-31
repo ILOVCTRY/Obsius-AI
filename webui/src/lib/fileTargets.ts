@@ -77,26 +77,6 @@ function mk(relPath: string, source: FileTarget["source"]): FileTarget | null {
   return { relPath: p, name: p.split("/").pop() ?? p, badge, icon, source }
 }
 
-/**
- * 去掉项目工作区绝对前缀，落成相对路径（后端 `/files/open` 收相对 scope 根的路径）。
- * packs/tools 下的绝对路径原样保留（后端同样接受，见 `_open_scope_path`）。
- * 绝对路径下取不到工作区根时原样返回（后端会 422，不静默错指）。
- *
- * WSL 路径 `/mnt/<盘符>/…` 先映射回 `<盘符>:/…`（宿主工作区前缀才能剥掉），
- * 否则 `/mnt/e/…` 既不是合法 Windows 绝对路径也不在工作区下，后端会拼成
- * `<盘>:\mnt\e\…` 并 422「越界」。
- */
-export function relToWorkdir(raw: string, workdir?: string | null): string {
-  let p = String(raw || "").replace(/\\/g, "/").trim()
-  if (!p) return p
-  const wsl = p.match(/^\/mnt\/([a-zA-Z])\/(.*)$/)
-  if (wsl) p = `${wsl[1].toLowerCase()}:/${wsl[2]}`
-  const wd = String(workdir || "").replace(/\\/g, "/").replace(/\/+$/, "")
-  if (wd && p.toLowerCase().startsWith(wd.toLowerCase() + "/")) return p.slice(wd.length + 1)
-  if (wd && p.toLowerCase() === wd.toLowerCase()) return ""
-  return p
-}
-
 function str(v: unknown): string {
   return typeof v === "string" ? v : ""
 }

@@ -37,9 +37,10 @@ import { McpPane } from "@/components/McpPane"
 import { cn } from "@/lib/utils"
 import {
   Bot, Cable, ChevronDown, ChevronRight, CircleGauge,
-  Gauge, GitPullRequest, Network, Radio, ShieldCheck,
+  Gauge, GitPullRequest, MessageSquareText, Network, Radio, ShieldCheck,
   Palette, Sparkles, Wrench, BellRing,
 } from "lucide-react"
+import { DEFAULT_CHIPS, getAllChips, resetChips, setChips } from "@/lib/workbenchChips"
 
 /** packs 文件写操作后通知 doctor 条刷新（30s 轮询之外的即时通道） */
 function packsChanged() {
@@ -336,7 +337,7 @@ export function SettingsView({ nav, pid }: {
     { label: "智能系统", items: [["experts", "专家池", Bot], ["matrix", "能力矩阵", CircleGauge], ["advisor", "策略顾问", Sparkles]] },
     { label: "安全控制", items: [["rules", "安全红线", ShieldCheck], ["gateway", "访问网关", Network], ["tools", "执行工具", Wrench]] },
     { label: "基础设施", items: [["llm", "模型供应商", Gauge], ["mcp", "MCP 连接", Cable], ["intel", "情报来源", Radio], ["feishu", "飞书推送", BellRing]] },
-    { label: "工作流", items: [["proposals", "变更提案", GitPullRequest], ["appearance", "外观主题", Palette]] },
+    { label: "工作流", items: [["workbench", "快捷建议", MessageSquareText], ["proposals", "变更提案", GitPullRequest], ["appearance", "外观主题", Palette]] },
   ]
   const activeLabel = navGroups.flatMap((g) => g.items).find(([key]) => key === tab)?.[1] ?? "设置"
 
@@ -364,9 +365,98 @@ export function SettingsView({ nav, pid }: {
           <TabsContent value="matrix" className="min-h-0 flex-1"><MatrixPane tax={tax} track={track} onFocusSkill={(name) => { setTab("skills"); setSkillFocus({ name, n: Date.now() }) }} /></TabsContent>
           <TabsContent value="rules" className="min-h-0 flex-1"><RulesPane track={track} focus={ruleFocus} pid={pid} /></TabsContent>
           <TabsContent value="advisor" className="min-h-0 flex-1"><AdvisorPane pid={pid} /></TabsContent>
-          <TabsContent value="llm" className="min-h-0 flex-1"><LlmPane /></TabsContent><TabsContent value="mcp" className="min-h-0 flex-1"><McpPane /></TabsContent><TabsContent value="gateway" className="min-h-0 flex-1"><GatewayPane pid={pid} /></TabsContent><TabsContent value="tools" className="min-h-0 flex-1"><AgentToolsPane /></TabsContent><TabsContent value="intel" className="min-h-0 flex-1"><IntelSourcePane /></TabsContent><TabsContent value="proposals" className="min-h-0 flex-1"><ProposalsPane onPendingChange={setPendingN} /></TabsContent><TabsContent value="appearance" className="min-h-0 flex-1"><AppearancePane /></TabsContent><TabsContent value="feishu" className="min-h-0 flex-1"><FeishuPane /></TabsContent>
+          <TabsContent value="llm" className="min-h-0 flex-1"><LlmPane /></TabsContent><TabsContent value="mcp" className="min-h-0 flex-1"><McpPane /></TabsContent><TabsContent value="gateway" className="min-h-0 flex-1"><GatewayPane pid={pid} /></TabsContent><TabsContent value="tools" className="min-h-0 flex-1"><AgentToolsPane /></TabsContent><TabsContent value="intel" className="min-h-0 flex-1"><IntelSourcePane /></TabsContent><TabsContent value="proposals" className="min-h-0 flex-1"><ProposalsPane onPendingChange={setPendingN} /></TabsContent><TabsContent value="appearance" className="min-h-0 flex-1"><AppearancePane /></TabsContent><TabsContent value="workbench" className="min-h-0 flex-1"><WorkbenchPane /></TabsContent><TabsContent value="feishu" className="min-h-0 flex-1"><FeishuPane /></TabsContent>
         </Tabs>
       </main>
+    </div>
+  )
+}
+
+// ---------- 工作台快捷建议（workbench-chips，2026-10-30）：按轨配置输入框上方的
+// 快捷建议 chips。纯前端偏好——localStorage 持久化、改动即存，不落 packs/后端。
+// 默认值见 lib/workbenchChips.ts（渗透/红队=资产建议；CTF=环境反馈与知识库迭代）；
+// 这里可逐轨覆盖，改动通过变更事件即时生效到打开的智能体工作台。 ----------
+
+function WorkbenchPane() {
+  const [tax, setTax] = useState<Taxonomy | null>(null)
+  // 生效视图（默认 + 用户覆盖的合并；localStorage 是唯一真相）
+  const [chips, setChipsState] = useState<Record<string, string[]>>(() => getAllChips())
+  const [note, setNote] = useState<string | null>(null)
+
+  useEffect(() => {
+    api.taxonomy().then(setTax).catch(() => {})
+  }, [])
+
+  // 展示轨 = 后端 taxonomy 轨 + 默认表里登记的轨（新轨没进 taxonomy 也不会凭空消失）
+  const tracks = useMemo(() => {
+    const names = (tax?.tracks ?? []).map((t) => t.name)
+    return [...new Set([...names, ...Object.keys(DEFAULT_CHIPS)])]
+  }, [tax])
+
+  // 保留原始输入（含空行）进本地 state，避免打字被「清空/裁剪」打断；
+  // 真正落盘的干净值由 setChips 在存储侧处理。
+  const update = (track: string, next: string[]) => {
+    setChipsState((cur) => ({ ...cur, [track]: next }))
+    setChips(track, next)
+    setNote(`已保存「${trackLabel(track)}」的快捷建议`)
+  }
+
+  const restore = (track: string) => {
+    resetChips(track)
+    setChipsState((cur) => ({ ...cur, [track]: DEFAULT_CHIPS[track] ?? DEFAULT_CHIPS.default }))
+    setNote(`已恢复「${trackLabel(track)}」的默认建议`)
+  }
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
+      <div className="mb-4 flex items-start gap-3 rounded border border-(--brand-border) bg-(--brand-bg) p-3">
+        <MessageSquareText size={16} className="mt-0.5 shrink-0 text-primary" />
+        <div>
+          <p className="font-medium text-foreground">工作台快捷建议</p>
+          <p className="mt-1 text-muted-foreground">
+            智能体工作台输入框上方的快捷建议行，按场景轨单独配置；点击即作为消息发送。
+            空列表 = 该轨不显示建议。改动即存（仅保存在本机浏览器）。
+          </p>
+        </div>
+      </div>
+      {note && (
+        <p className="mb-3 max-w-3xl rounded border border-(--status-ok)/40 bg-(--status-ok)/10 px-2.5 py-1.5 text-[11px] text-foreground">{note}</p>
+      )}
+      <div className="grid max-w-3xl gap-3">
+        {tracks.map((track) => {
+          const list = chips[track] ?? DEFAULT_CHIPS[track] ?? DEFAULT_CHIPS.default
+          const isDefault = JSON.stringify(list.map((s) => s.trim()).filter(Boolean))
+            === JSON.stringify(DEFAULT_CHIPS[track] ?? DEFAULT_CHIPS.default)
+          return (
+            <div key={track} className="rounded-lg border border-border bg-card p-3">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-foreground">{trackLabel(track)}</span>
+                <code className="font-mono text-[10px] text-muted-foreground">{track}</code>
+                <span className="flex-1" />
+                {!isDefault && (
+                  <button type="button" onClick={() => restore(track)}
+                    className="text-[10px] text-muted-foreground hover:text-primary">恢复默认</button>
+                )}
+              </div>
+              <div className="mt-2 space-y-1.5">
+                {list.map((c, i) => (
+                  <div key={i} className="flex items-center gap-1.5">
+                    <Input value={c}
+                      onChange={(e) => update(track, list.map((x, j) => (j === i ? e.target.value : x)))}
+                      className="text-xs" placeholder="建议文案（点击即发送）" />
+                    <Button size="sm" variant="ghost" className="h-7 shrink-0 text-[10px] text-muted-foreground"
+                      onClick={() => update(track, list.filter((_, j) => j !== i))}>删除</Button>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-2">
+                <Button size="sm" variant="outline" className="h-7 text-[10px]"
+                  onClick={() => update(track, [...list, ""])}>＋ 添加一条</Button>
+              </div>
+            </div>
+          )
+        })}
+      </div>
     </div>
   )
 }

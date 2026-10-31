@@ -37,7 +37,7 @@ from typing import Any
 _ADDR_DESC = "函数地址，hex 字符串优先（如 \"0x401000\"）；十进制整数也收"
 # 逆向只读工具的 binary 入参口径（2026-10-13）：样本须**已分析**（有 headless 缓存）。
 # 未分析时工具快速失败回 [未分析] 而非静默触发数十分钟的全量分析。
-_BINARY_DESC = "已分析样本的二进制路径：支持 /workspace/...（工作区根）、相对 scratch 路径及宿主绝对路径；由平台映射到宿主读取。未分析会回 [未分析]，本工具不自动触发分析"
+_BINARY_DESC = "已分析样本的二进制路径：支持 /workspace/...（工作区根）、相对工作区根路径及宿主绝对路径；由平台映射到宿主读取。未分析会回 [未分析]，本工具不自动触发分析"
 
 
 TOOL_GROUPS = ["执行", "文件", "黑板", "知识", "浏览器", "协作", "计划", "控制"]
@@ -145,10 +145,10 @@ def _search_files_desc(face) -> str:
                  'scratch/att-*），防多题共跑时旧题工作文件淹没命中；要跨题找就显式传 path。')
     return ('在工作区文本文件中按内容检索：纯 Python 实现、不经 shell'
             '（无命令执行面、无注入风险），计划前也允许调（等价只读侦察）。'
-            '默认搜 scratch 及其余工作区目录，只搜本项目；命中行以「相对路径:行号:内容」返回。'
+            '默认搜整个工作区（含 scratch），只搜本项目；命中行以「相对路径:行号:内容」返回。'
             '默认排除 SQLite 数据库及 -wal/-shm 伴随文件、工作区根 spill；显式指定 path 可搜索这些范围。'
             '按内容检测跳过二进制（显式 path 也不强制解码），支持带 BOM 的 Unicode 文本；'
-            '.bin 文本索引不按后缀排除。搜索落盘结果请显式指定 ../spill。'
+            '.bin 文本索引不按后缀排除。搜索落盘结果请显式指定 spill。'
             + where + grep_alt + '。' + cross)
 
 
@@ -371,9 +371,9 @@ tool(
     flags=("plan_pre", "file"),
     description=(
         '只读工作区文件：host 原生直接读，不经 WSL/PowerShell（无命令执行面、无启动开销、无引号转义问题）。'
-        'path 相对 scratch（与 run_cmd cwd 一致）；返回带行号文本，默认读 100 行、单次上限 400 行；'
+        'path 相对工作区根（与 run_cmd cwd 一致）；返回带行号文本，默认读 100 行、单次上限 400 行；'
         'offset=-N 读末尾 N 行。正数 offset 只流式读取所需范围，未读到末尾时提示下一 offset，不计算全文件总行数；'
-        '尾部读取需流式遍历文件。path 必须指向具体文件，产物用 /workspace/artifacts/文件 或 ../artifacts/文件。'
+        '尾部读取需流式遍历文件。path 必须指向具体文件，产物用 /workspace/artifacts/文件 或 artifacts/文件。'
         '大文件先用 search_files 按内容定位再按行段读，不要盲猜行号。'
     ),
     input_schema={
@@ -381,7 +381,7 @@ tool(
         'properties': {
             'path': {
                 'type': 'string',
-                'description': '相对 scratch 的路径（如 logs/run.log）；也收工作区内绝对路径',
+                'description': '相对工作区根的路径（如 logs/run.log）；也收工作区内绝对路径',
             },
             'offset': {
                 'type': 'integer',
@@ -405,7 +405,7 @@ tool(
     description=(
         '【看图】把图片直接送进你的视觉通道——**有图先看这里，不要先 OCR**。'
         '支持 PNG/JPEG/GIF/BMP/WEBP；返回一句话元信息 + 图片本体，你能真正看到像素。'
-        'path 相对 scratch（与 run_cmd cwd 一致），也收工作区绝对路径。'
+        'path 相对工作区根（与 run_cmd cwd 一致），也收工作区绝对路径。'
         '适用：题目给的是图/截图/二维码/频谱图/位平面图/拼图碎片/UI 截图，'
         '以及需要判断「这张图里写了什么/长什么样/哪里不对」的一切场合。'
         '**OCR（tesseract/zbarimg）只在下面三种情况更优**：① 要批量扫几十上百张候选'
@@ -419,7 +419,7 @@ tool(
         'properties': {
             'path': {
                 'type': 'string',
-                'description': '图片路径，相对 scratch（如 att-abc123/flag.png）；也收工作区内绝对路径',
+                'description': '图片路径，相对工作区根（如 scratch/att-abc123/flag.png）；也收工作区内绝对路径',
             },
             'max_edge': {
                 'type': 'integer',
@@ -442,11 +442,11 @@ tool(
     flags=("plan_pre", "file"),
     description=(
         '在工作区文本文件中按内容检索：纯 Python 实现、不经 shell（无命令执行面、无注入风险），计划前也允许调'
-        '（等价只读侦察）。默认搜 scratch 及其余工作区目录，只搜本项目；命中行以「相对路径:行号:内容」返回。'
-        '默认排除 SQLite 数据库（.db/.sqlite/.sqlite3）及其 -wal/-shm 伴随文件、工作区根 spill；'
-        '显式指定 path 可搜索这些范围。按内容检测跳过二进制（显式 path 也不强制解码）；'
-        '支持带 BOM 的 Unicode 文本，.bin 文本索引不按后缀排除。'
-        '适合显式指定 ../spill 在 bb_query 溢出落盘文件里定位关键词，替代 run_cmd grep。'
+        '（等价只读侦察）。默认搜整个工作区（含 scratch），只搜本项目；命中行以「相对路径:行号:内容」返回。'
+        '默认排除 SQLite 数据库及 -wal/-shm 伴随文件、工作区根 spill；显式指定 path 可搜索这些范围。'
+        '按内容检测跳过二进制（显式 path 也不强制解码），支持带 BOM 的 Unicode 文本；'
+        '.bin 文本索引不按后缀排除。搜索落盘结果请显式指定 spill。'
+        '适合在 bb_query 溢出落盘文件里定位关键词，替代 run_cmd grep。'
         '未指定 path 时不扫其它题目的附件解包副本（非本会话 unpack_attachment 解压过的 scratch/att-*），'
         '防多题共跑时旧题工作文件淹没命中；要跨题找就显式传 path。'
     ),
@@ -462,7 +462,7 @@ tool(
             },
             'path': {
                 'type': 'string',
-                'description': '检索范围目录/文件，相对 scratch（如 ../spill）；搜索工作区产物目录用 /workspace/artifacts 或 ../artifacts，不要传裸 artifacts（会指向 scratch/artifacts）；缺省=整个工作区；也收工作区内绝对路径',
+                'description': '检索范围目录/文件，相对工作区根（如 spill）；搜索工作区产物目录用 /workspace/artifacts 或 artifacts；缺省=整个工作区；也收工作区内绝对路径',
             },
             'regex': {
                 'type': 'boolean',
@@ -493,8 +493,8 @@ tool(
         '目标目录固定 `scratch/att-<sha12>/`（sha12=附件文件名前缀，回退内容 sha256 前 12 位），'
         '附件行（📎）会直接给出这个路径。path 收 /workspace/... 绝对形态、工作区内绝对路径，'
         '或只传文件名（自动到 artifacts/attachments/ 找）。'
-        '返回文件清单（相对 scratch 的路径+大小+类型），之后 read_file/search_files 直接用 '
-        '`att-<sha12>/...`；未指定 path 的默认检索已收窄到本会话解压过的附件目录（别的题的工作副本不会被扫到）。'
+        '返回文件清单（相对工作区根的路径+大小+类型），之后 read_file/search_files 直接用 '
+        '`scratch/att-<sha12>/...`；未指定 path 的默认检索已收窄到本会话解压过的附件目录（别的题的工作副本不会被扫到）。'
         'zip slip（路径穿越/绝对路径/符号链接）、加密包、超大包（条目>2000 或解压后>512MB 或单文件>128MB）会被拒；'
         'clean=false 保留目标目录旧文件做增量解压。'
     ),
@@ -1928,6 +1928,31 @@ def bb_query_schema_for(track: str | None, *, face=None, lean: bool = False) -> 
     return {"name": "bb_query", "description": desc,
             "input_schema": {"type": "object", "properties": props,
                              "required": ["what"]}}
+
+
+def run_cmd_schema_for(track: str | None) -> dict:
+    """run_cmd 的 schema 按轨渲染（run-cmd-dev-host，2026-10-30）。
+
+    dev 轨（项目开发平台自身）：工作区 = Windows 盘项目根（实测 40 万+ 文件，
+    含 .venv/node_modules/.git）。docker bind mount / wsl /mnt 跨 Windows↔Linux
+    边界 stat 慢 300 倍——实测同项目 git status：host 3.6s ✅、docker bind mount
+    >20s 被杀、wsl 1m52s。命令必须 runtime=host（Windows 本地 PowerShell/git/
+    python/node）才可用，全量 git status/find/grep -r 在跨边界下会超时。其余轨
+    保持原文案（docker=Linux 渗透工具箱首选）。返回全新 dict，不动注册表。
+    """
+    spec = REGISTRY["run_cmd"].as_schema()
+    if (track or "").strip() != "dev":
+        return spec
+    extra = (
+        '\n**dev 轨特别提示：命令一律用 runtime=host（Windows 本地 PowerShell/'
+        'git/python/node）**——本轨工作区是 Windows 盘上的项目根（40 万+ 文件），'
+        'docker/wsl 跨 Linux 边界访问它 stat 慢 300 倍（实测 git status：host 3.6s、'
+        'docker bind mount >20s 被杀、wsl 1m52s），全量 git status / find / grep -r '
+        '在 docker/wsl 下会超时。host 下 PowerShell 写法：git/node/python 原生命令'
+        '直接可用；grep 用 `git grep` 或 Select-String，find 用 Get-ChildItem '
+        '-Recurse，或写 python 脚本。确实需要 Linux 专属工具时才显式 docker。')
+    spec["description"] = spec["description"] + extra
+    return spec
 
 
 tool(

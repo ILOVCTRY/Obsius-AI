@@ -13,6 +13,14 @@
    threat_class=untrusted 走 docker/sandbox 容器，不得 host 直跑；只有自己写的、
    任务范围内的代码可按 trusted 在 host/wsl 执行。
 
+## 执行环境（run-cmd-dev-host，2026-10-30）
+
+1. **run_cmd 一律 runtime=host（Windows 本地）**：dev 轨工作区是 Windows 盘项目根
+   （40 万+ 文件），docker bind mount / wsl /mnt 跨 Linux 边界访问它 stat 慢 300 倍
+   （实测 git status：host 3.6s、docker >20s 被杀、wsl 1m52s）——全量 git status /
+   find / grep -r 在 docker/wsl 下必然超时。grep 用 `git grep`/Select-String、find 用
+   Get-ChildItem -Recurse 或 python 脚本；**确实需要 Linux 专属工具时才显式 docker**。
+
 ## 危险命令审批（网关强制，配合执行）
 
 1. **命中「[危险命令需人工审批]」必须等待批准**：批准后用 run_cmd 的 approval_id

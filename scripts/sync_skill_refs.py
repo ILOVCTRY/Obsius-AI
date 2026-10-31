@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # 旧 ASCII 名 → 新中文名（与 rename_skills_cn.py 的 MAPPING 保持一致）
 RENAME = {
-    "triage": "总入口分诊",
+    "triage": "CTF 题目分诊入口",
     "file-triage": "附件分诊",
     "web-strike-entry": "外网打点入口",
     "web-injection": "Web注入手法",

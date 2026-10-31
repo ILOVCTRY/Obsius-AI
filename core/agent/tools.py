@@ -360,10 +360,11 @@ _DOCKER_WS_MOUNT = "/workspace"          # 与 core.runtime.gateway 同约定
 
 
 def _resolve_read_path(path: str, ws: Path, scratch: Path) -> Path:
-    """读路径解析（2026-10-01 放宽）：
+    """读路径解析（2026-10-01 放宽；2026-10-30 相对基准改工作区根）：
     ① 容器 `/workspace/…`（docker 挂 <ws>→/workspace）→ 宿主 `ws/…`；
     ② WSL `/mnt/<盘符>/…` → `<盘符>:\\…`；
-    ③ 其余绝对路径原样；相对路径 → scratch。
+    ③ 其余绝对路径原样；相对路径 → 工作区根（`scratch/…` 形态即落在
+       `ws/scratch/…`，unpack 产物兼容）。
     ①② 命中真实文件即返回，否则回退原样（交给上层出「文件不存在」）。注意：
     Windows 上 `/workspace/…` 这种「有根无盘符」路径 `is_absolute()` 为 False，
     故必须先于相对判定处理。"""
@@ -381,7 +382,7 @@ def _resolve_read_path(path: str, ws: Path, scratch: Path) -> Path:
     p = Path(path)
     if p.is_absolute() or posix.startswith("/"):
         return p.resolve()
-    return (scratch / p).resolve()
+    return (ws / p).resolve()
 
 
 def _display_path(p: Path, ws: Path, scratch: Path) -> str:
@@ -599,10 +600,11 @@ def _file_sha256(p: Path) -> str | None:
 def _resolve_asset_path(rel: str, ws: Path, scratch: Path) -> Path | None:
     """``meta.path`` 的宽容解析：模型写法不统一，逐个试，取第一个真实文件。
 
-    实测出现过的形态：`scratch/att-<sha12>/pwn`（相对 **工作区根**，模型自己加的
-    前缀）、`att-<sha12>/pwn`（相对 scratch，unpack 回执给的标准形态）、
+    实测出现过的形态：`scratch/att-<sha12>/pwn`（相对**工作区根**，unpack 回执
+    现在的标准形态）、`att-<sha12>/pwn`（相对 scratch，早期回执旧形态，兼容）、
     `/workspace/artifacts/attachments/<sha12>_<name>`（容器绝对路径）。
-    `_resolve_read_path` 只覆盖后两种，故这里补「相对 ws」一支。都不是文件返回
+    `_resolve_read_path` 覆盖容器绝对路径与相对工作区根（含 scratch/ 前缀）的
+    形态，旧式「相对 scratch」的裸 `att-<sha12>/…` 由这里补。都不是文件返回
     None（不猜）。
     """
     raw = str(rel or "").replace("\\", "/").strip()
@@ -683,7 +685,8 @@ class ToolDispatcher:
                  intent_free: bool = False,
                  environment_id: str | None = None,
                  recovery: EnvironmentRecovery | None = None,
-                 supports_vision: bool = False):
+                 supports_vision: bool = False,
+                 on_deliver: Callable[[str, str, int], None] | None = None):
         self.bb = bb
         self.gateway = gateway
         self.project_id = project_id
@@ -691,6 +694,10 @@ class ToolDispatcher:
         self.environment_id = (environment_id or "").strip() or None
         # 环境恢复器必须由上层显式装配；未装配时不会尝试任何安装/构建。
         self.recovery = recovery
+        # 阶段交付回传（phase-delivery，2026-10-31）：子专家 `deliver` 时把正文
+        # 推给主控，让主控的 call_expert **提前返回**并立刻派下一批；子轮继续跑。
+        # None = 无主控（独立会话/单测），行为与引入前一致。
+        self.on_deliver = on_deliver
         self.author = author
         # CTF 题目归属（challenge-asset v38，2026-10-14）：对话轮（chat runtime）
         # 传入真实 thread id，供 declare/兜底按「一个主控线程只发一道题」取题目节点；
@@ -701,7 +708,7 @@ class ToolDispatcher:
         self.abort_event = abort_event
         self.decompiler = decompiler  # DecompilerService，缺省=未装配
         self.artifacts_dir = artifacts_dir  # 产物目录（bb_add_artifact 用），缺省=未装配
-        # 执行工作区根（2026-10-24「选择分析包 = 工作区」）：run_cmd 的 cwd/scratch/
+        # 执行工作区根（2026-10-24「选择分析包 = 工作区」）：run_cmd 的 cwd /
         # pathguard 边界与相对读路径的基准。缺省 None = 沿用 artifacts_dir 的父目录
         # （= 项目工作区，与引入前完全一致）。仅当项目当前分析包是**关联外部目录**
         # 时由上层显式给成那个目录——产物仍写 artifacts_dir，绝不混为一谈。
@@ -773,7 +780,7 @@ class ToolDispatcher:
     def workspace_root(self) -> Path | None:
         """工作区根：显式 exec_workspace 优先，否则 artifacts_dir 的父目录。
 
-        单一出口——工具层所有「相对 scratch 解析 / 写边界 / spill 相对路径」都从
+        单一出口——工具层所有「相对路径解析 / 写边界 / spill 相对路径」都从
         这里取。分成两个根的原因（2026-10-24）：关联外部目录做执行工作区时，
         cwd 是用户的目录，而 artifacts/（产物）与 sample_packages/（包元数据）
         必须留在项目里，`Path(artifacts_dir).parent` 一个式子已推不出两件事。
@@ -890,9 +897,9 @@ class ToolDispatcher:
         if path is None:
             return result
         kept, omitted = retain(result, head=2000, tail=500)
-        # 定位器给 scratch 相对路径（run_cmd cwd=scratch，host/wsl 通吃）
+        # 定位器给工作区根相对路径（run_cmd cwd=工作区根，host/wsl 通吃）
         try:
-            rel = os.path.relpath(path, ws / "scratch").replace(os.sep, "/")
+            rel = os.path.relpath(path, ws).replace(os.sep, "/")
         except ValueError:  # Windows 跨盘等边缘：退回绝对路径
             rel = str(path)
         return (f"{kept}\n{omitted_note(omitted)}\n"
@@ -911,9 +918,16 @@ class ToolDispatcher:
             return f"[错误] 未知工具: {name}"
         # v23（TRAE 新壳 M3）：run_cmd 必须显式传 runtime；任务机制退役（2026-10-06）
         # 后不再有「任务默认运行时」回填。
+        # dev 轨例外（run-cmd-dev-host，2026-10-30）：dev 项目开发平台自身，工作区=
+        # Windows 盘项目根（40 万+ 文件），docker/wsl 跨边界 stat 慢 300 倍（git status
+        # docker >20s 被杀 / wsl 1m52s / host 3.6s）——省略 runtime 时自动回填 host，
+        # 不逼模型显式选（描述已引导 host 首选）。其余轨保持「必须显式传」。
         if name == "run_cmd" and args.get("runtime") is None:
-            return ("[错误] run_cmd 省略了 runtime：请显式传 runtime"
-                    "（host/wsl/docker/sandbox，按目标与能力清单选择）")
+            if self.track == "dev":
+                args["runtime"] = "host"
+            else:
+                return ("[错误] run_cmd 省略了 runtime：请显式传 runtime"
+                        "（host/wsl/docker/sandbox，按目标与能力清单选择）")
         if self.allowed_tools is not None and name not in self.allowed_tools \
                 and name not in _CONTROL_TOOLS and name not in _PLAN_TOOLS:
             # 角色软边界（§6.6）：白名单外工具不执行，由人类调整角色配置放开。
@@ -1175,11 +1189,12 @@ class ToolDispatcher:
 
     @staticmethod
     def _runtime_cwd(runtime: str, workspace: Path) -> str:
+        # cwd = 工作区根（2026-10-30 改根，取消 /scratch 子目录）
         if runtime == "docker":
-            return "/workspace/scratch"
+            return "/workspace"
         if runtime == "wsl":
-            return windows_to_wsl_path(workspace / "scratch")
-        return str(workspace / "scratch")
+            return windows_to_wsl_path(workspace)
+        return str(workspace)
 
     @staticmethod
     def _attachment_glob_diagnostic(cmd: str, result: Any, workspace: Path) -> str:
@@ -1261,7 +1276,7 @@ class ToolDispatcher:
             if path is None:
                 continue
             try:
-                rel = os.path.relpath(path, ws / "scratch").replace(os.sep, "/")
+                rel = os.path.relpath(path, ws).replace(os.sep, "/")
             except ValueError:  # Windows 跨盘等边缘：退回绝对路径
                 rel = str(path)
             notes.append(f"{label.rsplit('_', 1)[1]} 全量 {len(stream)} 字符 → {rel}")
@@ -1373,7 +1388,7 @@ class ToolDispatcher:
                         sel.append(line)
         except FileNotFoundError:
             message = (f"[错误] 文件不存在: {path}（实际解析路径: {p}；"
-                       "相对路径以 scratch 为基准，/workspace/ 表示工作区根）")
+                       "相对路径以工作区根为基准，/workspace/ 表示工作区根）")
             raw = Path(path)
             if not raw.anchor:
                 try:
@@ -1525,7 +1540,7 @@ class ToolDispatcher:
             elif err:
                 return err
         if not p.is_file():
-            return (f"[错误] 附件不存在: {raw}（相对 scratch 解析；附件行给的是"
+            return (f"[错误] 附件不存在: {raw}（相对工作区根解析；附件行给的是"
                     " /workspace/... 形态，原样传入即可；也可只传文件名）")
         try:
             with open(p, "rb") as fh:
@@ -1615,8 +1630,8 @@ class ToolDispatcher:
                          "——路径已在上面，直接读；结论走 bb_add_finding。只有题目"
                          "附件本体才登记（type=binary，不用传 parent_id，会自动挂到"
                          "本题资产下）。")
-        lines.append(f"后续读取: read_file/search_files 用相对 scratch 路径 "
-                     f"{dirname}/... （未指定 path 的默认检索已收窄到本目录）")
+        lines.append(f"后续读取: read_file/search_files 用 scratch/{dirname}/... "
+                     f"（相对工作区根解析；未指定 path 的默认检索已收窄到本目录）")
         body = "\n".join(lines)
         try:
             self.bb.append_event(
@@ -1676,10 +1691,10 @@ class ToolDispatcher:
             root = root.resolve()
         except OSError as exc:
             return (f"[错误] 路径解析失败: {path}；实际解析路径: {root}；原因: {exc}。"
-                    "相对路径以 scratch 为基准；/workspace/ 表示工作区根。")
+                    "相对路径以工作区根为基准；/workspace/ 表示工作区根。")
         if not root.exists():
             message = (f"[错误] 路径不存在: {path}；实际解析路径: {root}。"
-                       "相对路径以 scratch 为基准；/workspace/ 表示工作区根。")
+                       "相对路径以工作区根为基准；/workspace/ 表示工作区根。")
             # 只建议已存在的工作区内路径，不静默切换检索范围。
             raw_path = Path(path) if path else None
             if raw_path is not None and not raw_path.anchor:
@@ -2333,8 +2348,9 @@ class ToolDispatcher:
         机械展开成几十到几百条候选——这件事不需要 LLM，只需要确定性变异
         （`core.ctf.ammo`）。本工具是那条管线的唯一出口。
 
-        产出写进 `scratch/ctf-ammo-<tag>.txt` 并返回**相对 scratch 的路径**：
-        run_cmd 的 cwd 恒为 scratch，拿到路径即可直接喂 hydra/ffuf。
+        产出写进 `scratch/ctf-ammo-<tag>.txt` 并返回 `scratch/<tag>.txt` 形态路径
+        （相对工作区根，2026-10-30 cwd 改根后直接喂 hydra/ffuf 无需换算）：
+        run_cmd 的 cwd 恒为工作区根，拿到路径即可直接喂 hydra/ffuf。
         **不执行爆破、不发网络请求**；候选表恒不含 flag 形态串（防自己泄题）。
         """
         if self.track != "ctf":
@@ -2362,7 +2378,7 @@ class ToolDispatcher:
         if not rows:
             return ("[无命中] 没能从这些线索里合成候选（产品指纹需语境，如 `Server:`/版本号/"
                     "`指纹`；中文题面可直接把「管理员叫 xxx」放进 hint_text）")
-        # 落盘：路径必须相对 scratch（run_cmd 的 cwd），否则模型要自己换算
+        # 落盘保持 scratch/（临时候选表）；回执给 scratch/<name> 形态，相对根解析即可
         rel = ""
         if self.workspace_root is not None:
             try:
@@ -3272,6 +3288,15 @@ class ToolDispatcher:
             address = address.strip() or None
         if isinstance(kinds, str):
             kinds = kinds.strip() or None
+        # 跨题隔离收紧（ctf-progress-wake 配套，2026-10-31 Nan 要求：「正在跑的
+        # 线程只允许查询自己负责的题目的黑板内容」）。子代理（call_expert 派生，
+        # `parent_thread_id` 非空）显式传 cross_challenge=true → 拒绝——别题的
+        # 结论与本题无关，看到只会把别人的打法当自己的线索。主控不受限（它管
+        # 全局、看得见所有子线程摘要，跨题对照是它的职责）。
+        if cross_challenge and self._is_spawned_subagent():
+            return ("[拒绝] 你只能查询自己负责的题目的黑板内容——cross_challenge"
+                    "=true 仅主控可用（它负责跨题对照）；别题的结论与本题无关，"
+                    "看到只会带偏推理。")
         # what 面按轨裁剪（track-query-split，2026-10-13）：异家族面在 schema 里
         # 已不可见（AgentSession/chat runtime 下发前裁）；模型仍硬传（旧 prompt
         # 缓存/幻觉）时显式拒绝——宁可报错也不静默执行或静默空结果。
@@ -4489,9 +4514,21 @@ class ToolDispatcher:
             log.exception("deliver 事件落库失败 session=%s", self.session_id)
         # 交付即实质进展：卡死检测据此清零（憋着不交的模型会被当成原地打转）。
         self.last_progress_step = self._step
+        # 阶段交付回传（phase-delivery，2026-10-31）：把本次正文推给主控的等待
+        # 循环，让 call_expert **提前返回**——主控拿到分诊卡片就能并行派专家，
+        # 不必等子轮跑完（实测分诊跑近一小时，主控全程干等）。子轮本身照常继续。
+        # 回调失败绝不能影响交付本身（交付箱已写好、事件已落库）。
+        _on_deliver = getattr(self, "on_deliver", None)
+        if _on_deliver is not None:
+            try:
+                _on_deliver(body, nxt, n)
+            except Exception:  # noqa: BLE001 —— 回传失败只是少一次提前返回
+                log.exception("deliver 阶段回传失败 session=%s", self.session_id)
         head = [
-            f"[已交付 · 第 {n} 次] 主控已收到本次内容；"
-            "**主控那边 call_expert 仍显示运行中**——交付不等于结束，本轮继续。",
+            f"[已交付 · 第 {n} 次] 主控已收到本次内容"
+            + ("，并会**带着它立刻往下走**（派下一批专家）；你继续跑，结果会补达。"
+               if _on_deliver is not None else
+               "；**主控那边 call_expert 仍显示运行中**——交付不等于结束，本轮继续。"),
             "",
             "本次交付内容（原样回显，核对一下你交的是不是这个）：",
             "---",

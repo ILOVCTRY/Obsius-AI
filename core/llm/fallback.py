@@ -1,26 +1,31 @@
 """跨供应商兜底（provider-failover，2026-10-21）。
 
-**动因**：传输层（`openai_compat` / `anthropic_compat`）对同一家供应商有 11 次
-尝试的预算（首次 + 10 次重试），但这只解决「抖动」。真正不能用的场合——额度耗尽、
-key 失效、渠道风控超过 5 分钟窗口、模型在全账号池冷却——重试同一家只是把用户钉在
-等待里。用户定稿的行为是：
+**动因**：传输层（`openai_compat` / `anthropic_compat`）对同一家供应商有 3 次
+尝试的预算（首次 + 2 次重试，2026-10-30 用户定稿，原 11 次），解决「抖动」。
+真正不能用的场合——额度耗尽、key 失效、渠道风控超过恢复窗口、模型在全账号池
+冷却——重试同一家只是把用户钉在等待里。用户定稿的行为是：
 
-    某模型重试 11 次仍失败 → 按 providers.json 顺序换下一个供应商的默认模型
+    某模型重试 3 次仍失败 → 按 providers.json 顺序换下一个供应商的默认模型
     → 直到所有供应商都失败，才真正停止（抛最后一个错误）
 
-**分层**：本模块只做「换一家再试一次」，**不重试**——每家自己的 11 次预算仍由
-传输层负责。所以最坏耗时 = N 家 × 单家预算，这是用户明确要的语义（宁可等，也别
-直接失败），`should_cancel` 在每次切换前都会判一次，点停止仍然立刻生效。
+**分层**：本模块只做「换一家再试一次」，**不重试**——每家自己的 3 次预算仍由
+传输层负责。所以最坏耗时 = N 家 × 单家预算（3 次），这是用户明确要的语义
+（宁可等，也别直接失败），`should_cancel` 在每次切换前都会判一次，点停止
+仍然立刻生效。
 
 **三个必须守住的语义**（否则比不兜底更糟）：
 
 1. **粘住，不回头**：一旦切到 B，本实例后续调用都从 B 开始（`_idx` 前移）。
-   否则每一步都要先烧掉 A 的 11 次重试（最坏 5 分钟）才轮到 B，会话会「每步都
-   卡五分钟」。A 恢复后不自动切回——同一会话内稳定优先。
+   否则每一步都要先烧掉 A 的 3 次重试才轮到 B，会话会「每步都卡」。A 恢复后
+   不自动切回——同一会话内稳定优先。
 2. **不换的四种错**（`retry.should_failover`）：`partial`（已吐增量，换家重发会
    让半截答复重复上屏，上层走「接着续写」）、`truncated`（上层整轮重发 + 末轮
    降级非流式）、`context`（上层强制压缩后重试）、`bad_request`（换家同样 400）。
    换错了会**破坏上层已有的自愈链**，比不换更糟。
+   **例外（2026-10-31）**：连续「流式无帧挂起」到 2 次（`_idle_streak >=
+   _IDLE_STREAK_FAILOVER`）把该供应商判为坏窗口，降级 `partial=False` 强制换
+   下一家——单次挂起保护偶发，连续挂起若仍不换，前端会「每 2 分钟动一次、
+   永远不更新」，比换家糟（见 chat() 内注释与 `_is_stream_idle_error`）。
 3. **图不能发给看不见的供应商**：请求里带 image 块时，跳过 `vision` 未声明的
    兜底项——往不支持看图的网关塞图片块会被 400 打死，等于把「换家」变成「必挂」。
 
@@ -38,6 +43,18 @@ from typing import Any
 
 from core.llm.provider import LLMError
 from core.llm.retry import classify_provider_error, should_failover
+
+# 连续多少次「流式无帧超时」就把该供应商判为坏窗口、强制换家（2026-10-31）。
+# 取 2：第 1 次挂起照旧按 partial 原样重发（保住「偶发抖动不丢半截增量」的
+# 既有语义），第 2 次还挂说明不是抖动而是这一家的持续坏窗口——这时候继续
+# 重发只会让前端每 2 分钟才动一次。最坏静默约 2×120s。
+_IDLE_STREAK_FAILOVER = 2
+
+
+def _is_stream_idle_error(e: BaseException) -> bool:
+    """是不是看门狗抛的「流式无帧超时」（区别于上游自己断流）。"""
+    return "流式响应无数据" in str(e)
+
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +100,11 @@ class FallbackProvider:
         # 惰性构建：正常跑（不失败）时一次都不建兜底实例，零开销
         self._entries: list[tuple[str, Any]] | None = None
         self._idx = 0
+        # 连续「流式挂起」计数（2026-10-31 静默期循环修复）。见 chat() 里的说明：
+        # 同一家在 idle 掐断后原样重发，若还是挂（上游坏窗口），partial 的「不换
+        # 家」规则会把会话钉死在这一家，表现为「每 2 分钟掐一次、永远不更新」。
+        # 计数按「一次成功的 chat 调用」清零，只累计**同一实例内连续**的 idle 挂起。
+        self._idle_streak = 0
 
     # ---------- 属性透传 ----------
 
@@ -168,6 +190,27 @@ class FallbackProvider:
                 last_err = e
                 prev_label = label
                 prev_idx = idx
+                # 连续 idle 挂起升级（2026-10-31）：看门狗掐断后抛的是
+                # `partial=True`（已吐过增量），而 partial 属于「不换家」——
+                # 理由是换家重发会让半截答复重复上屏。但那只适用于**偶发**挂起：
+                # 实测「天天」网关处于坏窗口时，同一步每 120s 被掐一次、原样重发
+                # 又挂，循环下去前端看到的是「3 分钟没更新甚至更久」，比换家糟得多。
+                # 所以：连续挂到第 IDLE_STREAK_FAILOVER 次就把它当成「这家不能用了」，
+                # 临时降级 partial 标记 → 走正常兜底链换下一家（宁可作废半截增量）。
+                is_idle = _is_stream_idle_error(e)
+                if is_idle:
+                    self._idle_streak += 1
+                if is_idle and self._idle_streak >= _IDLE_STREAK_FAILOVER:
+                    prev = self._idle_streak
+                    self._idle_streak = 0  # 换家后重新计数，避免影响下一家
+                    log.warning("连续 %d 次流式挂起，判定 %s 处于坏窗口，强制换家",
+                                prev, label)
+                    # 把 partial 降级掉 → should_failover 返回 True，走兜底链。
+                    # 原文案保留，诊断里能一眼看出是「挂起累积触发」而非上游报错。
+                    e = LLMError(
+                        f"{e}（连续 {prev} 次挂起，判定该供应商不可用）",
+                        partial=False)
+                    last_err = e
                 # 下一家「真能用」的（带图请求要跳过未声明 vision 的）
                 nxt = next((lbl for lbl, alt in entries[idx + 1:]
                             if not needs_vision
@@ -184,9 +227,10 @@ class FallbackProvider:
                 log.warning("供应商 %s 调用失败（%s），切换到 %s 重试",
                             label, classify_provider_error(e), nxt)
                 continue
-            # 成功：粘住这一家（后续调用不再回头烧前一家 11 次预算）
+            # 成功：粘住这一家（后续调用不再回头烧前一家的 3 次预算）
             self._idx = idx
             self._current = prov
+            self._idle_streak = 0   # 成功即清零，只累计「连续」挂起
             if idx > 0:
                 log.info("供应商兜底生效：%s 失败后改用 %s（%s）", self._label,
                          label, getattr(prov, "model", ""))
