@@ -2547,6 +2547,8 @@ export interface ChatThread {
   challenge_asset_id?: string
   /** 联网搜索开关（v43，web-search-toggle，2026-10-19）：主控开 = spawn 子代理默认继承 */
   web_search?: boolean
+  /** 线程池脉冲开关（v54，2026-10-31）：开 = 池脉冲每 5 分钟检查池目标，未满软提示/补派 */
+  pool_pulse_on?: boolean
   /**
    * 待人工确认的候选 flag 条数（2026-10-22）。
    *

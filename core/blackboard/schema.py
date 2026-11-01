@@ -9,7 +9,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 53
+SCHEMA_VERSION = 54
 
 # v52→v53（功能图工作台，dev 轨，2026-10-30）：功能树升级为**功能图**——
 # 一张图 = 一个功能（feature_trees 一行），图内节点 = 实现该功能的文件夹/文件/
@@ -714,6 +714,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     thinking_effort  TEXT NOT NULL DEFAULT '',      -- 线程级思考强度（v48；七档，''=跟随供应商配置，见 core/llm/effort.py）
     challenge_asset_id TEXT NOT NULL DEFAULT '',    -- 本线程归属的题目资产 id（v38；''=未绑定，CTF 轨用）
     web_search      INTEGER NOT NULL DEFAULT 0,     -- 联网搜索开关（v43；0=关。主控开=子代理默认继承，见 core/websearch.py）
+    pool_pulse_on   INTEGER NOT NULL DEFAULT 1,     -- CTF 池脉冲周期检查开关（v54；0=关，该主控不再被 5 分钟池子检查唤醒/提示，见 app.py ctf-pool-pulse-wake）
     artex_intent_id  TEXT NOT NULL DEFAULT '',      -- v46：关联 ARTEX Intent（支撑 Worker trace 检索）
     artex_task_id    TEXT NOT NULL DEFAULT '',      -- v46：关联 ARTEX 任务（支撑 Worker trace 检索）
     created_at       TEXT NOT NULL,
@@ -1105,6 +1106,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if chat_cols and "web_search" not in chat_cols:  # v43（联网搜索开关，主控开=子代理继承）
         conn.execute(
             "ALTER TABLE chat_threads ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0")
+    if chat_cols and "pool_pulse_on" not in chat_cols:  # v54（CTF 池脉冲周期检查开关，默认开）
+        conn.execute(
+            "ALTER TABLE chat_threads ADD COLUMN pool_pulse_on INTEGER NOT NULL DEFAULT 1")
     if chat_cols and "artex_intent_id" not in chat_cols:  # v46（Worker trace 关联）
         conn.execute(
             "ALTER TABLE chat_threads ADD COLUMN artex_intent_id TEXT NOT NULL DEFAULT ''")

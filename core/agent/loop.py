@@ -574,6 +574,17 @@ def _attachment_lines(attachments: Any,
     调用方按自己的有效工具面（`config.allowed_tools` / 角色 yaml `tools`）传。
     """
     lines: list[str] = []
+    # 展示路径统一用**宿主绝对路径**（2026-10-31）：`/workspace/...` 相对形态会
+    # 因线程工作区基准不同而错位（分题目录后子线程 exec_workspace 与主控不一致，
+    # 实测 read_file /workspace/artifacts/attachments 解析到 challenges/<cid>/...）。
+    # ws 未装配（测试/无工作区）时回退 `/workspace/` 形态（不可拼绝对）。
+    ws_abs = ws.resolve() if ws is not None else None
+
+    def _p(path: str) -> str:
+        if ws_abs is not None:
+            return str(ws_abs / path)
+        return f"/workspace/{path}"
+
     for a in attachments or []:
         if not isinstance(a, dict):
             continue
@@ -582,7 +593,7 @@ def _attachment_lines(attachments: Any,
             continue
         name = str(a.get("name") or "").strip() or path.rsplit("/", 1)[-1]
         size_s = _fmt_size(a.get("size"))
-        line = f"- 📎 /workspace/{path}（{name}{('，' + size_s) if size_s else ''}）"
+        line = f"- 📎 {_p(path)}（{name}{('，' + size_s) if size_s else ''}）"
         sha12 = ""
         preview = ""
         if name.lower().endswith(".zip") and ws is not None:
@@ -603,18 +614,18 @@ def _attachment_lines(attachments: Any,
                 # unpack_attachment/read_file/search_files（控制器类角色），
                 # 原文案会把它引导去调三个不存在的工具。
                 lines.append(
-                    f"  → 解压目录 /workspace/scratch/att-{sha12}/：本线程没有解压/"
+                    f"  → 解压目录 {_p(f'scratch/att-{sha12}')}/：本线程没有解压/"
                     "读文件工具——把该 zip 交给负责这道题的专家，让它用 "
-                    f"unpack_attachment(path=\"/workspace/{path}\") 解压（服务端完成"
+                    f"unpack_attachment(path=\"{_p(path)}\") 解压（服务端完成"
                     "清旧残留+安全解压+结构化清单）后按清单读；解压产物不要当题目"
                     "附件登记，路径已在解压回执里。")
             else:
                 lines.append(
-                    f"  → 解压到 /workspace/scratch/att-{sha12}/：调 "
-                    f"unpack_attachment(path=\"/workspace/{path}\")——服务端完成"
+                    f"  → 解压到 {_p(f'scratch/att-{sha12}')}/：调 "
+                    f"unpack_attachment(path=\"{_p(path)}\")——服务端完成"
                     "清旧残留+安全解压+结构化清单，替代 run_cmd 拼 unzip（unzip -o "
                     "只覆盖同名文件，上轮分析残留会整批混进 ls 输出）；之后 read_file/"
-                    f"search_files 用 scratch/att-{sha12}/... 读")
+                    f"search_files 用 {_p(f'scratch/att-{sha12}')}/... 读")
         else:
             lines.append(line)
             # 图片附件给看图指引（vision 通道，2026-10-19）：此前附件一律只渲染
@@ -623,7 +634,7 @@ def _attachment_lines(attachments: Any,
             if name.lower().rsplit(".", 1)[-1] in (
                     "png", "jpg", "jpeg", "gif", "bmp", "webp"):
                 lines.append(
-                    f"  → 图片：先 view_image(path=\"/workspace/{path}\") 直接看一眼"
+                    f"  → 图片：先 view_image(path=\"{_p(path)}\") 直接看一眼"
                     "（你能看图），再决定要不要 OCR/隐写分析——不要跳过看就上工具")
     return lines
 

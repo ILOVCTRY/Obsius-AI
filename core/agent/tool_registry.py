@@ -300,7 +300,8 @@ tool(
         'properties': {
             'cmd': {
                 'type': 'string',
-                'description': '要执行的命令',
+                'description': '要执行的命令。**参数名是 cmd（不是 command）**——'
+                               '写 command 会被当成未知参数拒绝。',
             },
             'runtime': {
                 'type': 'string',

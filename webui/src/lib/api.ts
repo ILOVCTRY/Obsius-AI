@@ -1493,6 +1493,12 @@ export const api = {
     http<ChatThread>(`/api/chat/threads/${tid}/web-search`, {
       method: "PUT", body: JSON.stringify({ enabled }),
     }),
+  // 线程池脉冲开关（v54，ctf-pool-pulse-toggle，2026-10-31）：每主控可选。
+  // 开（默认）= 池脉冲每 5 分钟检查该主控池目标，未满则软提示/补派；关 = 跳过。
+  chatThreadPoolPulse: (tid: string, enabled: boolean) =>
+    http<ChatThread>(`/api/chat/threads/${tid}/pool-pulse`, {
+      method: "PUT", body: JSON.stringify({ enabled }),
+    }),
   chatSend: (tid: string, text: string,
              refs?: { skills: string[]; mcps: string[] } | null,
              attachmentIds: string[] = []) =>
@@ -1500,6 +1506,10 @@ export const api = {
       `/api/chat/threads/${tid}/messages`, { method: "POST", body: JSON.stringify({ text, refs: refs ?? null, attachment_ids: attachmentIds.length ? attachmentIds : undefined }) }),
   chatStop: (tid: string) =>
     http<void>(`/api/chat/threads/${tid}/stop`, { method: "POST" }),
+  // 插话「立刻发送」打断（2026-11-01）：中断该线程当前 LLM 调用，立刻回步
+  // 边界读插话继续——不落墓碑、不连坐并行子代理。
+  chatHitImmediate: (tid: string) =>
+    http<void>(`/api/chat/threads/${tid}/hit-immediate`, { method: "POST" }),
   chatMcp: (pid: string) =>
     http<{ servers: ChatMcpServer[] }>(`/api/chat/mcp?pid=${encodeURIComponent(pid)}`),
 

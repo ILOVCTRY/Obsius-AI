@@ -117,6 +117,7 @@ class _Container:
     last_used: float
     dirty: bool = False   # exec 被 abort/超时 → 容器内可能残留进程，下次 ensure 时 restart 清场
     net: str = "none"     # 建容器时的网络模式：变了须重建（容器网络不可热改，见 ensure）
+    mounts: tuple | None = None   # 建容器时的卷挂载：变了须重建（挂载不可热改，见 ensure）
 
 
 class SessionContainerManager:
@@ -200,17 +201,21 @@ class SessionContainerManager:
         name = container_name(project_id, session_id)
         with self._keylock(key):
             cur = self._containers.get(key)
+            cur_mounts = tuple(tuple(m) for m in (mounts or []))
             if cur is not None:
                 running = self.backend.inspect_running(cur.name)
-                if running and cur.net == net:
+                if running and cur.net == net and cur.mounts == cur_mounts:
                     if cur.dirty:   # 上条 exec 被中断：restart 清容器内残留进程
                         self.backend.restart(cur.name)
                         cur.dirty = False
                     cur.last_used = time.monotonic()
                     return cur.name
-                # 复用失败：① 容器已退出/被外部删 ② 网络模式变了——docker 容器网络
-                # 不可热改，断网容器留着会让「显式要 real 仍不通」（socket 错误），
-                # 须先删再建；重建成本 ~0.5s。与 _Container.net 配套（见 dataclass）。
+                # 复用失败：① 容器已退出/被外部删 ② 网络模式变了 ③ 卷挂载变了
+                # ——docker 容器的网络/挂载都不可热改，须先删再建；重建成本
+                # ~0.5s。挂载变化是真实事故（2026-10-31 ctf 分题目录）：CTF 项目
+                # 各线程共享 environment_id=ctf-<project> 的常驻容器，子线程
+                # exec_workspace 若与主控不同，复用旧挂载会让容器 /workspace 看
+                # 不到正确的项目根。
                 if running:
                     self.backend.rm(cur.name)
                 self._forget(project_id, session_id)
@@ -223,7 +228,7 @@ class SessionContainerManager:
             with self._lock:
                 self._containers[key] = _Container(
                     name=name, project_id=project_id, session_id=session_id,
-                    last_used=time.monotonic(), net=net)
+                    last_used=time.monotonic(), net=net, mounts=cur_mounts)
             self._start_reaper()
             return name
 

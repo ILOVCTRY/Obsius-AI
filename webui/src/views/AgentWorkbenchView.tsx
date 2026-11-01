@@ -163,6 +163,11 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   }, [pid])
   const [input, setInput] = useState(() => workbenchState?.pid === pid
     ? chatWorkbenchDraft(workbenchState, workbenchState.agentId, workbenchState.tid) : "")
+  // 草稿绑定的同步 ref（2026-11-01 bug 修复）：切换会话/待办跳转/发送等异步
+  // 路径保存草稿时读它，避免读到 React 状态未刷新的旧 input——否则插话内容会
+  // 串进别的会话草稿，切回来又显示在输入框。
+  const inputStateRef = useRef(input)
+  useEffect(() => { inputStateRef.current = input }, [input])
   const workbenchStateRef = useRef(workbenchState)
   useEffect(() => { workbenchStateRef.current = workbenchState }, [workbenchState])
   const publishWorkbenchState = useCallback((next: ChatWorkbenchState) => {
@@ -174,7 +179,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
     const currentDraft = chatWorkbenchDraft(base, agentId, tid)
     if (base.agentId !== agentId || base.tid !== tid || currentDraft !== input) {
-      publishWorkbenchState(saveChatWorkbenchDraft(base, agentId, tid, input))
+      publishWorkbenchState(saveChatWorkbenchDraft(base, agentId, tid, inputStateRef.current))
     }
   }, [pid, agentId, tid, input, workbenchState, onWorkbenchStateChange, publishWorkbenchState])
   const [sending, setSending] = useState(false)
@@ -340,6 +345,25 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     }
   }, [tid, webSearchOn])
 
+  // ---- 线程池脉冲开关（v54，ctf-pool-pulse-toggle，2026-10-31）：仅 CTF 主控。
+  // 开（默认）= 池脉冲每 5 分钟检查该主控的池目标（分诊未决 1 / 决后 5 条
+  // running），未满则软提示/补派；关 = 该主控跳过检查、不再被打扰。开关按
+  // 线程落盘（后端 chat_threads.pool_pulse_on），选中不同主控线程各自生效。
+  const ctfController = agentId === "ctf-controller"
+  const poolPulseOn = tid ? (thread?.pool_pulse_on ?? true) : true
+  const togglePoolPulse = useCallback(async () => {
+    const next = !poolPulseOn
+    if (!tid) return
+    try {
+      const t = await api.chatThreadPoolPulse(tid, next)
+      setThread((cur) => (cur ? { ...cur, pool_pulse_on: t.pool_pulse_on } : cur))
+      setThreads((ts) => ts.map((x) => (x.id === tid
+        ? { ...x, pool_pulse_on: t.pool_pulse_on } : x)))
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : "切换线程池脉冲失败")
+    }
+  }, [tid, poolPulseOn])
+
   // 分割线拖宽：mousedown 记起点，document mousemove 调宽，mouseup 收尾
   const onSplitterDown = (e: ReactMouseEvent<HTMLDivElement>) => {
     e.preventDefault()
@@ -392,7 +416,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
         ? currentAgentId : pickAgent(as)
       if (nextAgentId !== currentAgentId) {
         const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, currentAgentId)
-        const saved = saveChatWorkbenchDraft(base, currentAgentId, tid, input)
+        const saved = saveChatWorkbenchDraft(base, currentAgentId, tid, inputStateRef.current)
         const nextState = selectChatWorkbenchAgent(saved, nextAgentId)
         publishWorkbenchState(nextState)
         setTid(nextState.tid)
@@ -477,7 +501,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
       if (agents.some((a) => a.id === agentId)) {
         const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
         const nextState = selectChatWorkbenchThread(
-          saveChatWorkbenchDraft(base, agentId, tid, input), agentId, focusThread,
+          saveChatWorkbenchDraft(base, agentId, tid, inputStateRef.current), agentId, focusThread,
         )
         publishWorkbenchState(nextState)
         setTid(focusThread)
@@ -489,7 +513,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     focusTidRef.current = focusThread
     const nextAgentId = pickAgent(agents)
     const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
-    const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+    const saved = saveChatWorkbenchDraft(base, agentId, tid, inputStateRef.current)
     const nextState = selectChatWorkbenchAgent(saved, nextAgentId)
     publishWorkbenchState(nextState)
     setAgentId(nextAgentId)
@@ -854,6 +878,18 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     m.role === "assistant" && (m.tool_calls ?? []).some((tc) =>
       !messages.some((x) => x.role === "tool" && x.tool_use_id === tc.id))), [messages])
   const running = thread?.status === "running"
+  // 线程最近被停止（最后一条 assistant 是中断墓碑，2026-11-01）——即使 status
+  // 仍僵尸 running（线程异常退出/对账未归位），实时行也不该再渲染：否则主控
+  // 被停止后 liveDelta 卡住的半截白字一直显示。与后端 `is_interrupt_note` 同口径。
+  const stoppedRecent = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (m.role !== "assistant") continue
+      const c = m.content ?? ""
+      return /已按人类要求停止|Worker 已按控制指令终止/.test(c)
+    }
+    return false
+  }, [messages])
   // 插话提示的自动清理：本轮结束（running 转 false）就该消失——那时它要么已被
   // 读到、要么随轮末一起收尾。另外后端读到时会发 chat.notice 事件，看到就清。
   useEffect(() => {
@@ -936,13 +972,13 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   const selectThread = useCallback((nextId: string | null) => {
     if (tid === nextId) return
     const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
-    const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+    const saved = saveChatWorkbenchDraft(base, agentId, tid, inputStateRef.current)
     const nextState = selectChatWorkbenchThread(saved, agentId, nextId)
     publishWorkbenchState(nextState)
     setTid(nextId)
     setInput(chatWorkbenchDraft(nextState, agentId, nextId))
     setRefsDraft({ skills: [], mcps: [] })
-  }, [tid, input, pid, agentId, publishWorkbenchState])
+  }, [tid, pid, agentId, publishWorkbenchState])
 
   // 删除一条子会话（2026-10-31）：主控 spawn 名额上限 8，而左栏只列本智能体
   // 的线程（子线程的 agent_id 是专家名，那里根本看不到）——没有这个入口，
@@ -1438,13 +1474,13 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
               })}
               {pendingIn && <HumanNote m={null} text={pendingIn} />}
               {/* 实时叠加层（会话流改造后统一为平铺 prose + 光标，无气泡无卡片） */}
-              {(running || !!pendingIn) && liveDelta && liveDelta !== lastAssistantText(messages) && (
+              {(running && !stoppedRecent || !!pendingIn) && liveDelta && liveDelta !== lastAssistantText(messages) && (
                 <div className="wb-anim py-0.5 text-[12.5px] leading-relaxed text-foreground/90">
                   <span className="whitespace-pre-wrap break-words">{liveDelta.slice(-600)}</span>
                   <span className="ml-0.5 inline-block h-3.5 w-[2px] animate-pulse bg-primary align-middle" />
                 </div>
               )}
-              {(running || !!pendingIn) && liveThinking
+              {(running && !stoppedRecent || !!pendingIn) && liveThinking
                 && liveThinking !== lastPersistedThinking(messages) && (
                 <ThinkingBlock content={liveThinking} active={running && !liveDelta}
                   className="wb-anim" />
@@ -1456,14 +1492,14 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                     startedAt={liveToolStart.created_at} />
                 </div>
               )}
-              {(running || !!pendingIn) && liveFailover && !liveDelta && (
+              {(running && !stoppedRecent || !!pendingIn) && liveFailover && !liveDelta && (
                 <div className="wb-anim py-0.5 text-[11px] text-(--status-approval)">
                   🔀 供应商 {liveFailover.from ?? "?"} 失败
                   {liveFailover.category ? `（${liveFailover.category}）` : ""}
                   ，已切到 {liveFailover.to ?? "?"} 继续重试
                 </div>
               )}
-              {(running || !!pendingIn) && !liveDelta && !liveThinking && !liveToolStart && !hasPendingCall && (
+              {(running && !stoppedRecent || !!pendingIn) && !liveDelta && !liveThinking && !liveToolStart && !hasPendingCall && (
                 <div className="wb-anim py-0.5 text-[12px] text-muted-foreground">
                   {stopping
                     ? "正在停止…"
@@ -1650,15 +1686,16 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
             busy={decideFlagBusy} quota={flagQuota} accepted={flagAccepted}
             hints={flagHints} />
 
-          {/* 待审批问答卡（贴 composer；本页即对话页 → 隐藏「和 Agent 聊聊」） */}
+          {/* 待审批问答卡（贴 composer；本页即对话页 → 隐藏「和 Agent 聊聊」）。
+              2026-11-01 修复：**渲染全部 pending 卡**（此前只取 [0]）——同线程
+              连续触发多条审批时第二张被顶掉只留角标，用户看不到也批不到（实测
+              两条 format-drive 卡：批了可见的，另一条浮出后误以为「批了没生效」）。
+              每张卡按 approval.id 隔离 state（key），审批切换/移除不串状态。 */}
           {pendingApprovals.length > 0 && (
-            <div className="mb-2">
-              <ApprovalCard approval={pendingApprovals[0]} onDecide={decideApproval} showChat={false} />
-              {pendingApprovals.length > 1 && (
-                <p className="mt-1 text-center text-[10px] text-muted-foreground">
-                  还有 {pendingApprovals.length - 1} 条待确认
-                </p>
-              )}
+            <div className="mb-2 space-y-2">
+              {pendingApprovals.map((a) => (
+                <ApprovalCard key={a.id} approval={a} onDecide={decideApproval} showChat={false} />
+              ))}
             </div>
           )}
 
@@ -1693,10 +1730,22 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
             </div>
             {/* 插话已投递（chat-hit）：主控正在等专家返回，消息进了通知箱，
                 它会在下一个可读点自己读进去。明确写「专家不受影响」，否则用户
-                会以为这句话会打断正在跑的 call_expert。 */}
+                会以为这句话会打断正在跑的 call_expert。
+                「立刻发送」（2026-11-01）：点击中断主控当前 LLM 调用，让它
+                立刻回步边界读插话——不落墓碑、并行子代理照常跑。 */}
             {hitQueued && running && (
-              <div className="mb-2 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-[10.5px] text-muted-foreground">
-                💬 补充信息已投递，当前轮次读到后会据此调整（已派出的并行任务继续运行，结果会补达）
+              <div className="mb-2 flex items-center gap-2 rounded-md border border-border/60 bg-muted/40 px-2 py-1 text-[10.5px] text-muted-foreground">
+                <span className="min-w-0 flex-1">💬 补充信息已投递，当前轮次读到后会据此调整（已派出的并行任务继续运行，结果会补达）</span>
+                <button type="button"
+                  className="shrink-0 rounded border border-border/70 px-1.5 py-px text-[10px] text-foreground/80 hover:bg-accent/50 disabled:opacity-60"
+                  disabled={!running || sending}
+                  onClick={() => {
+                    if (!tid) return
+                    void api.chatHitImmediate(tid).then(() => setHitQueued(null))
+                      .catch((e) => setErr(e instanceof ApiError ? e.message : "打断失败"))
+                  }}>
+                  立刻发送
+                </button>
               </div>
             )}
             {dropping && (
@@ -1777,6 +1826,21 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                 <Globe size={12} />
                 联网
               </button>
+              {/* 线程池脉冲开关（v54，ctf-pool-pulse-toggle，2026-10-31）：仅 CTF
+                  主控线程显示。开（默认）= 池脉冲每 5 分钟检查该主控池目标
+                  （分诊未决 1 / 决后 5 条 running），未满软提示/补派（软提示，
+                  非强制）；关 = 该主控跳过检查。按线程落盘，选中哪个主控管哪个。 */}
+              {ctfController && (
+                <button type="button" className={cn("wb-cap", poolPulseOn && "is-active")}
+                  aria-pressed={poolPulseOn}
+                  title={poolPulseOn
+                    ? "线程池脉冲已开启：每 5 分钟检查池目标（分诊未决 1 / 决后 5 条 running），未满软提示/自动补派（软提示，非强制）"
+                    : "线程池脉冲已关闭：该主控不再每 5 分钟被池目标检查打扰"}
+                  onClick={() => void togglePoolPulse()}>
+                  <Gauge size={12} />
+                  池脉冲
+                </button>
+              )}
               <span className="wb-spacer" />
               {/* 线程级模型按钮（v37，2026-10-13）：发送键左侧，点开供应商→模型浮层 */}
               <button type="button" className={cn("wb-model", modelPopOpen && "is-active")}
@@ -1921,7 +1985,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                     className={cn("wb-agent-option", a.id === agentId && "is-current")}
                     onClick={() => {
                       const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
-                      const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+                      const saved = saveChatWorkbenchDraft(base, agentId, tid, inputStateRef.current)
                       const nextState = selectChatWorkbenchAgent(saved, a.id)
                       publishWorkbenchState(nextState)
                       setAgentId(a.id); setTid(nextState.tid)
@@ -1955,7 +2019,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                         className={cn("wb-panel-card", a.id === agentId && "is-current")}
                         onClick={() => {
                           const base = chatWorkbenchStateForProject(workbenchStateRef.current, pid, agentId)
-                          const saved = saveChatWorkbenchDraft(base, agentId, tid, input)
+                          const saved = saveChatWorkbenchDraft(base, agentId, tid, inputStateRef.current)
                           const nextState = selectChatWorkbenchAgent(saved, a.id)
                           publishWorkbenchState(nextState)
                           setAgentId(a.id); setTid(nextState.tid)

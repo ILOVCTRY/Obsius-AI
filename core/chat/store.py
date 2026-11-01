@@ -61,6 +61,7 @@ def create_thread(bb, project_id: str, agent_id: str, *,
                   thinking_effort: str = "",
                   challenge_asset_id: str = "",
                   web_search: bool = False,
+                  pool_pulse_on: bool = True,
                   artex_intent_id: str = "",
                   artex_task_id: str = "") -> dict[str, Any]:
     tid = new_id("chat")
@@ -75,15 +76,16 @@ def create_thread(bb, project_id: str, agent_id: str, *,
         bb.conn.execute(
             "INSERT INTO chat_threads(id, project_id, agent_id, title, status,"
             " parent_thread_id, spawned_task, todo, provider, model,"
-            " thinking_effort, challenge_asset_id, web_search, artex_intent_id,"
-            " artex_task_id, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " thinking_effort, challenge_asset_id, web_search, pool_pulse_on,"
+            " artex_intent_id, artex_task_id, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tid, project_id, agent_id, title[:_TITLE_MAX], "idle",
              parent_thread_id, spawned_task, "[]",
              (provider or "").strip(), (model or "").strip(),
              (thinking_effort or "").strip().lower(),
              (challenge_asset_id or "").strip(),
              1 if web_search else 0,
+             1 if pool_pulse_on else 0,
              (artex_intent_id or "").strip(),
              (artex_task_id or "").strip(),
              ts, ts))
@@ -173,7 +175,8 @@ def update_thread(bb, thread_id: str, *, title: str | None = None,
                   thinking_effort: str | None = None,
                   challenge_asset_id: str | None = None,
                   artex_task_id: str | None = None,
-                  web_search: bool | None = None) -> dict[str, Any] | None:
+                  web_search: bool | None = None,
+                  pool_pulse_on: bool | None = None) -> dict[str, Any] | None:
     sets: list[str] = ["updated_at=?"]
     args: list[Any] = [now()]
     if title is not None:
@@ -191,6 +194,10 @@ def update_thread(bb, thread_id: str, *, title: str | None = None,
         # v43 联网搜索开关（线程级；主控开=spawn 子代理默认继承）
         sets.append("web_search=?")
         args.append(1 if web_search else 0)
+    if pool_pulse_on is not None:
+        # v54 CTF 池脉冲周期检查开关（线程级；0=关，不再被 5 分钟池子检查唤醒/提示）
+        sets.append("pool_pulse_on=?")
+        args.append(1 if pool_pulse_on else 0)
     if provider is not None:
         # '' = 清除覆写（回跟随全局默认）；线程级模型覆写（v37）
         sets.append("provider=?")
@@ -610,6 +617,8 @@ def _row(r: sqlite3.Row) -> dict[str, Any]:
     out["error"] = _loads(out.get("error"), None)
     # v43 联网搜索开关：DB 整数 0/1 → bool（前端 toggle 直接绑）
     out["web_search"] = bool(out.get("web_search"))
+    # v54 CTF 池脉冲开关：DB 整数 0/1 → bool（前端 toggle 直接绑）
+    out["pool_pulse_on"] = bool(out.get("pool_pulse_on"))
     return out
 
 

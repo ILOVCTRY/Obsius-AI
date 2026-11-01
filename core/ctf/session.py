@@ -166,11 +166,6 @@ _TRIAGE_RX = re.compile(
     r"载体",
     re.I)
 
-# 分诊闸的**上界**（轮）：模型连续这么多轮都没做分诊就不再拦。
-# 没有它，「模型死活不做分诊」会让主控永久不可用——闸的目的是一轮纠正，
-# 不是把控制器锁死。3 轮足够它读两次拒绝理由并改道。
-_TRIAGE_MAX_ROUNDS = 3
-
 
 def is_triage(text: str) -> bool:
     """这条方向是不是「先搞清楚这是什么题」的分诊动作。"""
@@ -361,27 +356,13 @@ class DispatchPlan:
     rejected: list[dict] = field(default_factory=list)
     # 本轮已派发过的方向键（_tool_call_expert 据此校验越权派发）
     keys: set[str] = field(default_factory=set)
-    # 分诊闸拦下的整批方向（ctf-triage-first）：非空时 granted 必为空，
-    # 渲染时用**专门文案**而不是逐条「被拦下」——这是「先改编排」的纠正，
-    # 不是「你这几个方向都不行」的否定。
+    # 历史遗留（2026-11-01 分诊硬闸退役后恒 False）：保留字段防外部引用，
+    # 语义与渲染均不再使用——分诊改为 runtime 层的软提示。
     triage_blocked: bool = False
 
     def render(self) -> str:
         """给 LLM 看的计划文本（含被拒方向与理由——这是「为什么别派」的来源）。"""
         lines: list[str] = []
-        if self.triage_blocked:
-            lines.append("## 本轮准派：无（**分诊还没得出结论，先做分诊**）")
-            lines.append(
-                "\n先派**一条廉价方向**搞清楚这是什么题：`file` / 魔数 / linktype /"
-                " 题面关键句。拿到「这是什么载体、什么格式」的结论，再派深挖方向。\n"
-                "**为什么**：盲派 N 条深挖会各自重写一遍解析器（实测：3 个 agent"
-                "各写了一份 USB 解析脚本，方向还完全重叠）。分诊只花 30 秒。\n"
-                "**怎么做**：`ctf_dispatch(directions=[{subgoal: \"分诊：file 魔数 +"
-                " 题面关键句，判断载体与题型\"}])`——这一轮只提这 1 条，"
-                "不必凑满并发槽位。\n"
-                "**注意**：结论必须明确说出载体/格式（如 pcapng / ZIP / ELF / "
-                "纯交互题）。`[未命中] file 不存在` 这类执行失败**不算**分诊完成。")
-            return "\n".join(lines)
         if self.granted:
             lines.append(f"## 本轮准派（{len(self.granted)} 个方向，请**同一轮并发**派出）")
             for i, g in enumerate(self.granted, 1):
@@ -477,29 +458,13 @@ class CtfSession:
         self._persist_rounds()
         now = self._clock()
         plan = DispatchPlan()
-        # 无条件首轮分诊闸（ctf-triage-first，P0-5）：**分诊还没得出结论之前**
-        # 只放行分诊方向。判据是「有没有一条像分诊的」，不是「有没有一条不像
-        # 深挖的」——宽进严出：只要提了一条分诊，其余深挖方向照常走后面的判据
-        # （允许它一轮既分诊又试一个明确的面）。
-        #
-        # **判据是「分诊结论存在」，不是「第几轮」**（ctf-triage-retire，
-        # 2026-10-20 修正）。原实现写 `self.rounds <= _TRIAGE_MAX_ROUNDS`，
-        # 于是第 1 轮正确做了分诊、第 2 轮派深挖时 `rounds` 仍是 2 ≤ 3，
-        # **闸再次拦下**——用户实测的「分诊做完了却还被硬拦」就是这个。轮次
-        # 只是闸的**安全阀**（模型死活不做分诊时别把控制器锁死），不是闸的
-        # 判据本身。判据必须是「这件事办完了没有」。
-        if self.rounds <= _TRIAGE_MAX_ROUNDS and not self._triage_concluded_locked():
-            clean_subs = [str(raw.get("subgoal") or raw.get("task") or "").strip()
-                          for raw in directions or []]
-            if clean_subs and not any(is_triage(s) for s in clean_subs):
-                plan.triage_blocked = True
-                plan.rejected.extend(
-                    {"key": key_of(subgoal_of(s) or s) if s else "",
-                     "subgoal": s,
-                     "reason": "分诊还没得出结论（见本轮准派说明）"}
-                    for s in clean_subs if s)
-                self._last_plan = plan
-                return plan
+        # 2026-11-01 Nan 裁决：分诊**不是硬性前提**——首轮分诊闸从「拦截」降级为
+        # 「软提示」（提示由 runtime `_tool_ctf_dispatch` 按 `triage_concluded()`
+        # 生成）。此前第 1 轮盲派深挖会被整批拦下（ctf-triage-first，P0-5），
+        # 实测主控已清楚题目形态（README/task.py 在手）时仍被拦，纯添乱。现在
+        # 方向一律照常走下面的判据；分诊结论仍由 `record()` 判据正常退役方向。
+        # 分诊的「编排价值」仍在：runtime 在分诊未决且本轮无分诊方向时附一句
+        # 「可先分诊确认载体」的软提醒（盲派重写解析器的浪费仍被提示覆盖）。
         seen_this_round: set[str] = set()
         for raw in directions or []:
             subgoal = str(raw.get("subgoal") or raw.get("task") or "").strip()

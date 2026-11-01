@@ -916,6 +916,15 @@ class ToolDispatcher:
         handler = getattr(self, spec.handler if spec is not None else f"_tool_{name}", None)
         if handler is None:
             return f"[错误] 未知工具: {name}"
+        # 2026-11-01：模型把 run_cmd 的参数名幻觉成 `command`（shell/API 通用词），
+        # 而 handler 签名是 `cmd`——直接 `handler(**args)` 会抛 TypeError
+        # （`got an unexpected keyword argument 'command'`），整轮被掐断。
+        # 归一化：`command` 存在时——`cmd` 缺失用它的值回填；`cmd` 已有则丢弃
+        # `command`（本次实测模型两个键都传了，以 schema 正名 `cmd` 为准）。
+        if name == "run_cmd" and "command" in args:
+            if not args.get("cmd"):
+                args["cmd"] = args["command"]
+            args.pop("command", None)
         # v23（TRAE 新壳 M3）：run_cmd 必须显式传 runtime；任务机制退役（2026-10-06）
         # 后不再有「任务默认运行时」回填。
         # dev 轨例外（run-cmd-dev-host，2026-10-30）：dev 项目开发平台自身，工作区=

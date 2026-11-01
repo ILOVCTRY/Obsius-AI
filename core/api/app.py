@@ -2707,6 +2707,10 @@ def create_app(
     # 是否起一轮补达。**判据不用延时猜**——见 `core/chat/background_wake.py`。
 
     app.state.bg_wake_subs: dict[str, Any] = {}
+    # 待补达登记（2026-11-01 唤醒盲区修复）：主控 running 时断候的结果登记于此
+    # （不记账、不唤醒），由池脉冲周期复查兜底——主控 idle 且结果已落库且未
+    # 记账 → 补达唤醒。key = f"{tid}:{tool_use_id}"（批量键带 "batch:" 前缀）。
+    app.state.bg_wake_pending: dict[str, dict] = {}
 
     def _attach_bg_expert_wake(pid: str, proj) -> None:
         """订阅一个项目的黑板总线（幂等按 pid，与 ctf_wake 同款模式）。"""
@@ -2738,6 +2742,142 @@ def create_app(
                 args=(pid, tid, kind, payload), daemon=True).start()
         except Exception:  # noqa: BLE001 —— 补达失败不影响主控收尾
             log.exception("后台结果补达唤醒提交失败 pid=%s tid=%s", pid, tid)
+
+    def _bg_wake_compose(proj, tid: str, kind: str, payload: dict):
+        """按 kind 生成补达文案 + 去重记账键（唤醒路径与池脉冲复查共用）。
+
+        无法补达（缺键 / 已记账唤醒过）→ 返回 None。去重键语义与旧逻辑一致：
+        触发点 1/3 单条键；触发点 2 批量逐条键（already_woken 检查用批量拼接键）。
+        """
+        from core.chat import background_wake as bg
+        if kind == "chat.expert.background_done":
+            cid = str(payload.get("tool_use_id") or "")
+            if not cid:
+                return None
+            if bg.already_woken(proj.bb, proj.id, cid):
+                return None
+            text = bg.done_text(
+                expert=str(payload.get("expert") or ""),
+                tool_use_id=cid,
+                result=str(payload.get("result_head") or ""),
+                controller_hint=_bg_wake_hint(proj, tid))
+            return text, [{"thread_id": tid, "tool_use_id": cid,
+                           "expert": str(payload.get("expert") or "")}]
+        if kind == "chat.expert.event":
+            cid = str(payload.get("tool_use_id") or "")
+            if not cid:
+                return None
+            if bg.already_woken(proj.bb, proj.id, cid):
+                return None
+            text = bg.progress_text(
+                kind=str(payload.get("kind") or "deliver"),
+                head=str(payload.get("head") or ""),
+                expert=str(payload.get("expert") or ""),
+                child_tid=str(payload.get("sub_thread_id") or ""),
+                controller_hint=_bg_wake_hint(proj, tid))
+            return text, [{"thread_id": tid, "tool_use_id": cid,
+                           "kind": str(payload.get("kind") or "")}]
+        # chat.background_unread：批量键检查、逐条记账
+        pend = [it for it in (payload.get("pending") or []) if isinstance(it, dict)]
+        key = "|".join(sorted(str(it.get("tool_use_id") or "") for it in pend))
+        if not key:
+            return None
+        if bg.already_woken(proj.bb, proj.id, key):
+            return None
+        text = bg.unread_text(pending=pend,
+                              controller_hint=_bg_wake_hint(proj, tid))
+        keys = [{"thread_id": tid, "tool_use_id": str(it.get("tool_use_id") or ""),
+                 "batch": True} for it in pend if it.get("tool_use_id")]
+        return text, keys
+
+    def _bg_wake_pending_register(pid: str, tid: str, kind: str, payload: dict) -> None:
+        """主控 running 时登记断候结果（2026-11-01）：池脉冲周期复查兜底用。
+
+        只登记事实、**不记账**（记账 = 已唤醒过，复查的 already_woken 会拦掉）。
+        批量键（触发点 2）加 "batch:" 前缀 + 排序拼接，复查按同口径回查。
+        """
+        if kind == "chat.background_unread":
+            cid = "batch:" + "|".join(sorted(
+                str(it.get("tool_use_id") or "") for it in (payload.get("pending") or [])
+                if isinstance(it, dict) and it.get("tool_use_id")))
+        else:
+            cid = str(payload.get("tool_use_id") or "")
+        if not cid:
+            return
+        pending = getattr(app.state, "bg_wake_pending", None)
+        if pending is None:
+            pending = {}
+            app.state.bg_wake_pending = pending
+        key = f"{tid}:{cid}"
+        pending[key] = {"pid": pid, "tid": tid, "kind": kind,
+                        "payload": payload, "at": time.time()}
+
+    def _bg_result_persisted(proj, tid: str, cid: str) -> bool:
+        """断候结果是否已真实落库（该 tool_use_id 存在非「[后台继续]」占位的行）。
+
+        占位（`_PROBE_PENDING`）先落库、真实结果以同 id **后写优先**续写——最后
+        一条 tool 行不以占位开头 ⇔ worker 已把真实结果写完。
+        """
+        try:
+            row = proj.bb.conn.execute(
+                "SELECT content FROM chat_messages WHERE thread_id=? AND role='tool'"
+                " AND tool_use_id=? ORDER BY id DESC LIMIT 1",
+                (tid, cid)).fetchone()
+        except Exception:  # noqa: BLE001 —— 读不到按未落库，下周期再看
+            return False
+        if row is None or not (row["content"] or ""):
+            return False
+        return not str(row["content"]).startswith("[后台继续]")
+
+    def _bg_wake_pending_retry(pid: str, proj, tid: str) -> None:
+        """池脉冲周期兜底（2026-11-01 唤醒盲区修复）：主控已 idle + 断候结果已
+        落库 + 未记账 → 补达唤醒。最坏延迟一个池脉冲周期（5 分钟）。
+
+        覆盖盲区：断候若落在轮次尾部，主控收尾后 overflow 随实例销毁，触发点
+        1（worker 完成时主控 running → skip）与触发点 2（收尾时结果未回 → 不广播）
+        双双错过——这里补上周期复查。主控还在跑 / 结果未落库 → 等下一周期。
+        """
+        from core.chat import background_wake as bg
+        from core.chat import store as chat_store
+        pending = getattr(app.state, "bg_wake_pending", None)
+        if not pending:
+            return
+        hits = [(k, v) for k, v in pending.items() if v.get("tid") == tid]
+        if not hits:
+            return
+        thread = chat_store.get_thread(proj.bb, tid)
+        if thread is None:
+            for k, _ in hits:
+                pending.pop(k, None)        # 线程已删 → 丢弃
+            return
+        if str(thread.get("status") or "") == "running":
+            return                          # 还在跑：等它自己的 overflow / 下周期
+        if _thread_recently_stopped(proj, tid):
+            return                          # 人工停止的会话不自动唤醒
+        for k, item in hits:
+            kind = str(item.get("kind") or "")
+            payload = item.get("payload") or {}
+            # 单条断候结果先确认真实落库（worker 没写完就等下一周期）
+            if kind != "chat.background_unread":
+                cid = str(payload.get("tool_use_id") or "")
+                if not cid or not _bg_result_persisted(proj, tid, cid):
+                    continue
+            composed = _bg_wake_compose(proj, tid, kind, payload)
+            if composed is None:
+                pending.pop(k, None)        # 已记账/缺键 → 不再需要兜底
+                continue
+            text, dedupe_keys = composed
+            try:
+                for d in dedupe_keys:
+                    proj.bb.append_event(pid, bg.WAKE_EVENT, d,
+                                         session_id=None, author="expert-bg-wake")
+            except Exception:  # noqa: BLE001 —— 记账失败不阻断唤醒
+                log.exception("后台结果补达复查记账失败 pid=%s tid=%s", pid, tid)
+            pending.pop(k, None)
+            try:
+                _chat_launch_turn(pid, tid, text)
+            except HTTPException:
+                continue                    # 撞闸退场窗口：已记账，宁少勿扰
 
     def _maybe_bg_expert_wake(pid: str, tid: str, kind: str,
                               payload: dict) -> str:
@@ -2780,7 +2920,12 @@ def create_app(
         if thread.get("status") == "running":
             # 真的在跑：它自己的 overflow 通道会在下一个步边界补达。
             # **必须立刻返回**，不能等——真跑的轮次可能持续几十分钟。
-            return "skip:running"
+            # 但 2026-11-01 修复：断候若落在轮次尾部，主控收尾后 overflow 随
+            # 实例销毁，触发点 2 又因时序错过（worker 完成晚于收尾）——这条
+            # 结果再没人读。故登记**待补达**（不记账、不唤醒），由池脉冲周期
+            # 复查兜底（`_bg_wake_pending_retry`），最坏 5 分钟补达。
+            _bg_wake_pending_register(pid, tid, kind, payload)
+            return "skip:running:pending"
 
         # 到这里 DB 已不是 running，但本轮可能还在退场（`run()` 落完 idle 之后
         # 还有轮末 kb-iteration 等收尾工作，箱与 running 集合要到 finally 才清）。
@@ -2793,80 +2938,25 @@ def create_app(
                 break
             time.sleep(0.05)
 
-        if kind == "chat.expert.background_done":
-            cid = str(payload.get("tool_use_id") or "")
-            if not cid:
-                return "skip:empty"
-            if bg.already_woken(proj.bb, pid, cid):
-                return "skip:duplicate"
-            text = bg.done_text(
-                expert=str(payload.get("expert") or ""),
-                tool_use_id=cid,
-                result=str(payload.get("result_head") or ""),
-                controller_hint=_bg_wake_hint(proj, tid))
-            dedupe = {"thread_id": tid, "tool_use_id": cid,
-                      "expert": str(payload.get("expert") or "")}
-        elif kind == "chat.expert.event":
-            # 触发点 3（ctf-progress-wake，2026-10-31）：子线程**还在跑**、但
-            # 有进展（deliver / bb_add_finding）。去重键是 payload 里的
-            # tool_use_id——deliver 传的是「call_expert id + 交付序号」，每次
-            # 新交付都是新键；finding 传的是子线程那次 bb_add_finding 的调用 id。
-            cid = str(payload.get("tool_use_id") or "")
-            if not cid:
-                return "skip:empty"
-            if bg.already_woken(proj.bb, pid, cid):
-                return "skip:duplicate"
-            text = bg.progress_text(
-                kind=str(payload.get("kind") or "deliver"),
-                head=str(payload.get("head") or ""),
-                expert=str(payload.get("expert") or ""),
-                child_tid=str(payload.get("sub_thread_id") or ""),
-                controller_hint=_bg_wake_hint(proj, tid))
-            dedupe = {"thread_id": tid, "tool_use_id": cid,
-                      "kind": str(payload.get("kind") or "")}
-        else:
-            pending = payload.get("pending") or []
-            if not pending:
-                return "skip:empty"
-            # 整批一次唤醒：收尾时漏的多半同时回来，逐条唤醒会让主控反复起轮。
-            key = "|".join(sorted(str(it.get("tool_use_id") or "")
-                                  for it in pending if isinstance(it, dict)))
-            if not key:
-                return "skip:empty"
-            if bg.already_woken(proj.bb, pid, key):
-                return "skip:duplicate"
-            text = bg.unread_text(
-                pending=[it for it in pending if isinstance(it, dict)],
-                controller_hint=_bg_wake_hint(proj, tid))
-            dedupe = {"thread_id": tid, "tool_use_id": key,
-                      "count": len(pending)}
+        # 文案 + 去重键统一由 `_bg_wake_compose` 生成（唤醒路径与池脉冲复查
+        # 共用同一套逻辑，避免两处口径漂移）。None = 缺键或已记账唤醒过。
+        composed = _bg_wake_compose(proj, tid, kind, payload)
+        if composed is None:
+            return "skip:empty"
+        text, dedupe_keys = composed
 
         if not text:
             return "skip:notext"
         # 去重记账**先于**起轮：起轮失败也不重复唤醒（宁少勿扰；人还能手点）。
         #
-        # **触发点 2 必须按 tool_use_id 逐条记账**（2026-10-22）：两个触发点
-        # 的去重键必须同源。触发点 2 记一个「批量键」而触发点 1 查的是单条 id，
-        # 同一批结果就会被叫醒两轮（一轮来自收尾时、一轮来自 worker 的完成
-        # 事件）——主控凭空多跑一轮 LLM。逐条记 id 让两侧的 `already_woken`
-        # 互相看得见。
+        # 触发点 2 的 `dedupe_keys` 是**逐条 tool_use_id**（batch=True，见
+        # `_bg_wake_compose`）：两个触发点的去重键必须同源。记批量键而触发点
+        # 1 查单条 id，同一批结果会被叫醒两轮（一轮来自收尾时、一轮来自 worker
+        # 的完成事件）——主控凭空多跑一轮 LLM。逐条记 id 让两侧互相看得见。
         try:
-            if kind in ("chat.expert.background_done", "chat.expert.event"):
-                # 触发点 1/3：单条去重键一次记完（progress 的键已含交付序号，
-                # 每次新交付各自记账、各自可唤醒）。
-                proj.bb.append_event(pid, bg.WAKE_EVENT, dedupe,
+            for d in dedupe_keys:
+                proj.bb.append_event(pid, bg.WAKE_EVENT, d,
                                      session_id=None, author="expert-bg-wake")
-            else:
-                for it in pending:
-                    if not isinstance(it, dict):
-                        continue
-                    cid = str(it.get("tool_use_id") or "")
-                    if cid:
-                        proj.bb.append_event(
-                            pid, bg.WAKE_EVENT,
-                            {"thread_id": tid, "tool_use_id": cid,
-                             "batch": True},
-                            session_id=None, author="expert-bg-wake")
         except Exception:  # noqa: BLE001
             log.exception("后台结果补达记账失败 pid=%s tid=%s", pid, tid)
         # 起轮：**409 要重试**（2026-10-22 实测）。
@@ -2917,6 +3007,219 @@ def create_app(
 
     app.state.bg_expert_wake = _maybe_bg_expert_wake   # 测试直调口
     app.state.bg_expert_wake_attach = _attach_bg_expert_wake
+    app.state.bg_wake_pending_retry = _bg_wake_pending_retry  # 测试直调口
+
+    # ---------- CTF 线程池周期检查（ctf-pool-pulse-wake，2026-10-31） ----------
+    #
+    # Nan 要求：「每过 5 分钟检查一下池子，如果没有满 5 个就让 CTF 主控补；软提示，
+    # 不一定必须要求。」判据是 **running 子线程数 < 目标**——即使线程**总数**到顶
+    # （idle/退役线程占着名额），只要没在跑就该让线程忙起来或 retire 腾名额再派。
+    # 目标 = 分诊未决 1 条 / 分诊决后 5 条（与 runtime `_ctf_pool_target` 同口径）。
+    #
+    # 与 bg-wake 同款分工：这里是**周期轮询**（bg-wake 是事件驱动），因为「池子
+    # 持续没满」没有事件、只能定时看。只发软提示（〔系统补达〕渲染成系统消息），
+    # 主控 running 时跳过（它自己的 ctf_dispatch/review 回执带脉冲）。
+    _POOL_PULSE_INTERVAL_S = 300
+    # 缺口没变化时至少隔两个周期（10 分钟）再提醒一次——running 数变过（主控补过/
+    # 有线程跑完）才立即提醒，否则每 5 分钟刷屏纯打扰。
+    _POOL_PULSE_REMIND_S = 600
+    _POOL_PULSE_EVENT = "chat.pool_pulse"
+    _POOL_PULSE_TARGET = 5
+
+    def _ctf_pool_target(proj, tid: str) -> int:
+        """池目标：分诊未决 1 / 分诊决后 5（从方向账本判分诊是否已结论）。
+
+        与 runtime `_ctf_pool_target` 同口径（`is_triage`+`triage_concluded`），
+        但这里不依赖 runtime 实例，直接读账本——账本坏了/没装配按 5（主控大概率
+        已越过首轮分诊）。
+        """
+        try:
+            from core.ctf.ledger import CtfLedger
+            from core.ctf.session import is_triage, triage_concluded
+            led = CtfLedger(proj.bb, proj.id, tid)
+            if any(is_triage(str(g.get("subgoal") or ""))
+                   and triage_concluded(str(g.get("last_summary") or ""))
+                   for g in led.list_groups()):
+                return _POOL_PULSE_TARGET
+            return 1
+        except Exception:  # noqa: BLE001 —— 读不到按决后（5），别卡死提示
+            return _POOL_PULSE_TARGET
+
+    def _pool_pulse_should_skip(proj, pid: str, tid: str, running: int) -> bool:
+        """上次提示后缺口没变化且还没到提醒间隔 → 跳过（防每 5 分钟刷屏）。"""
+        try:
+            row = proj.bb.conn.execute(
+                "SELECT payload, created_at FROM events WHERE project_id=?"
+                " AND kind=? AND json_extract(payload, '$.thread_id')=?"
+                " ORDER BY id DESC LIMIT 1",
+                (pid, _POOL_PULSE_EVENT, tid)).fetchone()
+        except Exception:  # noqa: BLE001 —— 读不到就当没提示过，照常提醒
+            return False
+        if row is None:
+            return False
+        try:
+            payload = json.loads(row["payload"] or "{}")
+            last_running = int(payload.get("running") or -1)
+            last_at = payload.get("at") or 0.0
+        except (ValueError, TypeError):
+            return False
+        if last_running != running:
+            return False                      # 缺口有变化（主控补过/线程跑完）→ 提醒
+        if last_at and time.time() - float(last_at) < _POOL_PULSE_REMIND_S:
+            return True                       # 缺口没变且未到间隔 → 跳过
+        return False
+
+    def _pool_pulse_text(running: int, target: int, total: int, capped: bool) -> str:
+        from core.chat.background_wake import WAKE_TAG
+        lines = [f"{WAKE_TAG}线程池未满：当前 running {running} / 目标 {target} 条"]
+        if capped:
+            lines.append("子线程总数已到上限（8），但**正在跑的不足**——让空闲线程"
+                         "忙起来或清掉腾名额：同专家空闲直接 `call_expert(…, "
+                         "thread_id=…)` 续跑；已完成使命（分诊/判死）的线程系统会"
+                         "自动回收，也可用 `retire_expert` 手动清。")
+        else:
+            lines.append("池子有空缺：`ctf_review` 看方向，补派新方向或给现有方向"
+                         "加一条竞速线程（池子没满可同方向「抽卡」）。")
+        lines.append("**这是软提示，非强制**：所有方向都已探尽或正在收尾时忽略即可。")
+        return "\n".join(lines)
+
+    def _thread_recently_stopped(proj, tid: str) -> bool:
+        """线程最近一次收尾是「中断墓碑」（人工停止/进程重启中断）→ 不自动唤醒。
+
+        **为什么必须有**（2026-10-31 实测 bug）：用户点「停止」后线程落回 idle，
+        池脉冲 5 分钟一查就把它当成「可唤醒的空闲主控」又拉起来——用户明确要停
+        的会话自己又跑了。判据 = 最后一条 assistant 是平台写的中断墓碑
+        （`is_interrupt_note`，如「（已按人类要求停止本轮执行…）」）；之后用户
+        再发消息/正常收尾，最后一条不再是墓碑 → 恢复可唤醒。
+        """
+        try:
+            row = proj.bb.conn.execute(
+                "SELECT content FROM chat_messages WHERE thread_id=?"
+                " AND role='assistant' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        except Exception:  # noqa: BLE001 —— 读不到按未停止（宁提示别静默）
+            return False
+        if row is None or not (row["content"] or ""):
+            return False
+        from core.chat import store as chat_store
+        return chat_store.is_interrupt_note(str(row["content"]))
+
+    def _ctf_challenge_ended(proj, tid: str) -> bool:
+        """主控绑定题目是否已终态（台账 solved）——已解出/已 conclude 的主控
+        不该再被池脉冲按全局池目标提示（2026-11-01 Nan 实测：drywell 已
+        ctf_conclude，池脉冲仍每 5 分钟提示「线程池未满」，主控自己都吐槽
+        「这条池子提示对本题失效」）。判据与 runtime `_solved_challenge_block`
+        同口径（`challenge_state.solved`），避免两处撕裂。"""
+        try:
+            from core.blackboard.challenge_flags import challenge_state
+            from core.chat import store as chat_store
+            cid = chat_store.resolve_challenge_asset_id(proj.bb, tid)
+            if not cid:
+                return False
+            return bool(challenge_state(proj.bb, proj.id, cid).get("solved"))
+        except Exception:  # noqa: BLE001 —— 读不到按未终态（宁提示不静默）
+            return False
+
+    def _pool_pulse_check(pid: str, proj) -> None:
+        """检查一个项目里的所有 CTF 主控线程：running < 目标 → 软提示（含运行中的主控）。"""
+        from core.chat import store as chat_store
+        from core.chat.runtime import CTF_CONTROLLER_ID, _MAX_CHILD_THREADS
+        try:
+            threads = chat_store.list_threads(proj.bb, pid, agent_id=CTF_CONTROLLER_ID)
+        except Exception:  # noqa: BLE001 —— 列表读失败跳过该项目
+            return
+        for th in threads:
+            tid = str(th.get("id") or "")
+            if not tid:
+                continue
+            # 该主控关闭了池脉冲开关（前端按钮）→ 跳过
+            if not th.get("pool_pulse_on", True):
+                continue
+            # 最近被人工停止/进程中断 → 用户明确不要它自动跑，不唤醒
+            if _thread_recently_stopped(proj, tid):
+                continue
+            # 题目已终态（solved/concluded，2026-11-01 Nan 实测）：主控已
+            # ctf_conclude 收尾，池脉冲仍按全局池目标提示「线程池未满」纯噪音。
+            # 与手动停止同语义：不再自动打扰，等人类丢新题/新消息再说。
+            if _ctf_challenge_ended(proj, tid):
+                continue
+            try:
+                running = chat_store.count_running_children(proj.bb, pid, tid)
+            except Exception:  # noqa: BLE001 —— 数不出来跳过
+                continue
+            target = _ctf_pool_target(proj, tid)
+            if running >= target:
+                continue
+            if _pool_pulse_should_skip(proj, pid, tid, running):
+                continue
+            try:
+                total = chat_store.count_children(proj.bb, pid, tid)
+            except Exception:  # noqa: BLE001 —— 总数拿不到按未到顶
+                total = 0
+            text = _pool_pulse_text(running, target, total,
+                                    capped=total >= int(_MAX_CHILD_THREADS))
+            running_now = (str(th.get("status") or "") == "running"
+                           or tid in _chat_running_set())
+            if running_now:
+                # **运行中也要告诉它**（2026-10-31 Nan 要求）：投递箱 + 落库 user
+                # 消息（与 ask_expert 对 running 线程的排队投递同口径）——主控在
+                # 下一个可读点读到，不打断当前轮。
+                try:
+                    chat_store.append_message(proj.bb, tid, "user", text)
+                except Exception:  # noqa: BLE001 —— 落库失败不阻断投递
+                    log.exception("ctf 池脉冲投递落库失败 tid=%s", tid)
+                try:
+                    from core.chat import inbox as chat_inbox
+                    chat_inbox.post(tid, text)
+                except Exception:  # noqa: BLE001 —— 投递失败不阻断（落库已兜底）
+                    log.exception("ctf 池脉冲投递箱失败 tid=%s", tid)
+            else:
+                try:
+                    _chat_launch_turn(pid, tid, text)
+                except HTTPException:
+                    continue                       # 起轮撞闸（退场窗口）→ 下个周期再看
+            try:
+                proj.bb.append_event(
+                    pid, _POOL_PULSE_EVENT,
+                    {"thread_id": tid, "running": running, "target": target,
+                     "at": time.time()},
+                    session_id=None, author="ctf-pool-pulse")
+            except Exception:  # noqa: BLE001 —— 记账失败不影响提示本身
+                log.exception("ctf 池脉冲记账失败 pid=%s tid=%s", pid, tid)
+            # 待补达兜底复查（2026-11-01 唤醒盲区修复）：主控收尾后 worker 才
+            # 完成的结果，触发点 1/2 双双错过——这里借池脉冲周期兜底唤醒。
+            # 必须放在所有 continue 之后：开关关/人工停止/池已满等跳过语义一致。
+            try:
+                _bg_wake_pending_retry(pid, proj, tid)
+            except Exception:  # noqa: BLE001 —— 复查失败不影响池脉冲本身
+                log.exception("ctf 待补达复查失败 pid=%s tid=%s", pid, tid)
+
+    def _pool_pulse_loop() -> None:
+        while not app.state.pool_pulse_stop.wait(_POOL_PULSE_INTERVAL_S):
+            try:
+                for pid, proj in list(app.state.projects.items()):
+                    try:
+                        _pool_pulse_check(pid, proj)
+                    except Exception:  # noqa: BLE001 —— 单项目失败不拖垮整轮
+                        log.exception("ctf 池脉冲检查失败 pid=%s", pid)
+            except Exception:  # noqa: BLE001 —— 循环兜底，永不退出
+                log.exception("ctf 池脉冲周期检查异常")
+
+    app.state.pool_pulse_stop = threading.Event()
+    app.state.pool_pulse_thread = threading.Thread(
+        target=_pool_pulse_loop, name="ctf-pool-pulse", daemon=True)
+    app.state.pool_pulse_thread.start()
+
+    def _pool_pulse_shutdown() -> None:
+        app.state.pool_pulse_stop.set()
+
+    _add_shutdown_handler(_pool_pulse_shutdown)
+    app.state.pool_pulse_check = _pool_pulse_check   # 测试直调口
+    app.state.pool_pulse_target = _ctf_pool_target   # 纯逻辑直调口（测试）
+    app.state.pool_pulse_skip = _pool_pulse_should_skip
+    app.state.pool_pulse_text = _pool_pulse_text
+    app.state.pool_pulse_stopped = _thread_recently_stopped
+    app.state.pool_pulse_challenge_ended = _ctf_challenge_ended  # 纯逻辑直调口（测试）
+    app.state.pool_pulse_attach = lambda pid, proj: None  # 无事件订阅，直调口即可
 
 
     def _sweep_restarted_project(proj: Project) -> None:
@@ -11565,6 +11868,20 @@ def create_app(
             return ev
         return events.get(tid)
 
+    def _chat_hit_interrupt(tid: str) -> threading.Event:
+        """插话「立刻发送」打断信号（2026-11-01）：按线程复用的 Event，端点
+        set、主控 ChatTurn 的 `should_cancel` 读——中断主控 LLM 调用回步边界
+        读插话，不落墓碑、不连坐并行子代理。跨轮复用（轮首 clear）。"""
+        events = getattr(app.state, "chat_hit_interrupts", None)
+        if events is None:
+            events = {}
+            app.state.chat_hit_interrupts = events
+        ev = events.get(tid)
+        if ev is None:
+            ev = threading.Event()
+            events[tid] = ev
+        return ev
+
     def _chat_task_ident(tid: str):
         """读该轮后台线程的 OS 线程号（_run 启动时登记；未登记 → None）。"""
         ids = getattr(app.state, "chat_thread_idents", None)
@@ -11981,6 +12298,19 @@ def create_app(
         return chat_store.update_thread(proj.bb, tid,
                                         web_search=bool(body.enabled))
 
+    @app.put("/api/chat/threads/{tid}/pool-pulse")
+    def chat_thread_set_pool_pulse(tid: str, body: WebSearchIn):
+        """线程级 CTF 池脉冲开关（v54，ctf-pool-pulse-wake，2026-10-31）。
+
+        工作台每主控按钮的落点：关（enabled=false）= 该 CTF 主控不再被 5 分钟
+        池子周期检查唤醒/提示补派（即使池子没满也不打扰）；开 = 恢复。"""
+        from core.chat import store as chat_store
+        proj = _project(_pid_of_chat(tid))
+        if chat_store.get_thread(proj.bb, tid) is None:
+            raise HTTPException(404, f"线程不存在: {tid}")
+        return chat_store.update_thread(proj.bb, tid,
+                                        pool_pulse_on=bool(body.enabled))
+
     @app.put("/api/chat/threads/{tid}/llm")
     def chat_thread_set_llm(tid: str, body: SwitchLlmIn):
         """线程级模型覆写（v37）：该线程后续轮次按此模型跑（下一轮生效）。
@@ -12117,7 +12447,9 @@ def create_app(
                 if att_refs:
                     try:
                         from core.agent.loop import _attachment_lines
-                        _al = _attachment_lines(att_refs)
+                        # 插话附件：路径渲染用项目执行根绝对路径（2026-10-31），
+                        # 避免相对/`/workspace/` 形态在子线程工作区基准下错位。
+                        _al = _attachment_lines(att_refs, _exec_workspace(proj))
                         if _al:
                             hit_text = f"{hit_text}\n\n附件：\n" + "\n".join(_al)
                     except Exception:  # noqa: BLE001 —— 附件渲染失败退回纯文本
@@ -12182,6 +12514,8 @@ def create_app(
         running.add(tid)
         abort_ev = _chat_abort_event(tid, create=True)
         abort_ev.clear()
+        hit_ev = _chat_hit_interrupt(tid)
+        hit_ev.clear()
 
         def _run() -> None:
             try:
@@ -12217,6 +12551,13 @@ def create_app(
                     mcp_bridge=_chat_bridge(proj),
                     expert_names=expert_names,
                     abort_event=abort_ev,
+                    # 线程级中止注册表（2026-10-31）：子代理构造时 setdefault
+                    # 自己的中止事件，与 stop 端点 `_chat_abort_event(sub_id)`
+                    # 同一份字典——单独停子线程才停得住。
+                    abort_events=(getattr(app.state, "chat_abort_events", None)),
+                    # 插话「立刻发送」打断（2026-11-01）：只中断本线程 LLM 调用，
+                    # 回步边界立刻读插话继续；子代理不传此信号 → 不连坐。
+                    hit_interrupt=hit_ev,
                     owner_tags=proj.bb.owner_tags(pid),
                     rule_profiles=cfg.get("rule_profiles"),
                     artifacts_dir=proj.artifacts_dir,
@@ -12301,7 +12642,18 @@ def create_app(
             if thread is None:
                 raise HTTPException(404, f"线程不存在: {tid}")
             if thread.get("status") == "running":
-                # 只清这一个 tid，其余 running 保持不动（skip_ids=除 tid 外全部）
+                # 子代理同步跑在主控线程里（2026-10-31 bug 修复）：子线程没有
+                # 自己的后台 worker，不在 chat_running 集合。父线程在跑 ⇔ 子代理
+                # 此刻正在执行——此时若走下方「僵尸归位」只改 DB（idle+墓碑）而
+                # 不中止执行，子代理继续跑完、继续落消息，前端却已不显示 running
+                # （「停了还在跑」假象）。正确做法：set 子线程自己的中止事件，
+                # 让子代理步间检查（`_aborted`，含 parent_abort_event）协作式退出，
+                # 由 `ChatStopped` 收尾落「已停止」+ 归位 idle。
+                parent = str(thread.get("parent_thread_id") or "")
+                if parent and parent in _chat_running_set():
+                    _chat_abort_event(tid, create=True).set()
+                    return
+                # 真僵尸（进程重启 / 后台线程被硬杀）：原有归位逻辑
                 others = {r["id"] for r in proj.bb.conn.execute(
                     "SELECT id FROM chat_threads WHERE status='running'").fetchall()}
                 others.discard(tid)
@@ -12312,6 +12664,14 @@ def create_app(
             return
         ev = _chat_abort_event(tid, create=True)
         ev.set()
+
+    @app.post("/api/chat/threads/{tid}/hit-immediate", status_code=204)
+    def chat_hit_immediate(tid: str):
+        """插话「立刻发送」打断（2026-11-01）：中断该线程**当前 LLM 调用**，
+        让它立刻回步边界读插话继续——**不是停止**（不落墓碑），也不连坐
+        并行子代理（`hit_interrupt` 只挂在本线程的 ChatTurn 上）。"""
+        _pid_of_chat(tid)                     # 线程不存在 → 404
+        _chat_hit_interrupt(tid).set()
 
     # ---------- 情报面板（E9，全局模块，DESIGN.md §16；与项目黑板无关） ----------
 
