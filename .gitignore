@@ -93,3 +93,19 @@ docs/
 # 本地调试探针脚本与临时输出（勿入库）
 .tmp_*.py
 .tmp_*.txt
+
+# 提交治理（2026-11-03）：以下为本地生成/可重建内容，已从索引移除，勿再入库
+# Node 依赖（npm ci 可重建）
+node_modules/
+# 旧前端构建产物（仅本地保留，当前构建目录 dist/ 已在上面忽略）
+webui/dist_old*/
+# pytest 临时工作区（--basetemp 的另一种命名）
+.pytest-tmp*/
+# 本地调试脚本
+scratch/
+scripts/_tmp_*.py
+# 外部 MCP server 本地安装（jadx-mcp：第三方源码 + jar/zip，不随仓库分发）
+mcp-servers/jadx-mcp/
+# searxng 运行时生成的密钥文件（真实值仅本地保留）
+config/searxng/settings.yml.secret
+config/searxng/settings.yml.relay-secret
