@@ -64,7 +64,6 @@ from core.chat.origin import LABEL_FLAG_LEDGER, tag as origin_tag
 from core import assetimport
 from core import fofa as fofa_mod
 from core.integrations import feishu as feishu_mod
-from core.integrations.ctf_agent import make_runner as make_ctf_agent_runner
 from core.intel import config as intel_config
 from core.intel import vault as intel_vault
 from core.intel import reader as reader_mod
@@ -568,7 +567,7 @@ class ChallengeFlagIn(BaseModel):
     flag: str = Field(min_length=1, max_length=2000)
     source: str = Field("", max_length=2000)
     verdict: str = Field("accepted")   # accepted / pending / rejected
-    # 这条对应题面第几条 flag 的提示（0 基；-1=未指定，确认时按顺序推断）。
+    # 这条对应题面第几条（0 基；-1=未绑定，台账显示「未标注题面」）。
     # 有它才能把「题面要求」一并告诉正在跑的 agent（flag-hint，2026-10-21）。
     hint_index: int = Field(-1, ge=-1, le=49)
 
@@ -579,15 +578,14 @@ class ChallengeFlagDecideIn(BaseModel):
     reason: str = Field("", max_length=500)
 
 
+class ChallengeFlagHintIn(BaseModel):
+    """PATCH /api/challenges/{aid}/flags/{fid}/hint：人工改题面绑定。"""
+    hint_index: int = Field(..., ge=-1, le=49)
+
+
 class ChallengeAbandonIn(BaseModel):
     """POST /api/challenges/{aid}/abandon：标记放弃 / 撤销放弃。"""
     abandoned: bool = True
-
-
-class CtfAgentRunIn(BaseModel):
-    provider: str | None = None
-    model: str | None = None
-    no_submit: bool = True
 
 
 class EngineIn(BaseModel):
@@ -646,12 +644,14 @@ class SampleLinkIn(BaseModel):
 
 
 class WorkspacePathIn(BaseModel):
-    """POST .../workspace/path：设置/清除项目执行工作区目录（2026-10-30）。
+    """POST .../workspace/path：设置/清除执行工作区目录（2026-10-30）。
 
-    directory 必须是绝对路径（校验同 SampleLinkIn）；null/空串 = 清除，
-    恢复项目默认工作区（workspaces/<slug>/）。不复制、不扫描，只写 meta.workspace。
+    directory 必须是绝对路径（校验同 SampleLinkIn）；null/空串 = 清除。
+    `thread_id` 缺省 = 项目级（写 meta.workspace）；给定 = **线程级**（v55，
+    2026-11-02），只影响该主控线程及其子专家线程，清除后回退项目级。
     """
     directory: str | None = Field(default=None, max_length=4096)
+    thread_id: str | None = Field(default=None, max_length=64)
 
 
 class FofaConfigIn(BaseModel):
@@ -1376,7 +1376,10 @@ def _solved_notice(proj, challenge_id: str, flag_row: dict, *,
     if briefs:
         head.append(f"**已确认 {got}/{quota} 条**（人工核对过，这些不用再找了）：")
         for b in briefs:
-            line = f"  - 第 {b['index']} 条：`{b['flag']}`"
+            # 序号可能为空（未绑定题面）——不能 f-string 成「第 None 条」。
+            seq = b.get("index")
+            line = (f"  - 第 {seq} 条：`{b['flag']}`" if seq
+                    else f"  - `{b['flag']}`（未标注题面）")
             if b.get("hint"):
                 line += f"\n    题面要求：{b['hint']}"
             head.append(line)
@@ -1517,9 +1520,6 @@ def _challenge_summary(proj, rows: list[dict]) -> list[dict]:
             "abandoned": bool(st.get("abandoned")),
             # 主控主动收尾（ctf_conclude）：不再派工，但**不是**解出。
             "concluded": bool(st.get("concluded")),
-            # 同题内前缀互不相同的 accepted flag（非空 = 至少一条是假的，
-            # 前端应显红「格式冲突」，别让用户以为已经解出）。
-            "flag_conflict": list(st.get("conflict") or []),
             "over_quota": bool(st.get("over_quota")),
             "flags": list(st.get("flags") or []),
             "attachment_count": len(atts),
@@ -3891,16 +3891,12 @@ def create_app(
     def _package_store() -> SamplePackageStore:
         return app.state.sample_packages
 
-    def _exec_workspace(proj: Project) -> Path:
-        """执行工作区（2026-10-24「选择分析包 = 工作区」；2026-10-30 加 meta.workspace）。
+    def _project_workspace(proj: Project) -> Path:
+        """项目级执行工作区（2026-10-24 / 2026-10-30 口径）。
 
-        优先级：`meta["workspace"]`（「工作区」按钮设置的外部目录，仍存在则用之）
+        优先级：`meta["workspace"]`（项目级「工作区」设置，仍存在则用之）
         → 关联目录包（用户自选的大文件夹，即本项目的执行根）→ 项目工作区。
         目录不可用时逐级回退，存量项目零影响。
-
-        只换**执行根**（cwd/scratch/pathguard 边界）；平台自有数据目录（黑板、
-        快照、decompiler 缓存、sample_packages 元数据）仍固定在 `proj.path`——
-        那些是平台不变量，不能随用户目录漂移，也不能被写进用户的原始目录。
         """
         ws = str(proj.meta.get("workspace") or "").strip()
         if ws:
@@ -3915,6 +3911,48 @@ def create_app(
             log.exception("解析执行工作区失败 project=%s", proj.id)
             linked = None
         return Path(linked) if linked is not None else Path(proj.path)
+
+    def _thread_workspace(proj: Project, thread: dict | None) -> Path | None:
+        """线程级工作区（v55，2026-11-02）：沿 parent_thread_id 向上找显式设置。
+
+        子专家线程自己不落路径（`workspace=''`），父主控改目录后自动跟随；
+        父链都没有显式值 → None（交回项目级解析）。
+        """
+        from core.chat import store as chat_store
+        cur = thread
+        for _ in range(8):  # 防脏数据成环；spawn 深度本身是 1
+            if not cur:
+                return None
+            ws = str(cur.get("workspace") or "").strip()
+            if ws:
+                try:
+                    p = Path(ws)
+                    if p.is_dir():
+                        return p
+                except OSError:
+                    pass
+            parent = str(cur.get("parent_thread_id") or "").strip()
+            if not parent:
+                return None
+            cur = chat_store.get_thread(proj.bb, parent)
+        return None
+
+    def _exec_workspace(proj: Project, thread: dict | None = None) -> Path:
+        """执行工作区（2026-10-24「选择分析包 = 工作区」；2026-10-30 项目级；
+        2026-11-02 线程级）。
+
+        优先级：线程显式目录 → 父主控线程显式目录（逐级向上）→ 项目级
+        （meta.workspace → 关联目录包 → 项目工作区）。目录不可用时逐级回退。
+
+        只换**执行根**（cwd/scratch/pathguard 边界）；平台自有数据目录（黑板、
+        快照、decompiler 缓存、sample_packages 元数据）仍固定在 `proj.path`——
+        那些是平台不变量，不能随用户目录漂移，也不能被写进用户的原始目录。
+        """
+        if thread is not None:
+            p = _thread_workspace(proj, thread)
+            if p is not None:
+                return p
+        return _project_workspace(proj)
 
     def _package_target_job_running(pid: str, package_id: str,
                                     version_id: str, target_id: str) -> bool:
@@ -6062,6 +6100,28 @@ def create_app(
                 reason="人工已确认 flag")
         return row
 
+    @app.patch("/api/challenges/{asset_id}/flags/{flag_id}/hint")
+    def set_challenge_flag_hint(asset_id: str, flag_id: str,
+                                body: ChallengeFlagHintIn):
+        """人工改「这条 flag 对应题面第几条」（-1=解除绑定）。
+
+        题面序号由**人**定：agent 传的 `hint_index` 只经过来源文本核对，
+        对不上就记 -1；人工在台账详情里可以随时改绑，改完立刻按新序号
+        参与「已确认清单」注入与前端排序。
+        """
+        from core.blackboard.challenge_flags import set_flag_hint
+        pid = _pid_of_asset(asset_id)
+        proj = _project(pid)
+        row = proj.bb.conn.execute(
+            "SELECT challenge_id FROM challenge_flags WHERE id=? AND project_id=?",
+            (flag_id, pid)).fetchone()
+        if row is None or str(row["challenge_id"]) != asset_id:
+            raise HTTPException(404, f"flag 记录不存在于该题目: {flag_id}")
+        try:
+            return set_flag_hint(proj.bb, pid, flag_id, body.hint_index)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+
     def _notify_project_chat_turns(pid: str, text: str | None = None, *,
                                    asset_id: str | None = None,
                                    flag_row: dict | None = None,
@@ -6156,58 +6216,6 @@ def create_app(
         except ValueError as e:
             raise HTTPException(422, str(e)) from e
         return _challenge_summary(proj, [row])[0]
-
-    @app.post("/api/challenges/{asset_id}/ctf-agent")
-    def start_ctf_agent(asset_id: str, body: CtfAgentRunIn):
-        """启动独立 CTF-Agent 单题 worker，共用 CyberStrike 供应商配置。
-
-        运行始终为 no-submit；flag 只作为候选返回，提交需另行审批。
-        """
-        pid = _pid_of_asset(asset_id)
-        proj = _project(pid)
-        challenge = proj.bb.get_asset(asset_id)
-        if challenge is None or challenge.get("type") != CHALLENGE_TYPE:
-            raise HTTPException(404, f"题目不存在: {asset_id}")
-        summary = _challenge_summary(proj, [challenge])[0]
-        attachments: list[dict[str, Any]] = []
-        meta = _loads_meta(challenge)
-        for aid in meta.get("attachment_ids") or []:
-            art = proj.bb.get_artifact(pid, str(aid))
-            if art is None or art.get("kind") != "attachment":
-                continue
-            art_meta = _loads_meta(art)
-            source = _inside(proj, art["path"])
-            attachments.append({"path": str(source), "name": art_meta.get("original_name")})
-        # challenge asset 的直接附件若带有 artifact_id/path，也纳入 worker。
-        for item in summary.get("attachments", []):
-            item_meta = item.get("meta") or {}
-            aid = item_meta.get("artifact_id")
-            if aid:
-                art = proj.bb.get_artifact(pid, str(aid))
-                if art:
-                    attachments.append({"path": str(_inside(proj, art["path"])),
-                                        "name": item.get("value")})
-            elif item.get("type") == "binary":
-                # 原生 binary 资产通常以 sha256 指向 artifacts/<sha> 的附件文件。
-                found = proj.bb.conn.execute(
-                    "SELECT path FROM artifacts WHERE project_id=? AND sha256=? "
-                    "AND kind IN ('attachment','sample') LIMIT 1",
-                    (pid, str(item.get("value") or ""))).fetchone()
-                if found:
-                    attachments.append({"path": str(_inside(proj, found["path"])),
-                                        "name": Path(found["path"]).name})
-        try:
-            runner, job_meta = make_ctf_agent_runner(
-                challenge=summary, attachments=attachments,
-                provider_store=app.state.llm_store,
-                provider_name=body.provider, model=body.model,
-                workspace=_inside(proj, ".tmp", "ctf-agent"))
-        except (ProviderError, ValueError) as e:
-            raise HTTPException(422, str(e)) from e
-        job_id = app.state.jobs.submit("ctf-agent", runner,
-                                       meta={"project_id": pid, **job_meta})
-        return {"job_id": job_id, "no_submit": True, "provider": job_meta["provider"],
-                "model": job_meta["model"]}
 
     def _pid_of_asset(asset_id: str) -> str:
         for proj in store.list_projects():
@@ -6535,29 +6543,40 @@ def create_app(
         return {"job_id": job_id, "directory": directory}
 
     @app.get("/api/projects/{pid}/workspace/path")
-    def get_workspace_path(pid: str):
-        """当前生效的执行工作区（2026-10-30）：前端打开项目即显示绝对路径。
+    def get_workspace_path(pid: str, thread_id: str | None = Query(default=None)):
+        """当前生效的执行工作区（2026-10-30；2026-11-02 加线程级）。
 
-        与 set_workspace_path 的响应同构：`workspace`=「工作区」按钮显式设置的
-        目录（未设置 null），`exec_workspace`=**实际生效**的执行工作区根
-        （`_exec_workspace` 三级回退：meta.workspace → 关联目录包 → 项目目录）。
-        读操作，不落事件。
+        `thread_id` 给定 → 返回该主控线程的显式设置与生效根（未设置时沿父链/
+        项目级继承）；缺省 → 项目级。响应同构：`workspace`=显式设置目录（未设置
+        null），`exec_workspace`=实际生效根。读操作，不落事件。
         """
         proj = _project(pid)
-        return {"workspace": (str(proj.meta.get("workspace") or "").strip() or None),
-                "exec_workspace": str(_exec_workspace(proj).resolve())}
+        thread = None
+        if thread_id:
+            from core.chat import store as chat_store
+            thread = chat_store.get_thread(proj.bb, thread_id)
+            if thread is None or str(thread.get("project_id")) != pid:
+                raise HTTPException(404, f"线程不存在: {thread_id}")
+        explicit = ((str(thread.get("workspace") or "").strip() or None)
+                    if thread is not None else
+                    (str(proj.meta.get("workspace") or "").strip() or None))
+        return {"workspace": explicit,
+                "exec_workspace": str(_exec_workspace(proj, thread).resolve()),
+                **({"thread_id": thread_id} if thread_id else {})}
 
     @app.post("/api/projects/{pid}/workspace/path")
     def set_workspace_path(pid: str, body: WorkspacePathIn):
-        """设置项目执行工作区目录（2026-10-30，项目开发轨配套，全轨可用）。
+        """设置执行工作区目录（2026-10-30 项目级；2026-11-02 线程级）。
 
         把任意已存在目录设为 agent 会话的 cwd/scratch/写边界根——不复制、
-        不扫描（区别于「选择分析包」：不生成包身份哈希/版本元数据），只写
-        meta.workspace。directory=null/空 = 清除，恢复项目默认工作区。
+        不扫描（区别于「选择分析包」：不生成包身份哈希/版本元数据）。
 
-        **立即全局生效**：写入后遍历 `app.state.agents` 刷新本项目所有内存
-        会话的 dispatcher 工作区（下一个工具调用即生效）；对话线程（ChatTurn）
-        每轮新构造时实时读 meta，无需刷新。正在执行的命令保持原 cwd 不受影响。
+        - **带 `thread_id`**：只写该线程的 `chat_threads.workspace`，同一项目里
+          其它主控互不影响；清除（null/空）= 回退继承父线程/项目级。
+        - **不带**：写 `projects.meta.workspace`（旧行为），并刷新本项目所有
+          内存 AgentSession 的 dispatcher 工作区。
+        对话线程（ChatTurn）每轮新构造时实时读线程/项目设置——**正在跑的轮次
+        仍用旧 cwd**，下一轮生效；正在执行的命令保持原 cwd 不受影响。
         """
         proj = _project(pid)
         directory = (body.directory or "").strip() or None
@@ -6566,6 +6585,20 @@ def create_app(
                 directory = str(_package_store().validate_link_directory(proj.path, directory))
             except SamplePackageError as exc:
                 raise HTTPException(422, str(exc)) from exc
+        if body.thread_id:
+            from core.chat import store as chat_store
+            thread = chat_store.get_thread(proj.bb, body.thread_id)
+            if thread is None or str(thread.get("project_id")) != pid:
+                raise HTTPException(404, f"线程不存在: {body.thread_id}")
+            thread = chat_store.update_thread(
+                proj.bb, body.thread_id, workspace=directory or "")
+            proj.bb.append_event(
+                pid, "workspace.set",
+                {"workspace": directory or "", "thread_id": body.thread_id,
+                 "by": "human"}, author="system")
+            return {"workspace": directory or None,
+                    "exec_workspace": str(_exec_workspace(proj, thread)),
+                    "thread_id": body.thread_id}
         app.state.store.update_workspace(pid, directory, project=proj)
         target = None if directory is None else Path(directory)
         for sid, agent in list(app.state.agents.items()):
@@ -7272,6 +7305,17 @@ def create_app(
             roots.append(_exec_workspace(proj))
         except Exception:  # noqa: BLE001 —— 工作区解析失败不拖垮文件打开
             log.exception("解析执行工作区失败 project=%s", proj.id)
+        # 线程级工作区（v55，2026-11-02）：同一项目多个主控各选外部目录时，
+        # 主控会话流里的文件卡（绝对路径）也要能点开；不带 thread_id 的端点
+        # 无从判断是哪个线程，故把本项目的线程目录一并纳入 scope。
+        try:
+            from core.chat import store as chat_store
+            for t in chat_store.list_threads(proj.bb, proj.id):
+                ws = str(t.get("workspace") or "").strip()
+                if ws and Path(ws).is_dir():
+                    roots.append(Path(ws))
+        except Exception:  # noqa: BLE001 —— 线程表异常不阻断文件打开
+            log.exception("收集线程工作区失败 project=%s", proj.id)
         for extra in (app.state.packs_root, app.state.tools_root):
             if extra:  # tools_root 可为 None（测试机不做工具探测）
                 roots.append(Path(extra))
@@ -12485,7 +12529,7 @@ def create_app(
                 # （后端 /files/open 收相对 scope 根的路径，2026-10-03；
                 #  2026-10-30 改为**执行工作区根**——否则「工作区」选了外部目录后
                 #  2s 轮询会把按钮显示打回项目根，绝对路径显示不住）
-                "work_dir": str(_exec_workspace(proj).resolve()),
+                "work_dir": str(_exec_workspace(proj, thread).resolve()),
                 "messages": chat_store.list_messages(proj.bb, tid, after_id=after_id)}
 
     @app.delete("/api/chat/threads/{tid}", status_code=204)
@@ -12561,9 +12605,9 @@ def create_app(
                 if att_refs:
                     try:
                         from core.agent.loop import _attachment_lines
-                        # 插话附件：路径渲染用项目执行根绝对路径（2026-10-31），
-                        # 避免相对/`/workspace/` 形态在子线程工作区基准下错位。
-                        _al = _attachment_lines(att_refs, _exec_workspace(proj))
+                        # 插话附件：路径渲染用**该线程生效工作区**绝对路径（2026-11-02
+                        # 线程级），避免相对/`/workspace/` 形态在子线程工作区基准下错位。
+                        _al = _attachment_lines(att_refs, _exec_workspace(proj, thread))
                         if _al:
                             hit_text = f"{hit_text}\n\n附件：\n" + "\n".join(_al)
                     except Exception:  # noqa: BLE001 —— 附件渲染失败退回纯文本
@@ -12648,7 +12692,7 @@ def create_app(
                                               session_id=session_id,
                                               author=author,
                                               timeout=resolve_headless_timeout(),
-                                              workspace=_exec_workspace(proj)),
+                                              workspace=_exec_workspace(proj, thread)),
                         global_cache_dir=app.state.decompiler_cache_dir,
                         ida_db_dir=proj.artifacts_dir / "decompiler-db",
                         ghidra_tmp_dir=proj.artifacts_dir / "ghidra-tmp")
@@ -12668,7 +12712,7 @@ def create_app(
                         _cid = chat_store.resolve_challenge_asset_id(
                             proj.bb, tid) or ""
                         if _cid:
-                            _ca = (Path(_exec_workspace(proj))
+                            _ca = (Path(_exec_workspace(proj, thread))
                                    / "challenges" / _cid / "artifacts")
                             _ca.mkdir(parents=True, exist_ok=True)
                             _main_artifacts = str(_ca)
@@ -12694,7 +12738,7 @@ def create_app(
                     owner_tags=proj.bb.owner_tags(pid),
                     rule_profiles=cfg.get("rule_profiles"),
                     artifacts_dir=_main_artifacts,
-                    exec_workspace=_exec_workspace(proj),
+                    exec_workspace=_exec_workspace(proj, thread),
                     browser_pool=(app.state.browser_pool
                                   if proj.track in ("pentest", "redteam", "ctf")
                                   else None),

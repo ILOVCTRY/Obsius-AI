@@ -239,14 +239,15 @@ export const api = {
     http<import("./types").ChallengeFlag>(`/api/challenges/${assetId}/flags/${flagId}`, {
       method: "PATCH", body: JSON.stringify(body),
     }),
+  /** 人工改「这条 flag 对应题面第几条」（-1 = 解除绑定）。 */
+  bindChallengeFlagHint: (assetId: string, flagId: string, hintIndex: number) =>
+    http<import("./types").ChallengeFlag>(`/api/challenges/${assetId}/flags/${flagId}/hint`, {
+      method: "PATCH", body: JSON.stringify({ hint_index: hintIndex }),
+    }),
   abandonChallenge: (assetId: string, abandoned = true) =>
     http<import("./types").ChallengeSummary>(`/api/challenges/${assetId}/abandon`, {
       method: "POST", body: JSON.stringify({ abandoned }),
     }),
-  startCtfAgent: (assetId: string, body: { provider?: string; model?: string } = {}) =>
-    http<{ job_id: string; no_submit: boolean; provider: string; model: string }>(
-      `/api/challenges/${assetId}/ctf-agent`, { method: "POST", body: JSON.stringify(body) }),
-  ctfAgentJob: (jobId: string) => http<Job>(`/api/jobs/${jobId}`),
 
   // ---------- 网络空间测绘（cyberspace-mapping M1+M2） ----------
   fofaConfig: () => http<FofaConfig>("/api/fofa/config"),
@@ -317,17 +318,23 @@ export const api = {
     http<SamplePackageLinkResponse>(`/api/projects/${pid}/sample-packages/link`, {
       method: "POST", body: JSON.stringify({ directory }),
     }),
-  /** 当前生效执行工作区（2026-10-30）：打开项目即拉，按钮显示绝对路径。
-   *  workspace=显式设置目录（未设置 null）；exec_workspace=实际生效根。 */
-  workspacePath: (pid: string) =>
-    http<{ workspace: string | null; exec_workspace: string }>(
-      `/api/projects/${pid}/workspace/path`),
-  /** 设置项目执行工作区目录（2026-10-30，对话框「工作区」按钮）：不复制不扫描，
-   *  立即对运行中会话生效（下一个工具调用即换目录）。directory=null 清除恢复默认。 */
-  setWorkspaceDir: (pid: string, directory: string | null) =>
-    http<{ workspace: string | null; exec_workspace: string }>(
+  /** 当前生效执行工作区（2026-10-30；2026-11-02 线程级）：打开项目/切换主控即拉。
+   *  threadId 给定 → 该线程的显式设置与生效根（未设置沿父链/项目级继承）；
+   *  缺省 → 项目级。workspace=显式设置目录（未设置 null）；exec_workspace=实际生效根。 */
+  workspacePath: (pid: string, threadId?: string | null) =>
+    http<{ workspace: string | null; exec_workspace: string; thread_id?: string }>(
+      `/api/projects/${pid}/workspace/path`
+      + (threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "")),
+  /** 设置执行工作区目录（2026-10-30；2026-11-02 线程级）：不复制不扫描。
+   *  带 threadId → 只影响该主控线程（及其子专家）；缺省 → 项目级。
+   *  directory=null 清除（线程级=回退继承，项目级=恢复默认）。 */
+  setWorkspaceDir: (pid: string, directory: string | null,
+                    threadId?: string | null) =>
+    http<{ workspace: string | null; exec_workspace: string; thread_id?: string }>(
       `/api/projects/${pid}/workspace/path`, {
-        method: "POST", body: JSON.stringify({ directory: directory ?? null }),
+        method: "POST",
+        body: JSON.stringify({ directory: directory ?? null,
+          thread_id: threadId || null }),
       }),
   uploadSamplePackage: (pid: string, file: File) => {
     const form = new FormData()

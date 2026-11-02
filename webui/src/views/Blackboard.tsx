@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { ChevronDown, ChevronRight } from "lucide-react"
 import { api } from "@/lib/api"
-import type { Asset, ChallengeFlagsResponse, ChallengeSummary, Finding, FindingCategory, FuncEntry, LlmProvider, Job } from "@/lib/types"
+import type { Asset, ChallengeFlag, ChallengeFlagsResponse, ChallengeSummary, Finding, FindingCategory, FuncEntry } from "@/lib/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -32,11 +32,13 @@ const IntentGraphLazy = lazy(() =>
   import("./reverse/intents/IntentGraphView").then((m) => ({ default: m.IntentGraphView })))
 
 // 函数库 tab 挂载条件（2026-10-16 收窄）：capabilities 含 binary **且轨道不是
-// 渗透/红队**。原判据只看 capabilities——但 directions_effective 的推导口径下，
+// 渗透/红队/CTF**。原判据只看 capabilities——但 directions_effective 的推导口径下，
 // 绑定 knowledge=null 的通才专家（如 _generalist）会让项目拿到**全量 kb 方向**
 // （含 binary），于是渗透项目也挂上了 funcs tab；而 func_kb 只由二进制分析产生，
-// 渗透/红队轨这个 tab 永远是空数据（用户实测截图要求去掉）。CTF 二进制题与
-// 逆向分析仍保留。判据从「能力」收窄为「能力 + 轨道」。
+// 渗透/红队轨这个 tab 永远是空数据（用户实测截图要求去掉）。CTF 轨 2026-11-02
+// 用户明确「函数库用不到」一并摘除；逆向分析仍保留。判据为「能力 + 轨道」。
+// 意图 tab 同因退役（CTF 轨后端已取消意图机制，2026-11-02）；CTF-Agent 前后端
+// 一并退役（同日的独立 worker 入口不再使用）。
 // 测绘 tab CTF 轨不挂载（2026-09-23 用户反馈：CTF 无资产收集场景，FOFA/表格导入用不上）。
 // compact 侧栏（直播间右侧窄栏）渗透轨不挂测绘/函数库（2026-09-26 用户要求：
 // 渗透项目右侧用不上这两个 tab；主黑板视图不受影响）。
@@ -49,10 +51,11 @@ export function Blackboard({ pid, compact = false, track, capabilities, defaultV
   const isCtf = isCtfTrack(track)
   const compactPentest = compact && track === "pentest"
   const tabs = [
-    "findings", "intents", "assets",
-    ...(isCtf && !compact ? ["ctf-agent"] as const : []),
+    "findings",
+    ...(isCtf ? [] : ["intents"] as const),
+    "assets",
     ...(!isCtf && !compactPentest ? ["mapping"] as const : []),
-    ...(capabilities?.includes("binary") && track !== "pentest"
+    ...(capabilities?.includes("binary") && !isCtf && track !== "pentest"
         && track !== "redteam" && !compactPentest ? ["funcs"] as const : []),
   ] as const
   const allTabs: readonly string[] = tabs
@@ -76,7 +79,7 @@ export function Blackboard({ pid, compact = false, track, capabilities, defaultV
         {tabs.map((t) => (
           <TabsTrigger key={t} value={t} className="rounded-none border-b-2 px-3 py-1.5 text-xs">
             {t === "findings" ? "发现" : t === "intents" ? "意图" : t === "assets" ? (isCtfTrack(track) ? "题目" : "资产")
-              : t === "ctf-agent" ? "CTF-Agent" : t === "mapping" ? "测绘" : "函数库"}
+              : t === "mapping" ? "测绘" : "函数库"}
           </TabsTrigger>
         ))}
       </TabsList>
@@ -95,11 +98,6 @@ export function Blackboard({ pid, compact = false, track, capabilities, defaultV
             无 parent 的行自然退化平铺 */}
         <Assets pid={pid} compact={compact} tree track={track} />
       </TabsContent>
-      {isCtf && !compact && (
-        <TabsContent value="ctf-agent" className="min-h-0 flex-1">
-          <CtfAgentPane pid={pid} />
-        </TabsContent>
-      )}
       {!isCtf && !compactPentest && (
         <TabsContent value="mapping" className="min-h-0 flex-1">
           {/* 网络空间测绘（cyberspace-mapping M1+M2）：FOFA 查询导入 + 表格导入；
@@ -107,7 +105,7 @@ export function Blackboard({ pid, compact = false, track, capabilities, defaultV
           {!compact && <MappingPane pid={pid} />}
         </TabsContent>
       )}
-      {capabilities?.includes("binary") && track !== "pentest"
+      {capabilities?.includes("binary") && !isCtf && track !== "pentest"
           && track !== "redteam" && !compactPentest && (
         <TabsContent value="funcs" className="min-h-0 flex-1"><Funcs pid={pid} /></TabsContent>
       )}
@@ -570,12 +568,6 @@ function ChallengeStateBadge({ cs }: { cs?: ChallengeSummary }) {
           已收尾·待确认
         </Badge>
       )}
-      {cs.flag_conflict.length > 0 && (
-        <Badge variant="outline" className="text-[10px] text-destructive"
-               title="同题内出现了前缀互不相同的 flag（至少一条是假的），需人工裁决后才能算解出">
-          格式冲突 {cs.flag_conflict.length} 条
-        </Badge>
-      )}
     </span>
   )
 }
@@ -634,10 +626,10 @@ function AssetTags({ tags }: { tags: string[] }) {
   )
 }
 
-function AssetRow({ a, indent = false, hasFinding, flag, onDelete, track, onSolve, onFlags, onEdit, cs }:
+function AssetRow({ a, indent = false, hasFinding, flag, onDelete, track, onFlags, onEdit, cs }:
                   { a: Asset; indent?: boolean; hasFinding?: boolean; flag?: string | null
                     onDelete?: (a: Asset) => void; track?: string
-                    onSolve?: (a: Asset) => void; onFlags?: (a: Asset) => void
+                    onFlags?: (a: Asset) => void
                     onEdit?: (a: Asset) => void
                     cs?: ChallengeSummary }) {
   const meta = a.meta ?? {}
@@ -671,13 +663,6 @@ function AssetRow({ a, indent = false, hasFinding, flag, onDelete, track, onSolv
             编辑
           </button>
         )}
-        {isCtfTrack(track) && isChallengeAsset(a, track) && onSolve && (
-          <button title="使用已配置的模型启动 CTF-Agent（不会提交 flag）"
-                  className="shrink-0 rounded border px-1.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
-                  onClick={(e) => { e.stopPropagation(); onSolve(a) }}>
-            求解
-          </button>
-        )}
         {/* 来源徽章（cyberspace-mapping M1：fofa=测绘 🛰 / xlsx|csv=文件导入 📥） */}
         {src === "fofa" && <span title="来源：FOFA 测绘导入" className="shrink-0 text-[10px]">🛰</span>}
         {(src === "xlsx" || src === "csv") && <span title={`来源：${src} 文件导入`} className="shrink-0 text-[10px]">📥</span>}
@@ -702,158 +687,6 @@ function AssetRow({ a, indent = false, hasFinding, flag, onDelete, track, onSolv
   )
 }
 
-function CtfAgentPane({ pid }: { pid: string }) {
-  const jobStorageKey = `cyberstrike:ctf-agent-job:${pid}`
-  const [challenges, setChallenges] = useState<Asset[]>([])
-  const [challengeError, setChallengeError] = useState("")
-  const [providers, setProviders] = useState<LlmProvider[]>([])
-  const [provider, setProvider] = useState("")
-  const [model, setModel] = useState("")
-  const [selected, setSelected] = useState("")
-  const [job, setJob] = useState<Job | null>(() => {
-    try {
-      const saved = window.localStorage.getItem(jobStorageKey)
-      return saved ? JSON.parse(saved) as Job : null
-    } catch {
-      return null
-    }
-  })
-  const [error, setError] = useState("")
-  const [clock, setClock] = useState(() => Date.now())
-  const activeProvider = providers.find((p) => p.name === provider)
-  // 赛制时间（ctf-pacing，2026-10-19）：`_pacing_context()` 读 `config.ctf.{deadline,tasks}`
-  // 把「这场还能花多久」注入系统提示。此前只能手改 project.json——留空则后端按
-  // 本线程已跑时长阶梯推断（有降级，不是必需项），故默认空、不阻塞求解。
-  const [deadline, setDeadline] = useState("")
-  const [tasks, setTasks] = useState("")
-  const [pacingSaved, setPacingSaved] = useState(false)
-  const [pacingErr, setPacingErr] = useState("")
-
-  const refreshChallenges = useCallback(async () => {
-    try {
-      const [dedicated, assets] = await Promise.all([api.challenges(pid), api.assets(pid)])
-      const challengeIds = new Set(dedicated.map((c) => c.id))
-      const legacyRoots = assets.filter((a) => !a.parent_id && a.type !== "challenge")
-      const merged = [...dedicated, ...legacyRoots.filter((a) => !challengeIds.has(a.id))]
-      setChallenges(merged)
-      setSelected((current) => merged.some((c) => c.id === current) ? current : "")
-      setChallengeError("")
-    } catch (e) {
-      setChallengeError(e instanceof Error ? e.message : String(e))
-    }
-  }, [pid])
-  useEffect(() => {
-    void refreshChallenges()
-    const refreshTimer = setInterval(() => { void refreshChallenges() }, 5000)
-    api.llmProviders().then((r) => {
-      const enabled = r.providers.filter((p) => p.enabled)
-      setProviders(enabled)
-      setProvider(r.default_provider || enabled[0]?.name || "")
-    }).catch((e) => setError(String(e)))
-    // 赛制时间回填（config.ctf）：deadline 原样（ISO8601 或 epoch 秒，后端 _to_epoch 都认）
-    api.getProject(pid).then((p) => {
-      const ctf = (p.config?.ctf ?? {}) as { deadline?: unknown; tasks?: unknown }
-      setDeadline(ctf.deadline == null ? "" : String(ctf.deadline))
-      setTasks(ctf.tasks == null ? "" : String(ctf.tasks))
-    }).catch(() => {})
-    return () => clearInterval(refreshTimer)
-  }, [pid, refreshChallenges])
-  useEffect(() => {
-    if (!job) {
-      window.localStorage.removeItem(jobStorageKey)
-      return
-    }
-    try {
-      window.localStorage.setItem(jobStorageKey, JSON.stringify(job))
-    } catch {
-      // 日志过大或浏览器存储不可用时，仍保留当前内存会话。
-    }
-  }, [job, jobStorageKey])
-  useEffect(() => {
-    if (!job || job.status !== "running") return
-    const refresh = () => api.ctfAgentJob(job.id).then(setJob).catch(() => {})
-    void refresh()
-    const timer = setInterval(refresh, 1500)
-    const clockTimer = setInterval(() => setClock(Date.now()), 1000)
-    return () => {
-      clearInterval(timer)
-      clearInterval(clockTimer)
-    }
-  }, [job?.id, job?.status])
-
-  const run = async () => {
-    if (!selected) { setError("请先选择一道题目"); return }
-    setError("")
-    try {
-      const started = await api.startCtfAgent(selected, { provider: provider || undefined, model: model || undefined })
-      setJob({ id: started.job_id, kind: "ctf-agent", status: "running", result: null, error: null })
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
-  }
-  // 赛制时间落 config.ctf：两栏都空 → 发 null 剥键（回落到后端的阶梯推断）。
-  // tasks 非正整数视为无效（后端 int() 会把它当 0 再走 ANCHOR_NTASKS 兜底，
-  // 静默接受一个错值比拒绝更糟）。
-  const savePacing = async () => {
-    setPacingErr(""); setPacingSaved(false)
-    const d = deadline.trim()
-    const t = tasks.trim()
-    if (t && !/^[1-9]\d*$/.test(t)) { setPacingErr("题量须为正整数"); return }
-    const ctf = (d || t) ? { ...(d ? { deadline: d } : {}), ...(t ? { tasks: Number(t) } : {}) } : null
-    try {
-      await api.patchProjectConfig(pid, { ctf })
-      setPacingSaved(true)
-      setTimeout(() => setPacingSaved(false), 1500)
-    } catch (e) { setPacingErr(e instanceof Error ? e.message : String(e)) }
-  }
-  const result = job?.result as { flags?: string[]; output?: string; runtime?: { root: string; python: string } } | null
-  const progress = job?.meta?.progress as { phase?: string; message?: string; lines?: number; log_tail?: string; started_at?: number } | undefined
-  const elapsed = progress?.started_at ? Math.max(0, Math.floor(clock / 1000 - progress.started_at)) : 0
-  const elapsedLabel = `${Math.floor(elapsed / 60)}分${elapsed % 60}秒`
-  return (
-    <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-5">
-      <div>
-        <h2 className="text-base font-semibold">CTF-Agent 单题求解</h2>
-        <p className="mt-1 text-xs text-muted-foreground">复用模型供应商配置，默认只生成候选 flag，不提交到 CTFd。</p>
-      </div>
-      <div className="grid gap-3 rounded-lg border p-4 md:grid-cols-3">
-        <label className="space-y-1 text-xs text-muted-foreground">题目<select className="mt-1 h-9 w-full rounded border bg-background px-2 text-sm text-foreground" value={selected} onChange={(e) => setSelected(e.target.value)}><option value="">选择题目</option>{challenges.map((c) => <option key={c.id} value={c.id}>{c.value}</option>)}</select></label>
-        <label className="space-y-1 text-xs text-muted-foreground">供应商<select className="mt-1 h-9 w-full rounded border bg-background px-2 text-sm text-foreground" value={provider} onChange={(e) => { setProvider(e.target.value); setModel("") }}><option value="">默认供应商</option>{providers.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}</select></label>
-        <label className="space-y-1 text-xs text-muted-foreground">模型<select className="mt-1 h-9 w-full rounded border bg-background px-2 text-sm text-foreground" value={model} onChange={(e) => setModel(e.target.value)}><option value="">默认模型</option>{(activeProvider?.models ?? []).map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
-        <Button className="md:col-span-3" onClick={run} disabled={!selected || !providers.length || job?.status === "running"}>启动求解</Button>
-      </div>
-      {/* 赛制时间（ctf-pacing）：注入系统提示「这场还能花多久」，进而缩放所有时间阈值。
-          留空 = 后端按本线程已跑时长阶梯推断（有降级路径），不是必填。 */}
-      <div className="grid gap-3 rounded-lg border p-4 md:grid-cols-3">
-        <div className="md:col-span-3">
-          <h3 className="text-sm font-medium">赛制时间</h3>
-          <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
-            填了才会把「剩余时间 / 收尾窗口」写进系统提示。截止时间支持
-            <code className="mx-1 rounded bg-muted/40 px-1">2026-10-20T18:00:00+08:00</code>
-            或 epoch 秒；题量用于按「总时长 ÷ 题量」缩放单题预算。两栏都留空 = 由后端按已跑时长推断赛制。
-          </p>
-        </div>
-        <label className="space-y-1 text-xs text-muted-foreground">比赛截止时间
-          <Input className="mt-1 h-9 text-sm" value={deadline} placeholder="留空 = 自动推断"
-                 onChange={(e) => setDeadline(e.target.value)} />
-        </label>
-        <label className="space-y-1 text-xs text-muted-foreground">题目总数
-          <Input className="mt-1 h-9 text-sm" value={tasks} placeholder="留空 = 63（锚定值）"
-                 inputMode="numeric" onChange={(e) => setTasks(e.target.value)} />
-        </label>
-        <div className="flex items-end gap-2">
-          <Button size="sm" className="h-9 text-xs" onClick={savePacing}>保存赛制</Button>
-          {pacingSaved && <span className="pb-2 text-[10px] text-primary">已保存 ✓</span>}
-        </div>
-        {pacingErr && <p className="text-[10px] text-(--status-error) md:col-span-3">{pacingErr}</p>}
-      </div>
-      {!providers.length && <p className="text-sm text-(--status-error)">没有启用的模型供应商，请到“设置 → 模型供应商”配置。</p>}
-      {!challenges.length && !challengeError && <p className="text-sm text-muted-foreground">当前项目暂无题目，请先在“题目”页添加题目。</p>}
-      {challengeError && <p className="text-sm text-(--status-error)">题目列表读取失败，已保留之前的数据：{challengeError}</p>}
-      {error && <p className="text-sm text-(--status-error)">{error}</p>}
-      {job && <div className="rounded-lg border p-4"><div className="flex items-center justify-between"><span className="text-sm font-medium">运行状态：{job.status === "running" ? `运行中 · ${progress?.phase ?? "准备中"}` : job.status}</span><span className="font-mono text-xs text-muted-foreground">{job.id}</span></div>{job.status === "running" && <><p className="mt-2 text-xs text-muted-foreground">{progress?.message || "等待 worker 输出…"} · 已运行 {elapsedLabel} · 已读取 {progress?.lines ?? 0} 行</p>{progress?.log_tail && <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap rounded bg-muted/30 p-3 text-xs">{progress.log_tail}</pre>}</>}{job.status === "done" && <><p className="mt-3 text-sm">Flag 候选：<span className="font-mono text-primary">{result?.flags?.length ? result.flags.join(", ") : "未发现"}</span></p>{result?.runtime && <p className="mt-1 break-all text-[10px] text-muted-foreground">Worker：{result.runtime.python}</p>}<pre className="mt-3 max-h-80 overflow-auto whitespace-pre-wrap rounded bg-muted/30 p-3 text-xs">{result?.output || "无输出"}</pre></>}{job.status === "error" && <p className="mt-3 whitespace-pre-wrap text-sm text-(--status-error)">{job.error}</p>}</div>}
-    </div>
-  )
-}
-
 export function Assets({ pid, compact, tree = false, track }: { pid: string; compact?: boolean; tree?: boolean; track?: string }) {
   const [items, setItems] = useState<Asset[]>([])
   const [type, setType] = useState("auto")   // E6：默认自动识别（修旧默认 binary bug）
@@ -873,10 +706,6 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
   const [graphFor, setGraphFor] = useState<Asset | null>(null)
   // 链路图里点开的发现（弹发现详情卡片，2026-10-14）
   const [graphFinding, setGraphFinding] = useState<Finding | null>(null)
-  const [ctfProvider, setCtfProvider] = useState("")
-  const [ctfJob, setCtfJob] = useState<Job | null>(null)
-  const [ctfBusy, setCtfBusy] = useState(false)
-  const [ctfError, setCtfError] = useState("")
   // 题目派生状态 + flag 台账（challenge-flag-ledger v47）：**flag 的唯一真值**。
   // 2026-10-19 接入——此前前端只扫 findings 的 evidence 猜 flag，而台账重构后
   // 正式 flag 的留痕 finding 是 unverified/intel，靠 findings 反查会全部落空。
@@ -885,6 +714,9 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
   const [flagsFor, setFlagsFor] = useState<Asset | null>(null)
   // 新建题目弹层（题目表单 v47）
   const [showCreate, setShowCreate] = useState(false)
+  // 赛制时间弹层（2026-11-02，原「CTF-Agent」tab 退役后迁到「题目」tab）：
+  // `config.ctf.{deadline,tasks}` 注入系统提示的「这场还能花多久」。
+  const [pacingOpen, setPacingOpen] = useState(false)
   // 编辑题目弹层（challenge-edit，2026-10-19）：`patchChallenge` 后端早已就绪
   // （`PATCH /api/challenges/{aid}`）但前端零消费——题目名/题面/方向/flag 数量
   // 填错了只能删了重建，而删除会连带删掉该题目下所有 flag 台账与发现。
@@ -907,28 +739,9 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
   }, [pid, track])
   useEffect(() => {
     refresh()
-    api.llmProviders().then((r) => {
-      const enabled = r.providers.filter((p) => p.enabled)
-      setCtfProvider(r.default_provider || enabled[0]?.name || "")
-    }).catch(() => {})
     const t = setInterval(refresh, 4000)
     return () => clearInterval(t)
   }, [refresh, pid])
-
-  useEffect(() => {
-    if (!ctfJob || ctfJob.status !== "running") return
-    const t = setInterval(() => api.ctfAgentJob(ctfJob.id).then(setCtfJob).catch(() => {}), 1500)
-    return () => clearInterval(t)
-  }, [ctfJob?.id, ctfJob?.status])
-
-  const startSolve = async (asset: Asset) => {
-    setCtfBusy(true); setCtfError("")
-    try {
-      const started = await api.startCtfAgent(asset.id, { provider: ctfProvider || undefined })
-      setCtfJob({ id: started.job_id, kind: "ctf-agent", status: "running", result: null, error: null })
-    } catch (e) { setCtfError(e instanceof Error ? e.message : String(e)) }
-    finally { setCtfBusy(false) }
-  }
 
   // 资产树拖拽重组（v38，2026-10-14）
   const onDragStart = (e: React.DragEvent, id: string) => {
@@ -1090,7 +903,7 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
       return visible.map((a) => (
         <AssetRow key={a.id} a={a} hasFinding={verifiedIds.has(a.id)} flag={flagByChallenge.get(a.id)} track={track}
                   cs={challengeMeta.get(a.id)}
-                  onDelete={!compact ? remove : undefined} onSolve={!compact ? startSolve : undefined}
+                  onDelete={!compact ? remove : undefined}
                   onFlags={!compact ? setFlagsFor : undefined}
                   onEdit={!compact ? setEditFor : undefined} />
       ))
@@ -1098,7 +911,6 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
     if (!tree) return items.map((a) => (
       <AssetRow key={a.id} a={a} hasFinding={verifiedIds.has(a.id)} flag={flagByChallenge.get(a.id)} track={track}
                 cs={challengeMeta.get(a.id)}
-                onSolve={!compact ? startSolve : undefined}
                 onFlags={!compact ? setFlagsFor : undefined}
                 onEdit={!compact ? setEditFor : undefined} />
     ))
@@ -1148,13 +960,6 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
                       className="shrink-0 rounded border px-1.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
                       onClick={(e) => { e.stopPropagation(); setEditFor(a) }}>
                 编辑
-              </button>
-            )}
-            {!compact && isCtfTrack(track) && isChallengeAsset(a, track) && (
-              <button title="使用已配置的模型启动 CTF-Agent（不会提交 flag）"
-                      className="shrink-0 rounded border px-1.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
-                      onClick={(e) => { e.stopPropagation(); startSolve(a) }}>
-                求解
               </button>
             )}
             {!compact && isChallengeAsset(a, track) && (
@@ -1220,6 +1025,11 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
             <>
               <span className="min-w-0 flex-1" />
               <button className="rounded border px-2 py-0.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                      title="赛制时间：截止时间 / 题目总数（注入系统提示，留空按已跑时长推断）"
+                      onClick={() => setPacingOpen(true)}>
+                赛制
+              </button>
+              <button className="rounded border px-2 py-0.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
                       onClick={() => setShowCreate(true)}>
                 + 新建题目
               </button>
@@ -1234,18 +1044,6 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
           {renderRows()}
         </div>
       </ScrollArea>
-      {!compact && isCtfTrack(track) && (ctfBusy || ctfJob || ctfError) && (
-        <div className="border-t border-primary/20 bg-primary/[0.04] px-3 py-2 text-[11px]">
-          {ctfBusy && <span className="text-muted-foreground">启动中…</span>}
-          {ctfJob && <span className={ctfJob.status === "error" ? "text-(--status-error)" : "text-muted-foreground"}>作业 {ctfJob.status}</span>}
-          {ctfJob?.status === "done" && (() => {
-            const result = ctfJob.result as { flags?: string[]; output?: string } | null
-            return <div className="mt-1 text-muted-foreground">候选 flag：{result?.flags?.length ? result.flags.join(", ") : "未发现"}{result?.output && <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-muted/30 p-1">{result.output}</pre>}</div>
-          })()}
-          {ctfJob?.status === "error" && <p className="mt-1 text-(--status-error)">{ctfJob.error}</p>}
-          {ctfError && <p className="mt-1 text-(--status-error)">{ctfError}</p>}
-        </div>
-      )}
       {!compact && (
         <div className="border-t p-2">
           <div className="flex gap-2">
@@ -1332,6 +1130,9 @@ export function Assets({ pid, compact, tree = false, track }: { pid: string; com
         />
       )}
 
+      {/* 赛制时间弹层（2026-11-02）：原 CTF-Agent tab 的「赛制」面板迁到这里 */}
+      {pacingOpen && <PacingDialog pid={pid} onClose={() => setPacingOpen(false)} />}
+
       {/* 编辑题目弹层（challenge-edit，2026-10-19）：补上 `patchChallenge` 的
           前端消费点——此前该接口零消费，题目信息填错只能删了重建。 */}
       {editFor && (
@@ -1384,6 +1185,116 @@ function Empty() {
   return <p className="py-6 text-center text-xs text-muted-foreground">暂无数据</p>
 }
 
+/** 单条 flag 详情弹层（2026-11-03 用户要求）：台账列表保持紧凑，点卡片才展开
+ *  完整信息——题面要求原文、来源/解题路径全文、变换链、判定者/时间/finding id，
+ *  并允许人工改「这条对应题面第几条」（-1=未标注）。
+ *
+ *  绑定只认显式 `hint_index`：不再按「已确认第几条」推断（那会把 B 题面的要求
+ *  贴到 A 题面的答案上，实测服务器取证整题偏移 2 条）。 */
+function FlagDetailDialog({ flag, hints, busy, onBind, onClose }: {
+  flag: ChallengeFlag
+  hints: string[]
+  busy: boolean
+  onBind: (hintIndex: number) => Promise<void>
+  onClose: () => void
+}) {
+  const cur = Number(flag.hint_index ?? -1)
+  const [idx, setIdx] = useState(cur)
+  const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState("")
+  useEffect(() => { setIdx(Number(flag.hint_index ?? -1)) }, [flag.id, flag.hint_index])
+  const hint = idx >= 0 && idx < hints.length ? (hints[idx] ?? "") : ""
+  const conf = Number.isFinite(flag.confidence) ? flag.confidence.toFixed(1) : "—"
+  const verdictText = flag.verdict === "accepted" ? "人工确认"
+    : flag.verdict === "rejected" ? "已否决" : "待复核"
+  const verdictCls = flag.verdict === "accepted" ? "text-(--viz-success)"
+    : flag.verdict === "rejected" ? "text-(--status-error)" : "text-(--status-approval)"
+  const save = async () => {
+    if (idx === cur) return
+    setSaving(true); setErr("")
+    try { await onBind(idx) } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally { setSaving(false) }
+  }
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4"
+         onClick={onClose}>
+      <div role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}
+           className="flex max-h-[80vh] w-full max-w-xl flex-col overflow-hidden rounded-lg border bg-popover shadow-xl">
+        <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2">
+          <span className="text-[10px] text-muted-foreground">flag 详情</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-sm">{flag.flag}</span>
+          <Badge variant="outline" className={cn("text-[10px]", verdictCls)}>{verdictText}</Badge>
+          <button type="button" className="shrink-0 rounded border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-accent"
+                  onClick={onClose}>关闭</button>
+        </div>
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3 text-[11px]">
+          <section className="rounded border px-2 py-1.5">
+            <div className="mb-1 text-muted-foreground">题面绑定（这条对应题面第几条 flag）</div>
+            {hints.length > 0 ? (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <select className="h-7 min-w-0 flex-1 rounded border bg-background px-1 text-[11px]"
+                          value={idx} onChange={(e) => setIdx(Number(e.target.value))}>
+                    <option value={-1}>未标注题面</option>
+                    {hints.map((h, i) => (
+                      <option key={i} value={i}>{`第 ${i + 1} 条：${h || "（题面未写提示）"}`}</option>
+                    ))}
+                  </select>
+                  <button type="button" disabled={busy || saving || idx === cur}
+                          className="shrink-0 rounded border px-2 py-1 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary disabled:opacity-40"
+                          onClick={() => void save()}>
+                    {saving ? "保存中…" : "保存绑定"}
+                  </button>
+                </div>
+                {err && <p className="mt-1 text-[10px] text-(--status-error)">{err}</p>}
+              </>
+            ) : (
+              <p className="text-muted-foreground">本题还没登记题面提示（在「编辑题目」里按行填写）。</p>
+            )}
+          </section>
+          <section className="rounded border px-2 py-1.5">
+            <div className="mb-0.5 text-muted-foreground">题面要求</div>
+            <p className="break-words text-foreground/85">{hint || "未标注题面"}</p>
+          </section>
+          <section className="rounded border px-2 py-1.5">
+            <div className="mb-0.5 text-muted-foreground">来源 / 解题路径</div>
+            <p className="whitespace-pre-wrap break-words text-foreground/85">
+              {flag.source?.trim() || "（空——这条没有登记解题路径）"}
+            </p>
+          </section>
+          <section className="rounded border px-2 py-1.5">
+            <div className="mb-0.5 text-muted-foreground">变换链（回环验证依据）</div>
+            <p className="break-words text-foreground/85">
+              {flag.transform?.trim() || "无（未做变换回环，仅形态判定）"}
+            </p>
+          </section>
+          <section className="grid grid-cols-2 gap-x-3 gap-y-1 rounded border px-2 py-1.5">
+            <span className="text-muted-foreground">判定者</span>
+            <span>{flag.judged_by === "human" ? "人工" : "AI"}</span>
+            <span className="text-muted-foreground">置信</span>
+            <span>{conf}</span>
+            <span className="text-muted-foreground">登记时间</span>
+            <span className="break-all">{flag.created_at || "—"}</span>
+            <span className="text-muted-foreground">更新时间</span>
+            <span className="break-all">{flag.updated_at || "—"}</span>
+            <span className="text-muted-foreground">题目</span>
+            <span className="break-all font-mono">{flag.challenge_id}</span>
+            <span className="text-muted-foreground">finding</span>
+            <span className="break-all font-mono">{flag.finding_id || "—"}</span>
+          </section>
+          {flag.verdict_reason && (
+            <section className="rounded border border-(--status-error)/40 bg-(--status-error)/5 px-2 py-1.5">
+              <div className="mb-0.5 text-muted-foreground">否决理由</div>
+              <p className="break-words text-(--status-error)">{flag.verdict_reason}</p>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** 题目 flag 台账弹层（challenge-flag-ledger v47，2026-10-19）。
  *
  * 这里是「人工标错 flag」唯一真正生效的地方——`verdict='rejected'` 会立刻把该
@@ -1411,6 +1322,8 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
   const [rejecting, setRejecting] = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState("")
   const [rejectErr, setRejectErr] = useState("")
+  // 点卡片打开的单条详情（题面要求 / 来源全文 / 题面改绑）
+  const [detail, setDetail] = useState<ChallengeFlag | null>(null)
 
   const refresh = useCallback(() => {
     api.challengeFlags(asset.id).then((r) => { setData(r); setErr("") })
@@ -1452,6 +1365,18 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
     finally { setBusy(false) }
   }
 
+  /** 人工改题面绑定（-1=未标注）。改完刷新台账与题目徽章。 */
+  const bindHint = async (flagId: string, hintIndex: number) => {
+    setBusy(true); setErr("")
+    try {
+      await api.bindChallengeFlagHint(asset.id, flagId, hintIndex)
+      setDetail((prev) => (prev && prev.id === flagId
+        ? { ...prev, hint_index: hintIndex } : prev))
+      refresh(); onMutated()
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)) }
+    finally { setBusy(false) }
+  }
+
   const toggleAbandon = async () => {
     setBusy(true); setErr("")
     try {
@@ -1463,26 +1388,32 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
 
   const st = data?.state
   const quotaLabel = st ? `${st.accepted}/${st.quota}` : "—"
-  // 每条 flag 对应的题面提示（flag-hint，2026-10-21）：台账行上只有 `hint_index`，
-  // 提示正文在题目级 `flag_hints` 上。未指定（-1）的按 accepted 登记顺序补空位
-  // ——与后端 `accepted_flag_briefs` 同口径，否则「AI 提交时没带 hint_index」
-  // 的行会全部显示成「无提示」，而这恰恰是最需要人核对方向的那些行。
-  const hintOf = new Map<string, { idx: number; hint: string }>()
-  if (data) {
-    const hints = data.flag_hints ?? []
-    const acc = data.flags.filter((f) => f.verdict === "accepted")
-    const used = new Set<number>()
-    for (const f of acc) {
-      const i = Number(f.hint_index ?? -1)
-      if (i >= 0) used.add(i)
-    }
-    let seq = 0
-    for (const f of acc) {
-      let i = Number(f.hint_index ?? -1)
-      if (i < 0) { while (used.has(seq)) seq += 1; i = seq; used.add(i) }
-      hintOf.set(f.id, { idx: i + 1, hint: hints[i] ?? "" })
-    }
+  /** 台账行对应的题面（**只认显式绑定**，2026-11-03）：-1 行显示「未标注题面」，
+   *  不再按 accepted 登记顺序补空位——那个推断正是「B 题面答案贴到 A 题面」的
+   *  前端放大源。提示正文在题目级 `flag_hints` 上，行里只有序号。 */
+  const hintOf = (f: ChallengeFlag): { idx: number; hint: string } | null => {
+    const hints = data?.flag_hints ?? []
+    const i = Number(f.hint_index ?? -1)
+    if (!(i >= 0 && i < hints.length)) return null
+    return { idx: i + 1, hint: hints[i] ?? "" }
   }
+  /** 台账排序（2026-11-03 用户要求）：按题面绑定序号 第1条 → 第N条，
+   *  未绑定的排最后（按 待复核 → 人工确认 → 已否决，再按登记时间）。
+   *  同一序号内的多条（同一题面要求的多种写法）聚在一起，方便对照。
+   *  与对话里候选卡片的排序同口径，否则同一批 flag 在两处顺序会打架。 */
+  const orderedFlags = useMemo(() => {
+    const vRank = (v: string) => (v === "pending" ? 0 : v === "accepted" ? 1 : 2)
+    return [...(data?.flags ?? [])].sort((a, b) => {
+      const ai = Number(a.hint_index ?? -1)
+      const bi = Number(b.hint_index ?? -1)
+      const aBound = ai >= 0, bBound = bi >= 0
+      if (aBound !== bBound) return aBound ? -1 : 1
+      if (aBound && ai !== bi) return ai - bi
+      const av = vRank(a.verdict), bv = vRank(b.verdict)
+      if (av !== bv) return av - bv
+      return String(a.created_at || "").localeCompare(String(b.created_at || ""))
+    })
+  }, [data])
   // 多 flag 题（quota > 1）与单 flag 题的「确认有效」后果完全不同：单 flag 确认
   // 即解出，多 flag 确认只是 1/N。文案必须分叉，否则用户点确认后以为题目已完，
   // 而 agent 那边其实还在找剩下的（flag-hint，2026-10-21）。
@@ -1532,16 +1463,16 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
                 : "确认有效即视为解出，正在跑的探索会收到通知并收尾。"}
             </p>
           )}
-          {st && st.conflict.length > 0 && (
-            <p className="rounded border border-(--status-error)/40 bg-(--status-error)/5 px-2 py-1 text-[11px] text-(--status-error)">
-              **格式冲突**：本题有 {st.conflict.length} 条前缀互不相同的已确认 flag（{st.conflict.map((f) => f.flag.split("{")[0] || "?").join(" / ")}）。
-              一道题通常只有一种格式，至少一条是假的——请标记掉错误的那条，否则本题不会算解出。
-            </p>
-          )}
-          {(data?.flags ?? []).map((f) => {
-            const meta = hintOf.get(f.id)
+          {orderedFlags.map((f) => {
+            const meta = hintOf(f)
+            const hintLabel = meta
+              ? (meta.hint ? `题面要求：${meta.hint}` : `第 ${meta.idx} 条（题面未写提示）`)
+              : "未标注题面"
             return (
-            <div key={f.id} className="rounded border px-2 py-1.5">
+            <div key={f.id}
+                 className="cursor-pointer rounded border px-2 py-1.5 transition-colors hover:border-primary/40 hover:bg-accent/30"
+                 title="点击查看完整详情（题面要求 / 来源 / 变换链 / 时间 / 改绑）"
+                 onClick={() => setDetail(f)}>
               <div className="flex flex-wrap items-center gap-2">
                 <span className={cn("font-mono text-xs",
                   f.verdict === "rejected" ? "text-muted-foreground line-through" : "text-primary")}>
@@ -1554,13 +1485,15 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
                   {f.verdict === "accepted" ? "人工确认" : f.verdict === "rejected" ? "已否决" : "待复核"}
                 </Badge>
                 {/* 序号 + 对应题面：这是「这条是哪个方向来的」唯一可读的凭据。
-                    只给 flag 原文，人和 agent 都判断不出方向（flag-hint，2026-10-21）。 */}
-                {meta && f.verdict === "accepted" && (
-                  <span className="text-[10px] text-muted-foreground"
-                        title="本题第几条 flag（按题面提示的顺序）">
-                    第 {meta.idx} 条
-                  </span>
+                    只给 flag 原文，人和 agent 都判断不出方向（flag-hint，2026-10-21）。
+                    未绑定的显示「未标注题面」——不猜序号（2026-11-03）。 */}
+                {meta && (
+                  <span className="shrink-0 text-[10px] text-muted-foreground">第 {meta.idx} 条</span>
                 )}
+                <span className="min-w-0 max-w-[42%] truncate text-[10px] text-muted-foreground"
+                      title={hintLabel}>
+                  {hintLabel}
+                </span>
                 <span className="text-[10px] text-muted-foreground">
                   {f.judged_by === "human" ? "人工" : "AI"} · 置信 {f.confidence.toFixed(1)}
                 </span>
@@ -1571,22 +1504,35 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
                           title={multi
                             ? `确认后为 ${st ? `${st.accepted + 1}/${st.quota}` : "1/N"}，题目仍未解出，探索继续`
                             : "确认后本题判为解出，正在跑的探索会收到通知并收尾"}
-                          onClick={() => void decide(f.id, "accepted")}>确认有效</button>
+                          onClick={(e) => { e.stopPropagation(); void decide(f.id, "accepted") }}>
+                    确认有效
+                  </button>
                 )}
                 {f.verdict !== "rejected" && (
                   <button className="shrink-0 rounded border px-1.5 text-[10px] text-muted-foreground hover:border-(--status-error)/40 hover:text-(--status-error)"
-                          disabled={busy} onClick={() => startReject(f.id)}>标记为错误</button>
+                          disabled={busy}
+                          onClick={(e) => { e.stopPropagation(); startReject(f.id) }}>
+                    标记为错误
+                  </button>
                 )}
                 {f.verdict === "rejected" && (
                   <button className="shrink-0 rounded border px-1.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
-                          disabled={busy} onClick={() => void decide(f.id, "pending")}>撤销否决</button>
+                          disabled={busy}
+                          onClick={(e) => { e.stopPropagation(); void decide(f.id, "pending") }}>
+                    撤销否决
+                  </button>
                 )}
+                <button className="shrink-0 rounded border px-1.5 text-[10px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                        onClick={(e) => { e.stopPropagation(); setDetail(f) }}>
+                  详情
+                </button>
               </div>
               {/* 否决理由行内输入：理由不是可选项（决定 AI 之后还能不能重提这串），
                   且「取消」必须是**真的取消**——旧实现 `?? ""` 让 `reason === null`
                   恒不成立，浏览器里取消会变成「空理由否决」，用户以为取消了其实已否决。 */}
               {rejecting === f.id && (
-                <div className="mt-1 rounded border border-(--status-error)/40 bg-(--status-error)/5 p-1.5">
+                <div className="mt-1 rounded border border-(--status-error)/40 bg-(--status-error)/5 p-1.5"
+                     onClick={(e) => e.stopPropagation()}>
                   <Textarea className="min-h-[52px] resize-y bg-background text-xs" autoFocus
                             value={rejectReason}
                             onChange={(e) => { setRejectReason(e.target.value); setRejectErr("") }}
@@ -1604,17 +1550,6 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
                     </button>
                   </div>
                 </div>
-              )}
-              {f.verdict_reason && (
-                <p className="mt-0.5 text-[10px] text-(--status-error)">否决理由：{f.verdict_reason}</p>
-              )}
-              {meta?.hint && (
-                <p className="mt-0.5 text-[10px] text-muted-foreground">
-                  <span className="opacity-60">题面要求：</span>{meta.hint}
-                </p>
-              )}
-              {f.source && (
-                <p className="mt-0.5 line-clamp-2 text-[10px] text-muted-foreground">来源：{f.source}</p>
               )}
             </div>
             )
@@ -1642,6 +1577,73 @@ function ChallengeFlagLedger({ asset, onClose, onMutated }: {
               放弃后调度层不再为它派 Worker；已有 flag 全部保留。
             </span>
           </div>
+        </div>
+      </div>
+      {detail && (
+        <FlagDetailDialog flag={detail} hints={data?.flag_hints ?? []} busy={busy}
+                          onBind={(i) => bindHint(detail.id, i)}
+                          onClose={() => setDetail(null)} />
+      )}
+    </div>
+  )
+}
+
+/** 赛制时间面板（2026-11-02，原 CTF-Agent tab 退役后迁入「题目」tab）。
+ *
+ * 写 `config.ctf.{deadline,tasks}`：`_pacing_context()` 读它把「这场还能花多久」
+ * 注入系统提示，进而缩放所有时间阈值。两栏都空 → 发 `null` 剥键，后端回落到
+ * 「按本线程已跑时长阶梯推断」；`tasks` 前端先按正整数拦一次（后端
+ * `normalize_ctf_config` 是同一道闸，非法 422）。
+ */
+function PacingDialog({ pid, onClose }: { pid: string; onClose: () => void }) {
+  const [deadline, setDeadline] = useState("")
+  const [tasks, setTasks] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState("")
+  const [saved, setSaved] = useState(false)
+  useEffect(() => {
+    api.getProject(pid).then((p) => {
+      const ctf = (p.config?.ctf ?? {}) as { deadline?: unknown; tasks?: unknown }
+      setDeadline(ctf.deadline == null ? "" : String(ctf.deadline))
+      setTasks(ctf.tasks == null ? "" : String(ctf.tasks))
+    }).catch(() => {})
+  }, [pid])
+  const save = async () => {
+    const d = deadline.trim()
+    const t = tasks.trim()
+    if (t && !/^[1-9]\d*$/.test(t)) { setErr("题目总数须为正整数"); return }
+    setBusy(true); setErr(""); setSaved(false)
+    try {
+      const ctf = (d || t) ? { ...(d ? { deadline: d } : {}), ...(t ? { tasks: Number(t) } : {}) } : null
+      await api.patchProjectConfig(pid, { ctf })
+      setSaved(true)
+      setTimeout(() => setSaved(false), 1500)
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)) }
+    finally { setBusy(false) }
+  }
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div role="dialog" aria-modal="true" className="w-full max-w-md rounded-lg border bg-popover p-4 shadow-xl">
+        <div className="text-sm font-medium">赛制时间</div>
+        <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
+          填了才会把「剩余时间 / 收尾窗口」写进系统提示。截止时间支持
+          <code className="mx-1 rounded bg-muted/40 px-1">2026-10-20T18:00:00+08:00</code>
+          或 epoch 秒；题目总数用于按「总时长 ÷ 题量」缩放单题预算。两栏都留空 =
+          由后端按已跑时长推断赛制。
+        </p>
+        <label className="mt-3 block space-y-1 text-xs text-muted-foreground">比赛截止时间
+          <Input className="mt-1 h-9 text-sm" value={deadline} placeholder="留空 = 自动推断"
+                 onChange={(e) => setDeadline(e.target.value)} />
+        </label>
+        <label className="mt-2 block space-y-1 text-xs text-muted-foreground">题目总数
+          <Input className="mt-1 h-9 text-sm" value={tasks} placeholder="留空 = 63（锚定值）"
+                 inputMode="numeric" onChange={(e) => setTasks(e.target.value)} />
+        </label>
+        {err && <p className="mt-2 text-[11px] text-(--status-error)">{err}</p>}
+        <div className="mt-3 flex items-center justify-end gap-2">
+          {saved && <span className="text-[10px] text-primary">已保存 ✓</span>}
+          <Button size="sm" variant="ghost" onClick={onClose}>关闭</Button>
+          <Button size="sm" disabled={busy} onClick={() => void save()}>保存赛制</Button>
         </div>
       </div>
     </div>

@@ -639,8 +639,8 @@ export interface ChallengeFlag {
   verdict_reason: string
   author: string
   finding_id: string
-  /** 本行对应题面「第几条 flag」的提示（0 基；-1 = 未指定，确认时按顺序推断）。
-   * 与题目级 `flag_hints[hint_index]` 对齐（flag-hint，2026-10-21） */
+  /** 本行对应题面「第几条」（0 基；-1 = 未绑定，台账显示「未标注题面」）。
+   * 与题目级 `flag_hints[hint_index]` 对齐（flag-hint，2026-10-21）。 */
   hint_index: number
   created_at: string
   updated_at: string
@@ -673,8 +673,6 @@ export interface ChallengeSummary extends Asset {
   abandoned: boolean
   /** 主控主动收尾（ctf_conclude）：不再派工，但**不是**解出 */
   concluded: boolean
-  /** 同题内前缀互不相同的 accepted flag（非空 = 至少一条是假的） */
-  flag_conflict: ChallengeFlag[]
   /** accepted 数超过 quota（多为用户下调 flag_count，仅作异常提示） */
   over_quota: boolean
   flags: ChallengeFlag[]

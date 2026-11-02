@@ -62,6 +62,7 @@ def create_thread(bb, project_id: str, agent_id: str, *,
                   challenge_asset_id: str = "",
                   web_search: bool = False,
                   pool_pulse_on: bool = True,
+                  workspace: str = "",
                   artex_intent_id: str = "",
                   artex_task_id: str = "") -> dict[str, Any]:
     tid = new_id("chat")
@@ -77,8 +78,8 @@ def create_thread(bb, project_id: str, agent_id: str, *,
             "INSERT INTO chat_threads(id, project_id, agent_id, title, status,"
             " parent_thread_id, spawned_task, todo, provider, model,"
             " thinking_effort, challenge_asset_id, web_search, pool_pulse_on,"
-            " artex_intent_id, artex_task_id, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " workspace, artex_intent_id, artex_task_id, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tid, project_id, agent_id, title[:_TITLE_MAX], "idle",
              parent_thread_id, spawned_task, "[]",
              (provider or "").strip(), (model or "").strip(),
@@ -86,6 +87,7 @@ def create_thread(bb, project_id: str, agent_id: str, *,
              (challenge_asset_id or "").strip(),
              1 if web_search else 0,
              1 if pool_pulse_on else 0,
+             (workspace or "").strip(),
              (artex_intent_id or "").strip(),
              (artex_task_id or "").strip(),
              ts, ts))
@@ -176,7 +178,8 @@ def update_thread(bb, thread_id: str, *, title: str | None = None,
                   challenge_asset_id: str | None = None,
                   artex_task_id: str | None = None,
                   web_search: bool | None = None,
-                  pool_pulse_on: bool | None = None) -> dict[str, Any] | None:
+                  pool_pulse_on: bool | None = None,
+                  workspace: str | None = None) -> dict[str, Any] | None:
     sets: list[str] = ["updated_at=?"]
     args: list[Any] = [now()]
     if title is not None:
@@ -198,6 +201,10 @@ def update_thread(bb, thread_id: str, *, title: str | None = None,
         # v54 CTF 池脉冲周期检查开关（线程级；0=关，不再被 5 分钟池子检查唤醒/提示）
         sets.append("pool_pulse_on=?")
         args.append(1 if pool_pulse_on else 0)
+    if workspace is not None:
+        # v55 线程级执行工作区（''=继承父线程/项目级；绝对路径=本线程独用）
+        sets.append("workspace=?")
+        args.append((workspace or "").strip())
     if provider is not None:
         # '' = 清除覆写（回跟随全局默认）；线程级模型覆写（v37）
         sets.append("provider=?")

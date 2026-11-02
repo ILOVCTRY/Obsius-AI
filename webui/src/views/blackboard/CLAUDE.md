@@ -15,8 +15,9 @@
   **且 track ≠ pentest/redteam**」（`tabs` 构造与 TabsContent 两处同步）。
   成因：`directions_effective` 推导下绑定 knowledge=null 的通才专家（如
   `_generalist`）→ 项目拿到**全量 kb 方向**（含 binary）→ 渗透项目误挂 funcs
-  tab，而 func_kb 只由二进制分析产生、渗透轨该 tab 永远空数据。CTF 二进制题
-  与逆向分析保留。注意轨道判据不看 capabilities 单独成立。
+  tab，而 func_kb 只由二进制分析产生、渗透轨该 tab 永远空数据。**CTF 轨 2026-11-02
+  同样摘除**（Nan 明确「函数库用不到」）；逆向分析仍保留。
+  注意轨道判据不看 capabilities 单独成立。
 - `React.lazy` 动态 import，@xyflow/react（约 192KB）与画布都不进主包。
 - findings/assets 由 Blackboard 父级持有（4s 轮询 + WS bump）；**资产筛选器
   只列 host/domain（IP/域名）按值搜索**（2026-09-24 定稿：过滤只按 IP 和域名；
@@ -60,7 +61,7 @@
   v4 utilities；必须 import 在 `@xyflow/react/dist/style.css` 之后，用根类
   `.fc-dark` 提特异性。AttackPath 使用。
 - `MappingPane.tsx` — 「测绘」tab（cyberspace-mapping，CTF 轨不挂载）。
-- `IntentsPane.tsx` — **「意图」tab（2026-10-13，全轨）**：意图清单列表视图——把
+- `IntentsPane.tsx` — **「意图」tab（2026-10-13，非 CTF 轨；CTF 轨 2026-11-02 退役）**：意图清单列表视图——把
   Agent `declare_intent` 的规划产物摊平成人类可核对的列表（**待收尾/已收尾分组**，
   含目标资产〔`api.assets` 反查 value/type〕/维度/推导依据/收尾结果〔漏洞/有效发现/死路〕/
   作者/时间；已收尾可「重开」→`api.reopenIntent`）。4s 轮询 `api.intents(pid)`（open+closed 全量）。

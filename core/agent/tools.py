@@ -2131,6 +2131,20 @@ class ToolDispatcher:
         if asset is None or asset.get("project_id") != self.project_id:
             return f"[错误] 题目不存在: {cid}"
         ch_name = str(asset.get("value") or cid)
+        # `hint_index` 核对（2026-11-03）：模型是「按已提交条数猜序号」而不是
+        # 按题面真实位置，实测把 B 题面的答案绑到 A 题面。这里用来源文本与
+        # 题面提示做机械比对，**有明确反证时**改判为 -1（未标注）并在回执里
+        # 说明；匹配度接近时不猜，保留模型的选择。
+        hint_idx = hint_index
+        hint_note = ""
+        if hint_index is not None:
+            try:
+                from core.blackboard.challenge_flags import verify_hint_index
+                hint_idx, hint_note = verify_hint_index(
+                    self.bb, cid, f"{source}\n{evidence}", hint_index)
+            except Exception:  # noqa: BLE001 —— 核对失败按「未标注」处理
+                log.exception("核对 hint_index 失败 challenge=%s", cid)
+                hint_idx, hint_note = -1, ""
         # ④ 人工否决清单：这串被标过「错误 flag」→ 直接拦，别重复烧轮次
         from core.blackboard.challenge_flags import is_rejected, record_flag
         prior = is_rejected(self.bb, self.project_id, cid, token)
@@ -2177,7 +2191,7 @@ class ToolDispatcher:
                     source=brief[:2000], transform=str(transform or ""),
                     judged_by="ai", verdict="pending", author=self.author,
                     session_id=str(self.session_id or ""),
-                    hint_index=hint_index)
+                    hint_index=hint_idx)
             except ValueError as e:
                 return f"[拒绝] {e}"
             if ledger.get("rejected"):
@@ -2209,7 +2223,8 @@ class ToolDispatcher:
                 f"flag_id={(ledger.get('row') or {}).get('id')}",
                 f"finding={r.get('id', '')}",
                 f"已确认 {got}/{quota}（候选 {n_cand} 条待人工确认）",
-                "已入 flag 台账（verdict=pending，**前端已显示，等人确认**）"]))
+                "已入 flag 台账（verdict=pending，**前端已显示，等人确认**）"])
+                + hint_note)
         # 正式 flag：① 进 flag 台账（唯一真值，题目状态由它派生）
         try:
             ledger = record_flag(
@@ -2218,7 +2233,7 @@ class ToolDispatcher:
                 source=brief[:2000], transform=str(transform or ""),
                 judged_by="ai", verdict="pending", author=self.author,
                 session_id=str(self.session_id or ""),
-                hint_index=hint_index)
+                hint_index=hint_idx)
         except ValueError as e:
             return f"[拒绝] {e}"
         if ledger.get("rejected"):
@@ -2275,7 +2290,7 @@ class ToolDispatcher:
             notes.append(f"还需 {quota - got} 条已确认（多 flag 题目，继续找）")
         notes.append("已入 flag 台账（verdict=pending 候选，等人工确认；"
                      "用户可在题目卡片上确认或标记为错误）")
-        return "[已登记] " + " · ".join(notes)
+        return "[已登记] " + " · ".join(notes) + hint_note
 
     @staticmethod
     def _flag_reject_reason(token: str) -> str:

@@ -138,20 +138,20 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   // App 侧传的是 setActiveTid，引用恒定，不会因重渲反复触发。
   useEffect(() => { onThreadChange?.(tid) }, [tid, onThreadChange])
   const [workDir, setWorkDir] = useState<string | null>(null)
-  // 打开项目即拉当前生效执行工作区绝对路径（2026-10-30）：无线程也显示；
-  // 有线程时 chatThread 的 work_dir 与它同源（后端 _exec_workspace），一致不打架。
+  // 打开项目/切换主控即拉当前生效执行工作区（2026-10-30；2026-11-02 线程级）：
+  // 带 tid 请求，避免同一项目里第二个主控改目录后，切回第一个仍显示别人的路径。
   useEffect(() => {
     let alive = true
-    api.workspacePath(pid).then((r) => {
+    api.workspacePath(pid, tid).then((r) => {
       if (alive) setWorkDir(r.exec_workspace || null)
     }).catch(() => { /* 后端未通先保持 null，轮询/设置后自会补上 */ })
     return () => { alive = false }
-  }, [pid])
+  }, [pid, tid])
   // 2026-10-30：对话框「工作区」弹层（选择外部目录为执行工作区 / 恢复默认）
   const [wsOpen, setWsOpen] = useState(false)
   const applyWorkspace = useCallback(async (dir: string | null) => {
     try {
-      const r = await api.setWorkspaceDir(pid, dir)
+      const r = await api.setWorkspaceDir(pid, dir, tid)
       setWorkDir(r.exec_workspace ? r.exec_workspace : null)
       setWsOpen(false)
       setErr(null)
@@ -160,7 +160,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     }
-  }, [pid])
+  }, [pid, tid])
   const [input, setInput] = useState(() => workbenchState?.pid === pid
     ? chatWorkbenchDraft(workbenchState, workbenchState.agentId, workbenchState.tid) : "")
   // 草稿绑定的同步 ref（2026-11-01 bug 修复）：切换会话/待办跳转/发送等异步

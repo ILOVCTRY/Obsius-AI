@@ -198,6 +198,12 @@ ASK_EXPERT_TOOL = "ask_expert"
 # 顺手误删。独立工具名 + 强制 reason 参数 + 只能删自己 spawn 的子线程，三重约束。
 RETIRE_EXPERT_TOOL = "retire_expert"
 
+# 查看自己派发过的线程（2026-11-02 Nan 要求）。主控记不住自己开过哪些线程、
+# 每条派了什么活——尤其跨轮次/跨重启后，只能靠历史里的 call_expert 回执猜。
+# 与 `ctf_review` 的「可复用清单」互补：那个是**方向表**视角（还有哪些方向没做），
+# 这个是**线程表**视角（我手上到底有哪些子线程、各在跑什么、哪条已停）。
+LIST_THREADS_TOOL = "list_threads"
+
 # 续跑（`ask_expert(resume=true)`）的墙钟预算（2026-10-26）。**为什么必须给**：
 # 事故复盘里 `ask_expert` 追问跑出 2268 秒不返回——子轮只有 `_EXPERT_MAX_STEPS
 # = 200` 步上限、**没有墙钟上限**（`run_budget_s` 缺省 0.0），而子专家会把
@@ -369,7 +375,7 @@ _CTF_FLAG_EXEC_TOOLS = ("ctf_ammo",)
 _CTF_CONTROLLER_TOOLS = (
     "bb_query", "kb_search", "kb_open", "route_lookup",
     "bb_declare_challenge", "ctf_submit_flag", "ctf_conclude",
-    "todo_write", "call_expert", ASK_EXPERT_TOOL, "ctf_notify",
+    "todo_write", "call_expert", ASK_EXPERT_TOOL, LIST_THREADS_TOOL, "ctf_notify",
     "ctf_dispatch", "ctf_review", "ctf_inspect",
     # 主控自己做分诊（2026-11-01 Nan 要求）：识别题目类型 + 解压压缩包，
     # 不再派分诊子 agent。深挖解题仍派子 agent（红线不变）。
@@ -552,7 +558,7 @@ _DELIVER_ONLY_MARKERS = (
 )
 
 _ORCH_BASE_TOOLS = ("todo_write", "call_expert", ASK_EXPERT_TOOL,
-                    RETIRE_EXPERT_TOOL, "skill_open",
+                    RETIRE_EXPERT_TOOL, LIST_THREADS_TOOL, "skill_open",
                     "kb_search", "kb_open", "bb_query",
                     "bb_delete_asset", "bb_delete_assets", "bb_merge_assets",
                     "bb_declare_challenge",
@@ -708,7 +714,7 @@ def controller_tool_face(agent_id: str,
         # （只有 ARTEX 主控才撤），且它的 base 走 `_CTF_CORE_TOOLS`；
         # 同时 `is_aggressive` 命中 `_PROBE_EXCLUDED_TOOLS` 剔除面。
         face = [*_CTF_CORE_TOOLS, "bb_declare_challenge",
-                "todo_write", "call_expert", ASK_EXPERT_TOOL]
+                "todo_write", "call_expert", ASK_EXPERT_TOOL, LIST_THREADS_TOOL]
         face = [t for t in face if t not in _PROBE_EXCLUDED_TOOLS]
         return list(dict.fromkeys(face))
     if aid == ORCHESTRATOR_ID:
@@ -828,7 +834,8 @@ def controller_tool_candidates(agent_id: str) -> list[str] | None:
         names += ["ctf_dispatch", "ctf_review", "ctf_inspect", "ctf_notify"]
     # todo_write / call_expert 走 `_dispatch` 早拦截分支，任何控制器都可能
     # 被勾选启用（ARTEX 主控由结构性禁令扣掉，见下）。
-    names += ["todo_write", "call_expert", ASK_EXPERT_TOOL]
+    names += ["todo_write", "call_expert", ASK_EXPERT_TOOL, LIST_THREADS_TOOL,
+              RETIRE_EXPERT_TOOL]
     # MCP server 按**通配**给（controller-mcp-face）：逐个工具列会把 200+ 项
     # 塞进设置页（rea 一个 server 就 215 个工具、549K 字符 schema），而勾选
     # 粒度本来就该是「这个主控要不要用这个 server」。见 `mcp_allowed_by_face`。
@@ -1825,6 +1832,41 @@ def _subagent_summary_exhausted(summary: str) -> bool:
             or ("[未命中]" in s and "放弃" in s))
 
 
+def _thread_asset_ids(row: dict) -> set[str]:
+    """线程当初派发时点名的资产 id（从 spawned_task/title 里取）。
+
+    复用判据的真源：`call_expert` 的 `asset_ids` 与本集合有交集，才说明是
+    **同一个测试方向**（该续跑）；只按专家 id 判会让「同专家、不同资产」的新
+    方向被硬拦（2026-11-02 事故：主控同批派 5 个新方向，4 个被拦成同一句
+    「先复用」错误，模型无从选起、连错 4 次）。
+    """
+    text = " ".join(str(row.get(k) or "") for k in
+                    ("spawned_task", "title", "challenge_asset_id"))
+    return set(re.findall(r"asset-[0-9a-f]{6,}", text))
+
+
+def _thread_target_label(row: dict) -> str:
+    """给回执用的「这条线程在测什么」：优先域名/IP，退化到资产 id。
+
+    列表里原来的 title 全是同一句「目标：对南京林业大学…」（截断在 44 字），
+    4 条看起来一模一样，模型无法判断哪条最合适——这也是它连错 4 次的直接原因。
+    """
+    text = " ".join(str(row.get(k) or "") for k in ("spawned_task", "title"))
+    doms = re.findall(
+        r"\b(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[a-z0-9-]+\.)+"
+        r"(?:edu\.cn|com\.cn|gov\.cn|cn|com|net|org))\b", text, re.I)
+    uniq: list[str] = []
+    for d in doms:
+        if d.lower() not in {x.lower() for x in uniq}:
+            uniq.append(d)
+        if len(uniq) >= 2:
+            break
+    if uniq:
+        return " / ".join(uniq)
+    ids = sorted(_thread_asset_ids(row))
+    return ", ".join(ids[:2]) if ids else "（未点名资产）"
+
+
 class ChatTurn:
     """一轮对话的执行器（一个线程实例只跑一轮；消息历史自 store 装载）。"""
 
@@ -2750,16 +2792,33 @@ class ChatTurn:
                     "bb_add_asset type=binary value=<附件真实 sha256>，会自动挂到"
                     "本题下）；专家解压出来的 zip 内文件**不要登记**——路径已在"
                     "解压回执里，结论由专家写进发现。")
-            # 台账现状 + 冲突主动上报（ctf-conflict-push，2026-10-20，P1-1）。
+            # 台账现状（`_ledger_context`：超额提示 / 已收尾 / 候选；不再有冲突上报）。
             #
-            # 要解决的问题（用户实测）：两个 agent 都能通过 bb_query 看到台账
-            # （所以都说「2/1 已满」），但没有一个提出「已经有另一个 flag 了，
-            # 我们冲突了」。根因是台账对 worker 只是**只读数据**，没有「你发现
-            # 异常要上报」的通道——`conflict` 只在**提交时**触发，只看不交就
-            # 永远不触发。
-            #
-            # 所以把异常变成**每轮注入的主动推送**：注入在 system 里（不污染
-            # 消息历史），每轮重投影，状态一出现就被看到。
+            # 题面提示清单（2026-11-03）：worker 此前**看不到** flag_hints，于是
+            # 提交时只能按「我已经交了几条」猜 hint_index，导致整题序号偏移
+            # （用户实测服务器取证偏移 2 条）。这里把编号与原文直接摊开，让模型
+            # **原样引用**，后端再做来源文本核对。
+            try:
+                from core.blackboard.challenge_flags import (
+                    accepted_flags, challenge_flag_hints, challenge_flag_quota,
+                    hint_index_of)
+                hints = challenge_flag_hints(self.bb, cid)
+                quota = challenge_flag_quota(self.bb, self.project_id, cid)
+                got_idx = {hint_index_of(r)
+                           for r in accepted_flags(self.bb, self.project_id, cid)}
+                got_idx.discard(-1)
+            except Exception:  # noqa: BLE001 —— 注入失败不阻断解题
+                log.exception("读取题面提示失败 challenge=%s", cid)
+                hints, quota, got_idx = [], 0, set()
+            if len(hints) > 1:
+                lines.append(
+                    f"- 本题共声明 {quota} 条 flag。提交时**按下面的编号原样传 "
+                    "`hint_index`**（它是题面里的第几条，不是「我已提交了几条」）：")
+                for i, h in enumerate(hints[:30]):
+                    mark = "（已取得）" if i in got_idx else ""
+                    lines.append(f"  - hint_index={i}{mark}：{h or '（题面未写提示）'}")
+                if len(hints) > 30:
+                    lines.append(f"  - …（另有 {len(hints) - 30} 条，见题目卡片）")
             lines.extend(self._ledger_context(cid))
             # 进展纪律（2026-11-01 Nan 要求重构：CTF 轨已移除 deliver）：**只对子
             # agent 注入**。进展汇报改走 bb_add_finding——登记到题目黑板主控就能
@@ -3550,8 +3609,6 @@ class ChatTurn:
         head = [f"## {name} 的 flag 证据链（原文，未摘要）",
                 f"- 状态 {st['state']}｜已确认 {st['accepted']}/{st['quota']}"
                 f"｜候选 {st['candidate']}｜否决 {st['rejected']}"]
-        if st.get("conflict"):
-            head.append("- ⚠ **格式冲突**：同题内出现前缀互不相同的已确认 flag——至少一条是假的。")
         if st.get("concluded"):
             head.append("- 主控已收尾（不再派工），但 flag 仍待人工确认。")
         if not rows:
@@ -3835,6 +3892,10 @@ class ChatTurn:
 
         与 `_solved_notice`（一次性通知）互补：这条是**每轮都注入**的常规事实，
         因为 worker 可能在通知投递之后才起轮、或压根没读那条通知。
+
+        序号**只认台账里显式绑定的 hint_index**（2026-11-03）：没有绑定就写
+        「未标注题面」，绝不按「第几条 confirmed」推断——推断出来的序号会把
+        B 题面的要求贴到 A 题面的答案上。
         """
         try:
             from core.blackboard.challenge_flags import accepted_flag_briefs
@@ -3849,10 +3910,12 @@ class ChatTurn:
         for b in briefs[:12]:
             hint = str(b.get("hint") or "").strip()
             flag = str(b.get("flag") or "").strip()
+            idx = b.get("index")
+            seq = f"#{idx} " if idx else ""
             if hint:
-                lines.append(f"  - #{b.get('index')} `{flag}` —— 题面提示：{hint}")
+                lines.append(f"  - {seq}`{flag}` —— 题面提示：{hint}")
             else:
-                lines.append(f"  - #{b.get('index')} `{flag}`（题面未登记提示）")
+                lines.append(f"  - {seq}`{flag}`（未标注题面）")
         if len(briefs) > 12:
             lines.append(f"  - …（另有 {len(briefs) - 12} 条，用 ctf_review 看全量）")
         lines.append(
@@ -3861,14 +3924,12 @@ class ChatTurn:
         return lines
 
     def _ledger_context(self, cid: str) -> list[str]:
-        """台账现状 + **冲突主动上报**（ctf-conflict-push，2026-10-20，P1-1）。
+        """台账现状（不再上报「格式冲突」，2026-11-03 用户裁决）。
 
         只报**异常**，不报常规进度：常规进度用 `ctf_review` 查，注入里再列一遍
         会稀释真信号（模型对每轮都出现的长文本会开始跳过）。
 
-        三条异常各有不同的**该做什么**，必须分开写：
-        - `conflict`：同题内前缀互不相同的已确认 flag → 至少一条是假的。要它
-          用 `ctf_submit_flag` 附一手证据链，否则别提交。
+        两条异常各有不同的**该做什么**：
         - `over_quota`：确认数超过配额 → 多半是用户主动下调了 `flag_count`。
           **不当错误**，只提示「按新的 M 算」。
         - `concluded`：主控已收尾 → 别再派工，有异议先撤销收尾。
@@ -3890,15 +3951,6 @@ class ChatTurn:
         cand = int(st.get("candidate") or 0)
         if quota > 1 and got:
             out.extend(self._accepted_flag_lines(cid, got, quota))
-        if st.get("conflict"):
-            keys = [str((c or {}).get("flag") or "") for c in (st.get("conflict") or [])]
-            keys = [k for k in keys if k]
-            out.append(
-                "- ⚠ **本题已有格式不同的已确认 flag**"
-                f"（{' / '.join(keys[:4])}）——**至少一条是错的**。"
-                "若你手上的是其中一条，请用 ctf_submit_flag 附**一手证据链**"
-                "（source + transform + 可复现命令）再提交；否则不要提交。"
-                "两条都像真的时，让代码按前缀判冲突，不要靠感觉挑。")
         if st.get("over_quota"):
             out.append(
                 f"- 已确认 {got} 条 > 配额 {quota} 条：多半是配额被下调过。"
@@ -4518,6 +4570,26 @@ class ChatTurn:
                 },
             },
         ] if "todo_write" in face else []
+        # list_threads（2026-11-02 Nan 要求）：勾了就挂。只读、串行、无副作用。
+        # 先查台账再派发/复用，避免模型凭记忆猜 thread_id 或重复新开。
+        if LIST_THREADS_TOOL in face:
+            specs.append({
+                "name": LIST_THREADS_TOOL,
+                "description":
+                    "列出**你自己派发过**的全部子线程台账：线程 id、状态"
+                    "（running/idle）、专家、在测什么（资产/域名）、交给它的任务、"
+                    "最后一条进展、是否已被人类停止。\n"
+                    "用途：① 派发前先看有没有**同资产**的空闲线程可续跑（避免新开"
+                    "重复劳动）；② 找回历史 thread_id（跨轮次/跨重启后只凭记忆必错）；"
+                    "③ 决定 retire 哪条腾名额。\n"
+                    "边界：只列本主控 spawn 的子线程，不含其它主控/人类会话；只读，"
+                    "不改任何状态。",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+            })
         # call_expert 同理：勾了就挂，没勾就不挂。
         if "call_expert" in face:
             specs.append({
@@ -7039,6 +7111,9 @@ class ChatTurn:
                 r = self._tool_retire_expert(args)
                 self._record_failure(name, r, args)
                 return not r.startswith(("[错误", "[拒绝")), r
+            # 线程台账（2026-11-02 Nan 要求）：只读，不需要失败熔断计数。
+            if name == LIST_THREADS_TOOL:
+                return True, self._tool_list_threads(args)
             # CTF 解题主控的调度原语（ctf-controller，2026-10-19）：不经
             # ToolDispatcher（那里没有 handler），走本类的专用方法。
             # 放在 call_expert 之后：两者同轮出现时先落计划再派发——否则
@@ -7869,20 +7944,23 @@ class ChatTurn:
                      reaped, self.thread_id)
         return reaped
 
-    def _idle_thread_reuse(self, expert: str, task: str) -> str | None:
+    def _idle_thread_reuse(self, expert: str, task: str,
+                           asset_ids: list | None = None) -> str | None:
         """有空闲子线程就复用（返回回执），没有则返回 None（调用方去 spawn）。
 
-        口径（2026-10-31 Nan 裁决 + 当日晚修复）：
+        口径（2026-10-31 Nan 裁决 + 2026-11-02 事故修复）：
         - **派发前自动回收已完成使命的子线程**（分诊/终态方向，见
           `_reap_retired_children`）——它们挂着只会被当成「可复用」对象拦下
           新方向（用户实测：分诊线程拦 crypto 新方向，主控频频犯错）；
-        - 唯一一条**同专家**空闲线程 → 直接续跑（等价于 ask_expert），不新开；
-        - 多条**同专家**空闲 → 回清单要模型挑一条（都是同一专家，复用哪条都
-          合理、都带着相关上下文）；
-        - **没有同专家的空闲线程（不同专家 / 与目标方向无关）→ 放行新建**，
-          不再硬拦——它们的上下文与当前方向无关，复用只会让新方向「从头再来」
-          或语义错配；
-        - 全部在跑 → 返回 None，调用方新建（「只有所有线程都 running 才新建」）。
+        - **「同方向」= 资产有交集**（本次 `asset_ids` ∩ 线程 `spawned_task` 的
+          asset-id）：只有同方向的同专家空闲线程才要求复用；
+        - **同专家但资产完全无关 → 放行新开，不再硬拦**（2026-11-02 实测：
+          主控同批派 5 个新方向，4 条被「先复用」错误拦下，清单里 title 全被
+          截断成同一句「目标：对南京林业大学…」，模型无从选起、连错 4 次）；
+        - **人类停止 / 进程重启的墓碑线程不自动复用**（见 `_thread_stopped`）；
+        - 唯一一条同方向空闲线程 → 直接续跑（等价于 ask_expert），不新开；
+        - 多条同方向空闲 → 回清单要模型挑一条（附各自资产/域名，不再只给截断标题）；
+        - 没有可用空闲线程或全部在跑 → 返回 None，调用方新建。
         """
         # 先自动回收已完成使命的子线程（CTF 专用），避免它们挡路
         self._reap_retired_children()
@@ -7895,6 +7973,21 @@ class ChatTurn:
         if not idle:
             return None
         same = [k for k in idle if str(k.get("agent_id") or "") == expert]
+        # 墓碑线程（人类停止 / 进程重启）拉起来只会立刻再停，别自动复用。
+        same = [k for k in same if not self._thread_stopped(str(k["id"]))]
+        if not same:
+            return None
+        new_ids = {str(x).strip() for x in (asset_ids or []) if str(x).strip()}
+        if not new_ids:
+            # 参数没显式点名资产时，从任务正文里认 asset-id（模型常只在文本里写）
+            new_ids = _thread_asset_ids({"spawned_task": task})
+        if new_ids:
+            same = [k for k in same if _thread_asset_ids(k) & new_ids]
+            if not same:
+                # 同专家、不同资产 = 新方向：直接新开（复用只会从头再来/语义错配）
+                log.info("空转放行：%d 条同专家空闲线程均与本批资产无关，新开线程",
+                         len([k for k in idle if k.get("agent_id") == expert]))
+                return None
         if len(same) == 1:
             k = same[0]
             # 自动复用也走原子抢占（2026-11-02 事故修复）：同批另一条
@@ -7909,11 +8002,11 @@ class ChatTurn:
             return result
         if len(same) > 1:
             lines = [f"[错误] call_expert 失败：本主控有 {len(same)} 条同专家"
-                     f"（{expert}）的空闲线程——先复用，不要新开（它们带着上一轮"
-                     "的上下文，新开等于让它从头再来）。"]
+                     f"（{expert}）且**测的资产与本批有交集**的空闲线程——先复用，"
+                     "不要新开（它们带着上一轮的上下文，新开等于让它从头再来）。"]
             for k in same[-_MAX_CHILD_THREADS:]:
-                title = str(k.get("title") or k.get("spawned_task") or "")[:44]
-                lines.append(f"- {k['id']}  {k.get('status') or 'idle'}  {title}")
+                lines.append(f"- {k['id']}  {k.get('status') or 'idle'}  "
+                             f"{_thread_target_label(k)}")
             lines.append("选一条最合适的，用 `call_expert(task=…, thread_id=\"chat-xxx\")` "
                          "把活派给它。只有这些线程确实都与本方向无关、需要全新上下文时，"
                          "才传 `force_new=true` 新开一条。")
@@ -7921,6 +8014,25 @@ class ChatTurn:
             return "\n".join(lines)
         # 只有其它专家的空闲线程：上下文与当前方向无关，放行新建（不拦）。
         return None
+
+    def _thread_stopped(self, tid: str) -> bool:
+        """这条线程的最后一条 assistant 是不是平台墓碑（人类停止 / 进程重启）。
+
+        自动复用必须跳过它：`chat-078dded82e0d` 就是被人类停过的 recon 线程，
+        另一条 call_expert 的「唯一空闲线程自动续跑」把它拉起来，结果新一轮
+        立刻又按墓碑停止——白烧一次调用，还让主控误以为派发出去了。
+        显式 `ask_expert(thread_id=…)` 不受此限（那是人/模型点名要续跑）。
+        """
+        try:
+            row = self.bb.conn.execute(
+                "SELECT content FROM chat_messages WHERE thread_id=? AND role='assistant'"
+                " ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        except Exception:  # noqa: BLE001 —— 读不到就当没停，交给上层判断
+            return False
+        if row is None:
+            return False
+        text = row["content"] if isinstance(row, sqlite3.Row) else row[0]
+        return chat_store.is_interrupt_note(str(text or ""))
 
     def _child_thread_cap_message(self, count: int) -> str:
         """子线程到顶时给主控看的回执：不是「不许干活」，是「用已有的线程干」。"""
@@ -7935,14 +8047,14 @@ class ChatTurn:
             lines.append("改成**复用**下面这些线程（`call_expert(…, thread_id=\"chat-xxx\")` "
                          "或 `ask_expert`），它们带着原来的上下文：")
             for k in kids[-_MAX_CHILD_THREADS:]:
-                title = str(k.get("title") or k.get("spawned_task") or "")[:44]
                 lines.append(f"- {k['id']}  {k.get('status') or 'idle'}  "
-                             f"{k.get('agent_id') or ''}  {title}")
+                             f"{k.get('agent_id') or ''}  {_thread_target_label(k)}"
+                             + ("  [人类已停止/中断]" if self._thread_stopped(k["id"]) else ""))
             lines.append("同一测试面只是地址/口令/约束变了 → 直接续跑原线程；"
                          "确实要换一个全新的面 → 用 `retire_expert(thread_id=…, "
-                         "reason=…)` 删掉最没有价值的旧线程腾一个名额（删除不可恢复，"
-                         "先确认它的结论已写进黑板/交付物），或让人类在工作台待办卡的"
-                         "会话行点 ✕ 删。")
+                         "reason=…)` 删掉最没有价值的旧线程腾一个名额（**优先删「人类"
+                         "已停止/中断」或已收尾的**；删除不可恢复，先确认它的结论已写进"
+                         "黑板/交付物），或让人类在工作台待办卡的会话行点 ✕ 删。")
         return "\n".join(lines)
 
     def _ctf_subagent_submitted_flag(self, sub_id: str) -> bool:
@@ -8025,7 +8137,7 @@ class ChatTurn:
         # 时把清单交回给模型自己挑（多花一次调用，但不会丢掉任何上下文）。
         # 只有全部在跑、或明确传 force_new 时才真的 spawn。
         if not bool(args.get("force_new")):
-            idle_block = self._idle_thread_reuse(expert, task)
+            idle_block = self._idle_thread_reuse(expert, task, args.get("asset_ids"))
             if idle_block is not None:
                 return idle_block
         # CTF 解题主控的派发校验（ctf-controller，2026-10-19；2026-10-31 放宽）：
@@ -8440,6 +8552,58 @@ class ChatTurn:
             log.exception("ask_expert 反推分配资产失败 thread=%s", thread_id)
             return []
         return [str(r[0]).strip() for r in rows if str(r[0] or "").strip()]
+
+    def _tool_list_threads(self, args: dict) -> str:
+        """列出本主控派发过的子线程台账（2026-11-02 Nan 要求）。
+
+        与 `_idle_thread_reuse` 共用同一套「线程在测什么」判据
+        （`_thread_asset_ids` / `_thread_target_label`），保证**台账里看到的**
+        就是**复用判据会用的**——否则模型照台账挑一条、复用却被另一套口径拦下，
+        又是一次「界面/回执在骗人」。
+        """
+        try:
+            kids = chat_store.list_children(self.bb, self.project_id, self.thread_id)
+        except Exception as e:  # noqa: BLE001
+            log.exception("list_threads 读取失败 thread=%s", self.thread_id)
+            return f"[错误] list_threads 读取子线程失败：{e}"
+        if not kids:
+            return ("本主控还没有派发过子线程（上限 "
+                    f"{_MAX_CHILD_THREADS} 条）。用 call_expert 派第一个方向。")
+        lines = [f"本主控（{self.thread_id}）派发过 {len(kids)} 条子线程"
+                 f"（上限 {_MAX_CHILD_THREADS}）："]
+        for k in kids:
+            tid = str(k.get("id") or "")
+            status = str(k.get("status") or "idle")
+            agent = str(k.get("agent_id") or "")
+            label = _thread_target_label(k)
+            task = re.sub(r"\s+", " ", str(k.get("spawned_task") or "")).strip()
+            if len(task) > 70:
+                task = task[:70] + "…"
+            note = self._thread_last_note(tid)
+            stopped = "  [人类已停止]" if self._thread_stopped(tid) else ""
+            lines.append(f"- {tid}  {status}  {agent}  目标：{label}{stopped}")
+            if task:
+                lines.append(f"    任务：{task}")
+            if note:
+                lines.append(f"    最后进展：{note}")
+        lines.append("状态 idle = 没在跑（可 call_expert(thread_id=…) / ask_expert 续跑）；"
+                     "running = 正在跑（ask_expert 会把消息排队投递给它）。"
+                     "同资产的空闲线程优先续跑；确实要腾名额才用 retire_expert 删。")
+        return "\n".join(lines)
+
+    def _thread_last_note(self, tid: str, limit: int = 90) -> str:
+        """线程最后一条 assistant 的摘要（台账/回执用；读不到返回空串）。"""
+        try:
+            row = self.bb.conn.execute(
+                "SELECT content FROM chat_messages WHERE thread_id=? AND role='assistant'"
+                " ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        except Exception:  # noqa: BLE001
+            return ""
+        if row is None:
+            return ""
+        text = row["content"] if isinstance(row, sqlite3.Row) else row[0]
+        text = re.sub(r"\s+", " ", str(text or "")).strip()
+        return text[:limit] + "…" if len(text) > limit else text
 
     def _tool_retire_expert(self, args: dict) -> str:
         """删除自己派发过的子线程，释放一个 spawn 名额（2026-10-31）。

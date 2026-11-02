@@ -18,9 +18,13 @@
 
     untouched  未跑（无 flag、无候选、无活跃 Worker）
     running    有 Worker 在跑（附 running 数）
-    partial    拿到部分进展仍需继续（部分 flag / 仅候选 / 前缀冲突 / 已收尾待确认）
+    partial    拿到部分进展仍需继续（部分 flag / 仅候选 / 已收尾待确认）
     solved     全部 flag 到手（或 flag_count 未声明时拿到 1 条 accepted）
     abandoned  人工放弃（否则「未跑」与「跑过但放弃」混在一起，Planner 无限重派）
+
+**不再有「格式冲突」规则**（2026-11-03 用户裁决）：多 flag 题的答案格式本来就可能
+各不相同（取证题的答案可以是山名、手机号、时间、布尔值），拿「前缀互不相同」
+当判据会把正确答案压成 partial、永远不判解出。题目的解出只看 accepted 条数。
 
 **verdict 语义**：`pending`（AI 判定通过待人工复核，即**候选**）/ `accepted`（有效）/
 `rejected`（**人工标记错误**）。**只有 accepted 计入 solved**（2026-10-20 起）；
@@ -31,6 +35,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
+from collections import Counter
 from typing import Any
 
 from core.blackboard.store import _row_to_dict, new_id, now
@@ -79,6 +86,15 @@ _DEFAULT_FLAG_COUNT = 1
 
 def _normalize_flag(value: str) -> str:
     return str(value or "").strip()
+
+
+def hint_index_of(row: dict | None) -> int:
+    """台账行的 `hint_index`（0 是合法值——**不能用 `x or -1`**，会把 0 吃成 -1）。"""
+    try:
+        raw = (row or {}).get("hint_index")
+        return int(raw) if raw is not None else -1
+    except (TypeError, ValueError):
+        return -1
 
 
 def list_flags(bb, project_id: str, challenge_id: str, *,
@@ -202,7 +218,7 @@ def record_flag(bb, project_id: str, challenge_id: str, flag: str, *,
             "flag_format": (flag_format or str(row.get("flag_format") or ""))[:40],
             # 提示序号：显式给了才覆盖（-1 不冲掉既有值——重新提交同串时
             # worker 通常不带 hint_index，不该把它清掉）。
-            "hint_index": hidx if hidx >= 0 else int(row.get("hint_index") or -1),
+            "hint_index": hidx if hidx >= 0 else hint_index_of(row),
             "updated_at": ts,
         }
         with bb._tx():
@@ -351,71 +367,227 @@ def accepted_flag_briefs(bb, project_id: str, challenge_id: str) -> list[dict]:
 
     这是「告诉子 agent 已经拿到哪些 flag」的数据源。每条：
 
-    ``{index, flag, hint}``——``index`` 是**题面里的第几条**（1 基，供人读），
-    ``hint`` 是该条的题面提示（没声明为空串）。
+    ``{index, flag, hint}``——``index`` 是**题面里的第几条**（1 基，供人读；
+    未绑定为 ``None``），``hint`` 是该条的题面提示（没绑定为空串）。
 
-    **序号怎么定**：优先用台账行的 ``hint_index``（提交/录入时显式指定的）；
-    未指定（-1）时按 accepted 顺序推断——人工逐条确认时这个推断通常就对，
-    而它比「什么都不给」好得多：agent 至少知道「这是第几条」。
+    **只认台账行上显式写入的 `hint_index`，不做任何「按空位推断」**（2026-11-03）：
+    此前未指定（-1）的行会按 accepted 顺序补第一个空位，于是「A 题面的答案」会被
+    贴上「B 题面的要求」——用户实测服务器取证整题序号偏移两条。序号来自题面，
+    推断出来的序号就是假事实；没有绑定就老实显示「未标注题面」。
 
-    排序按 ``hint_index`` 升序（未指定的排后面、按登记时间），让输出稳定——
-    每次注入顺序抖动会让模型以为台账在变。
+    排序：已绑定的按序号升序，未绑定的排在最后（按登记顺序）。
     """
     rows = accepted_flags(bb, project_id, challenge_id)
     hints = challenge_flag_hints(bb, challenge_id)
     out: list[dict] = []
-    used: set[int] = set()
-    # 第一轮：显式声明了 hint_index 的占位
     for r in rows:
-        try:
-            idx = int(r.get("hint_index") or -1)
-        except (TypeError, ValueError):
+        idx = hint_index_of(r)
+        if not (0 <= idx < len(hints)):
             idx = -1
-        if 0 <= idx < max(len(hints), 1) and idx not in used:
-            used.add(idx)
-    # 第二轮：未指定的按「第一个空位」补，尽量与题面顺序对齐
-    seq = 0
-    for r in rows:
-        try:
-            idx = int(r.get("hint_index") or -1)
-        except (TypeError, ValueError):
-            idx = -1
-        if idx < 0:
-            while seq in used:
-                seq += 1
-            idx = seq
-            used.add(idx)
-        hint = hints[idx] if 0 <= idx < len(hints) else ""
-        out.append({"index": idx + 1, "flag": str(r.get("flag") or ""),
-                    "hint": hint, "_sort": idx})
+        out.append({"index": idx + 1 if idx >= 0 else None,
+                    "flag": str(r.get("flag") or ""),
+                    "hint": hints[idx] if idx >= 0 else "",
+                    "_sort": idx if idx >= 0 else MAX_FLAG_COUNT})
     out.sort(key=lambda x: x["_sort"])
     for item in out:
         item.pop("_sort", None)
     return out
 
 
+# ---------- 题面提示 ↔ flag 来源的匹配（2026-11-03） ----------
+#
+# 背景：`ctf_submit_flag` 的 `hint_index` 由模型自由填写，而历史实现既不校验、
+# 又在展示时按空位推断，导致「B 题面的答案提交到 A 题面的序号」（用户实测
+# proj-1936a1c76e50 服务器取证整题偏移 2 条）。这里用**来源文本**做机械核对：
+# 题面提示里的中文/英文关键词若出现在解题路径里，说明这一对是可信的。
+#
+# 只做「明显矛盾」的判定：题面提示与来源一个词都不重合，或另一个提示的匹配度
+# 远高于当前选择。匹配度接近时不猜（保留模型选择），避免把正确的绑定改坏。
 
-def _flag_prefix(flag: str) -> str:
-    """flag 前缀（`flag{x}` → `flag`，`DASCTF{x}` → `dasctf`）。"""
-    head = str(flag or "").split("{", 1)[0].strip().casefold()
-    return head
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-]{1,}")
+_HINT_PREFIX_RE = re.compile(r"^题\s*\d+\s*")
+_HINT_FORMAT_RE = re.compile(r"[，,（(]?格式[：:].*$")
+
+# 判定「来源与提示有实质重合」的下限；低于它视为对不上。
+_HINT_MIN_MATCH = 5.0
+# 判定「另一个提示明显更匹配」的下限与倍数。
+_HINT_STRONG_MATCH = 30.0
+_HINT_STRONG_RATIO = 2.5
+# 存量重绑更保守：必须**强**匹配（60 分 ≈ 来源里成段复述了题面要求），且
+# ≥3 倍于次优，否则不动。实测把阈值放到 30 时，手机取证两条会被「来源描述了
+# 取证过程而非答案主题」带偏（17751125237 是手机号却被「中国电信 SIM」拉到
+# IMSI 条；勇哥是人名却被「记账软件」拉到记账笔数条），60 分能挡住这两类。
+_REBIND_MIN_MATCH = 60.0
+_REBIND_MIN_RATIO = 3.0
 
 
-def _conflict_of(counted: list[dict]) -> list[dict]:
-    """同题内**前缀互不相同**的 accepted flag（一道题不该有两个格式）。
+def _hint_terms(hint: str) -> set[str]:
+    """题面提示里的可匹配词元：中文 2/3/4-gram + 英文单词（小写）。
 
-    **为什么这是可信判据**：题面声明的格式是「提示不是约束」（`flag{}` 写成
-    `DASCTF{}` 很常见），故**不能**拿 `meta.flag_format` 比对。但**同题内部**
-    两条 flag 前缀不同，几乎必然是不同来源的污染——多 flag 题的多条通常同前缀。
-    只依赖台账内部事实，不依赖题面，不会被「题面写错格式」误伤。
-
-    少于 2 条 / 前缀全同 → 空列表（无冲突）。
+    中文按 n-gram 切而不是整句：来源里通常只出现提示的一部分
+    （「二级域名」出现在「盲盒平台可选二级域名数量」的答案来源里）。
     """
-    if len(counted) < 2:
-        return []
-    prefixes = {_flag_prefix(f.get("flag")) for f in counted}
-    prefixes.discard("")
-    return counted if len(prefixes) > 1 else []
+    text = _HINT_FORMAT_RE.sub("", _HINT_PREFIX_RE.sub("", str(hint or "")))
+    terms: set[str] = set()
+    for run in _CJK_RUN_RE.findall(text):
+        for n in (2, 3, 4):
+            for i in range(len(run) - n + 1):
+                terms.add(run[i:i + n])
+    for word in _ASCII_WORD_RE.findall(text):
+        terms.add(word.lower())
+    return terms
+
+
+def _hint_weights(hints: list[str]) -> dict[str, float]:
+    """按提示列表算 IDF 权重：多条题面共有的词（如「金瑞币平台」）自动降权。"""
+    docs = [_hint_terms(h) for h in hints]
+    df = Counter(t for d in docs for t in d)
+    n = max(len(docs), 1)
+    return {t: math.log((n + 1) / (c + 1)) + 1.0 for t, c in df.items()}
+
+
+def _hint_number(hint: str) -> int | None:
+    m = re.match(r"^题\s*(\d+)", str(hint or ""))
+    return int(m.group(1)) if m else None
+
+
+def hint_match_scores(source: str, hints: list[str]) -> list[float]:
+    """来源文本对每条题面提示的匹配分（下标与 hints 对齐）。"""
+    src = str(source or "").lower()
+    weights = _hint_weights(hints)
+    scores: list[float] = []
+    for hint in hints:
+        score = sum(len(t) * weights[t]
+                    for t in _hint_terms(hint) if t in src)
+        num = _hint_number(hint)
+        # 来源里显式写了「题N」→ 强信号（不少取证题会直接把题号抄进路径）
+        if num is not None and re.search(rf"题\s*{num}(?!\d)", src):
+            score += 30.0
+        scores.append(score)
+    return scores
+
+
+def best_hint_for_source(source: str, hints: list[str]) -> tuple[int, float, float]:
+    """来源最匹配的提示：``(下标, 最高分, 次高分)``；无提示/无匹配返回 (-1, 0, 0)。"""
+    if not hints:
+        return -1, 0.0, 0.0
+    scores = hint_match_scores(source, hints)
+    ranked = sorted(range(len(scores)), key=lambda i: -scores[i])
+    best = ranked[0]
+    second = scores[ranked[1]] if len(ranked) > 1 else 0.0
+    return best, scores[best], second
+
+
+def verify_hint_index(bb, challenge_id: str, source: str,
+                      hint_index: int | None) -> tuple[int, str]:
+    """核对 agent 传来的 `hint_index`（2026-11-03）。
+
+    返回 ``(采用的序号, 回执提示)``。只在**有明确反证**时改判为 -1：
+    - 该序号对应的提示与来源毫无重合（`< _HINT_MIN_MATCH`）；
+    - 或另一条提示的匹配分 ≥30 且 ≥2.5 倍，说明提交时数错了。
+    匹配度接近时不猜，保留 agent 的选择（避免把正确绑定改坏）。
+    """
+    hints = challenge_flag_hints(bb, challenge_id)
+    if hint_index is None:
+        return -1, ""
+    try:
+        idx = int(hint_index)
+    except (TypeError, ValueError):
+        return -1, ""
+    if idx < 0 or idx >= len(hints):
+        return -1, ""
+    if not hints[idx].strip():
+        # 该条题面没写提示，无从核对——保留序号（它是空位占位，不算错）。
+        return idx, ""
+    scores = hint_match_scores(source, hints)
+    cur = scores[idx]
+    best, best_score, _ = best_hint_for_source(source, hints)
+    if (best != idx and best_score >= _HINT_STRONG_MATCH
+            and best_score >= _HINT_STRONG_RATIO * max(cur, _HINT_MIN_MATCH)):
+        return -1, (f"\n[提示] 你传的 hint_index={idx}（{hints[idx]}）与来源对不上，"
+                    f"按来源最匹配的是 #{best}（{hints[best]}）。本次已记为"
+                    "「未标注题面」，请在台账里绑定，或按正确序号重新提交。")
+    if cur < _HINT_MIN_MATCH:
+        return -1, (f"\n[提示] 来源里没有与题面「{hints[idx]}」重合的关键词，"
+                    "本次已记为「未标注题面」——不要按「已提交几条」猜序号，"
+                    "用系统提示里列出的 hint_index 原值。")
+    return idx, ""
+
+
+def set_flag_hint(bb, project_id: str, flag_id: str,
+                  hint_index: int) -> dict:
+    """人工把某条 flag 绑定到题面第几条（-1=解除绑定）。
+
+    序号以题面提示列表长度为准（空提示列表只允许 -1），避免落越界脏数据。
+    允许同一序号被多条 flag 绑定：同一题面要求的多种写法（如带/不带分隔符的
+    会议号）都算这条的答案，强行唯一会逼人把变体标错。
+    """
+    row = bb.conn.execute(
+        "SELECT * FROM challenge_flags WHERE id=? AND project_id=?",
+        (str(flag_id or ""), project_id)).fetchone()
+    if row is None:
+        raise ValueError(f"flag 记录不存在: {flag_id}")
+    old = _row_to_dict(row) or {}
+    hints = challenge_flag_hints(bb, str(old.get("challenge_id") or ""))
+    try:
+        idx = int(hint_index)
+    except (TypeError, ValueError):
+        raise ValueError("hint_index 必须是整数") from None
+    if idx < -1 or idx >= max(len(hints), 1):
+        raise ValueError(f"hint_index 越界：本题只有 {len(hints)} 条题面提示")
+    with bb._tx():
+        bb.conn.execute(
+            "UPDATE challenge_flags SET hint_index=?, updated_at=?"
+            " WHERE id=? AND project_id=?",
+            (idx, now(), old["id"], project_id))
+    bb.append_event(project_id, "challenge.flag.hint", {
+        "challenge_id": old.get("challenge_id"), "flag_id": old["id"],
+        "hint_index": idx,
+        "previous": hint_index_of(old)})
+    return _row_to_dict(bb.conn.execute(
+        "SELECT * FROM challenge_flags WHERE id=?", (old["id"],)).fetchone()) or {}
+
+
+def rebind_flags_by_source(bb, project_id: str, challenge_id: str) -> dict:
+    """按来源文本重绑存量 flag 的题面序号（2026-11-03，一次性修复用）。
+
+    只处理 accepted / pending（rejected 不进展示，无需修）。只在**强匹配**时改：
+    最高分 ≥60、且 ≥3 倍于次高分，否则保持原值（宁可不改，不再制造新错位）。
+    返回 ``{checked, rebound: [...], skipped: [...]}`` 供人工核对。
+    """
+    hints = challenge_flag_hints(bb, challenge_id)
+    rows = [r for r in list_flags(bb, project_id, challenge_id)
+            if str(r.get("verdict") or "") in ("accepted", "pending")]
+    report: dict = {"checked": len(rows), "rebound": [], "skipped": []}
+    if not hints:
+        return report
+    for r in rows:
+        cur = hint_index_of(r)
+        best, score, second = best_hint_for_source(str(r.get("source") or ""), hints)
+        if best < 0 or best == cur:
+            continue
+        if score < _REBIND_MIN_MATCH or score < _REBIND_MIN_RATIO * max(second, 1.0):
+            report["skipped"].append({
+                "flag_id": r.get("id"), "flag": r.get("flag"),
+                "reason": f"匹配不足（best={score:.1f} second={second:.1f}）"})
+            continue
+        with bb._tx():
+            bb.conn.execute(
+                "UPDATE challenge_flags SET hint_index=?, updated_at=?"
+                " WHERE id=? AND project_id=?",
+                (best, now(), r["id"], project_id))
+        report["rebound"].append({
+            "flag_id": r.get("id"), "flag": r.get("flag"),
+            "from": cur, "to": best, "hint": hints[best],
+            "score": round(score, 1)})
+    if report["rebound"]:
+        bb.append_event(project_id, "challenge.flag.rebind", {
+            "challenge_id": challenge_id,
+            "count": len(report["rebound"]),
+            "items": [{k: v for k, v in x.items() if k != "flag"}
+                      for x in report["rebound"][:50]]})
+    return report
 
 
 def challenge_state(bb, project_id: str, challenge_id: str, *,
@@ -423,46 +595,34 @@ def challenge_state(bb, project_id: str, challenge_id: str, *,
     """派生一道题的状态。
 
     返回 ``{state, solved, accepted, candidate, rejected, quota, abandoned,
-    running, conflict, over_quota}``。
+    running, over_quota}``。
 
     - ``running`` 由调用方传入该题目下当前 claimed/running 的 Intent 数（本模块
       不查 artex_intents，避免反向依赖调度层）；
     - ``abandoned`` 来自 meta.abandoned（人工放弃，唯一**不是**派生的一位——
       因为「放弃」是人类意图，不是数据事实）；
     - ``candidate`` 是待人工确认的候选数（**不计 solved**，2026-10-20 起）；
-    - ``conflict`` 是同题内前缀互不相同的 accepted flag 列表（一道题不该有两个
-      格式，至少一条是错的）——**有冲突时不判 solved**，要人工裁决；
     - ``over_quota`` 是 accepted 数超过 quota（拿的比需要的多）。**它不压
-      solved**：最典型成因是用户主动把 flag_count 下调（「这题只要一个」），
-      此时多条前缀相同、都是人确认过的，判 partial 反而违背用户意图。它只作为
-      异常信号回传，供前端提示；
-    - 判定优先级：**solved > conflict > partial > abandoned > running > untouched**。
-      conflict 压过 solved：两条前缀不同时「看起来满了」其实是矛盾，不该让调度层
-      停派。solved 优先于 abandoned：拿到全部 flag 后人工又标了放弃，仍算解出。
+      solved**：最典型成因是用户主动把 flag_count 下调（「这题只要一个」）。
+      它只作为异常信号回传，供前端提示；
+    - 判定优先级：**solved > partial > abandoned > running > untouched**。
+      solved 优先于 abandoned：拿到全部 flag 后人工又标了放弃，仍算解出。
     """
     cid = str(challenge_id or "").strip()
     quota = challenge_flag_quota(bb, project_id, cid)
     counted = accepted_flags(bb, project_id, cid)
     candidates = candidate_flags(bb, project_id, cid)
     rejected = rejected_flags(bb, project_id, cid)
-    conflict = _conflict_of(counted)
     over_quota = len(counted) > quota
-    # **只有冲突压 solved，超额不压**（2026-10-20 修正）。
-    #
-    # 超额（拿的比 quota 多）单独出现时**不是矛盾**：最典型是用户把
-    # flag_count 从 3 改成 1（「这题只要一个」），此时 2 条 accepted 前缀相同、
-    # 都是人确认过的，判 partial 反而与用户意图相反。而 `conflict`（同题内
-    # 前缀互不相同）才是「至少一条是假的」的硬信号——那个必须压住 solved，
-    # 否则假 flag 会顶掉真 flag 让调度层停派。
-    solved = len(counted) >= quota and not conflict
+    # 解出只看「已确认条数」——不再有前缀冲突压制（2026-11-03 用户裁决：
+    # 多 flag 题的答案格式本来就各不相同）。
+    solved = len(counted) >= quota
     meta = _meta_of(bb.get_asset(cid))
     abandoned = bool(meta.get("abandoned"))
     # 主控主动收尾（`set_concluded`）：不再派工，但**不伪装成 solved**。
     concluded = bool(meta.get("concluded"))
     if solved:
         state = STATE_SOLVED
-    elif conflict:
-        state = STATE_PARTIAL
     elif counted:
         state = STATE_PARTIAL
     elif abandoned:
@@ -484,7 +644,7 @@ def challenge_state(bb, project_id: str, challenge_id: str, *,
             "accepted": len(counted), "candidate": len(candidates),
             "rejected": len(rejected),
             "quota": quota, "abandoned": abandoned, "concluded": concluded,
-            "conflict": conflict, "over_quota": over_quota,
+            "over_quota": over_quota,
             "running": max(0, int(running or 0))}
 
 
@@ -641,13 +801,12 @@ def challenge_flag_summary(bb, project_id: str, challenge_ids: list[str],
         concluded = bool(meta.get("concluded"))
         running = max(0, int(running_by_challenge.get(cid) or 0))
         # **必须与 `challenge_state` 逐字同口径**（两条派生路径分叉过一次，
-        # 见 CLAUDE.md）。冲突压 solved；超额不压（配额下调是用户意图）。
-        conflict = _conflict_of(counted)
+        # 见 CLAUDE.md）。解出只看已确认条数；超额不压（配额下调是用户意图）。
         over_quota = len(counted) > quota
-        solved = len(counted) >= quota and not conflict
+        solved = len(counted) >= quota
         if solved:
             state = STATE_SOLVED
-        elif conflict or counted:
+        elif counted:
             state = STATE_PARTIAL
         elif abandoned:
             state = STATE_ABANDONED
@@ -666,7 +825,7 @@ def challenge_flag_summary(bb, project_id: str, challenge_ids: list[str],
                     "rejected": len(rejected), "quota": quota,
                     "abandoned": abandoned, "concluded": concluded,
                     "running": running,
-                    "conflict": conflict, "over_quota": over_quota,
+                    "over_quota": over_quota,
                     "flags": flags}
     return out
 

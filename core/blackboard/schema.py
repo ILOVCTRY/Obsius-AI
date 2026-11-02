@@ -9,7 +9,14 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 54
+SCHEMA_VERSION = 55
+
+# v54→v55（线程级工作区，thread-workspace，2026-11-02 Nan 要求）：chat_threads
+# 增 `workspace` 列。工作区此前是**项目级**（projects.meta.workspace），同一项目
+# 里两个主控线程互改，切换主控后 UI 显示的是另一个主控的目录（用户实测）。
+# 现在：线程显式设置优先；未设置（''）沿 parent_thread_id 继承父主控的工作区，
+# 父链也没有 → 回项目级（meta.workspace → 关联目录包 → 项目目录）。子专家线程
+# 不复制路径，保持 '' 以便父主控改目录后动态跟随。
 
 # v52→v53（功能图工作台，dev 轨，2026-10-30）：功能树升级为**功能图**——
 # 一张图 = 一个功能（feature_trees 一行），图内节点 = 实现该功能的文件夹/文件/
@@ -715,6 +722,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     challenge_asset_id TEXT NOT NULL DEFAULT '',    -- 本线程归属的题目资产 id（v38；''=未绑定，CTF 轨用）
     web_search      INTEGER NOT NULL DEFAULT 0,     -- 联网搜索开关（v43；0=关。主控开=子代理默认继承，见 core/websearch.py）
     pool_pulse_on   INTEGER NOT NULL DEFAULT 1,     -- CTF 池脉冲周期检查开关（v54；0=关，该主控不再被 5 分钟池子检查唤醒/提示，见 app.py ctf-pool-pulse-wake）
+    workspace       TEXT NOT NULL DEFAULT '',       -- 线程级执行工作区（v55；''=继承父线程 → 项目级，见 app.py _exec_workspace）
     artex_intent_id  TEXT NOT NULL DEFAULT '',      -- v46：关联 ARTEX Intent（支撑 Worker trace 检索）
     artex_task_id    TEXT NOT NULL DEFAULT '',      -- v46：关联 ARTEX 任务（支撑 Worker trace 检索）
     created_at       TEXT NOT NULL,
@@ -1198,6 +1206,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if cflag_cols and "hint_index" not in cflag_cols:
         conn.execute(
             "ALTER TABLE challenge_flags ADD COLUMN hint_index INTEGER NOT NULL DEFAULT -1")
+    # v55（thread-workspace，2026-11-02）：chat_threads 补线程级工作区列。
+    cthread_cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_threads)")}
+    if cthread_cols and "workspace" not in cthread_cols:
+        conn.execute(
+            "ALTER TABLE chat_threads ADD COLUMN workspace TEXT NOT NULL DEFAULT ''")
     os_tables = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='orchestrator_state'")}
     if os_tables:

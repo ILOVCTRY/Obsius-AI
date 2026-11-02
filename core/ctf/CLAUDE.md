@@ -18,7 +18,7 @@
 
 ## 配置写入口
 
-`config.ctf = {deadline, tasks}` 由 `pacing.normalize_ctf_config` 归一（`core/projects.py::update_config` 调用，非法 422，空段剥键回落阶梯推断）。前端入口 = 黑板「CTF-Agent」tab 的「赛制时间」面板（`webui/src/views/Blackboard.tsx::CtfAgentPane`，`api.patchProjectConfig(pid, {ctf})`）。**改读路径（`_pacing_context`）必须同步改归一化**——否则非法值静默进盘、`int()` 吞成 0 后悄悄回退锚定题量，人看不出配置没生效。
+`config.ctf = {deadline, tasks}` 由 `pacing.normalize_ctf_config` 归一（`core/projects.py::update_config` 调用，非法 422，空段剥键回落阶梯推断）。前端入口 = 黑板「题目」tab 顶栏「赛制」按钮（`webui/src/views/Blackboard.tsx::PacingDialog`，`api.patchProjectConfig(pid, {ctf})`）；原「CTF-Agent」tab 已于 2026-11-02 前后端退役。**改读路径（`_pacing_context`）必须同步改归一化**——否则非法值静默进盘、`int()` 吞成 0 后悄悄回退锚定题量，人看不出配置没生效。
 
 ## 纪律（改这里之前先读）
 
