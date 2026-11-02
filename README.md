@@ -39,6 +39,11 @@ python scripts/serve.py --window
 
 ## 渗透测试
 
+![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261103004843139.png)
+
+![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261103004858124.png)
+
+
 
 
 
@@ -49,11 +54,23 @@ python scripts/serve.py --window
 
 ![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261014235257664.png)
 
+
 ## CTF
+
+![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261103004509349.png)
+
+
+![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261103004525717.png)
+
+
+![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261103004640204.png)
+
+![](https://cdn.jsdelivr.net/gh/ILOVCTRY/note-gen-image-sync@main/blog-img20261103005516251.png)
 
 
 
 ## 系统架构
+
 
 ```text
 ┌─────────────────────────────────────────────────────────┐
