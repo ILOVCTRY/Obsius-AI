@@ -2560,9 +2560,11 @@ function TodoCard({ todo, sessions = [], activeId, onOpen, onDelete, parentId = 
                 </button>
               )}
               {sessions.slice(-CHILD_VISIBLE_MAX).map((c) => (
+                // 任务文本取**最近一次派发**（后端 ask_expert 会刷新 title/
+                // spawned_task，2026-11-03）；悬浮显示完整消息，行内由 CSS 截断。
                 <button key={c.id} type="button"
                   className={cn("wb-todo-session", c.id === activeId && "is-active")}
-                  title={`${c.id} · ${c.title || c.spawned_task || ""}`}
+                  title={`${c.id} · ${c.spawned_task || c.title || ""}`}
                   onClick={() => onOpen?.(c.id)}>
                   <span className={cn("wb-dot",
                     c.status === "running" && "is-running",

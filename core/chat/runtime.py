@@ -8605,6 +8605,27 @@ class ChatTurn:
         text = re.sub(r"\s+", " ", str(text or "")).strip()
         return text[:limit] + "…" if len(text) > limit else text
 
+    def _refresh_child_task_label(self, thread_id: str, message: str) -> None:
+        """把「最近一次派发的消息」写回子线程的展示字段（2026-11-03 用户要求）。
+
+        问题：工作台/会话行的任务文本读 `chat_threads.title`，而 title 只在**建线程
+        时**写一次；线程被复用（`_idle_thread_reuse`）或 `ask_expert` 续跑后，它仍
+        显示最初派发的方向（用户实测：子 agent 永远显示第一条任务）。
+
+        口径：只刷新**展示与复用判据**（title + spawned_task），不改任何上下文——
+        `run()` 里的历史仍按原线程追加；`spawned_task` 同时是「同方向」判据的
+        输入，刷新后它代表的是**最近一次**方向，比首派任务更准确。
+        空 message（`resume=true` 由代码起草的续跑块）不算主控派发，保持原标题。
+        """
+        text = re.sub(r"\s+", " ", str(message or "")).strip()
+        if not text:
+            return
+        try:
+            chat_store.update_thread(self.bb, thread_id,
+                                     title=text[:40], spawned_task=text[:500])
+        except Exception:  # noqa: BLE001 —— 展示字段刷新失败不影响派发
+            log.exception("刷新子线程任务标签失败 thread=%s", thread_id)
+
     def _tool_retire_expert(self, args: dict) -> str:
         """删除自己派发过的子线程，释放一个 spawn 名额（2026-10-31）。
 
@@ -8770,6 +8791,9 @@ class ChatTurn:
             if not message:
                 return (f"[ask_expert] 线程 {thread_id} 正在运行，resume 无意义"
                         "（它本来就在跑），等它收尾后再续跑。")
+            # 排队也算一次「最近派发」：工作台立刻显示主控这次派的方向，
+            # 而不是它首派时的那句（2026-11-03 用户要求）。
+            self._refresh_child_task_label(thread_id, message)
             try:
                 chat_store.append_message(self.bb, thread_id, "user", message)
             except Exception:  # noqa: BLE001 —— 落库失败不阻断投递（线程删除等）
@@ -8785,6 +8809,9 @@ class ChatTurn:
                     + "；同时已落库，下一轮也会从历史读到。"
                     "**不要重复 ask 同一条消息**——它会自己处理。"
                     "要换一条新线程干活请用 call_expert。")
+        # 抢占成功后先刷新展示字段：工作台的任务行从此显示**这次**派发的消息
+        # （复用/续跑不再停留在首派任务；`resume` 的空 message 由助手起草，跳过）。
+        self._refresh_child_task_label(thread_id, message)
         # 续跑：先**只读回收**上一轮已产出的成果（零 LLM、零副作用）。
         # 放在这里（状态校验之后、记账之前）：回收要在「确认这线程归我、
         # 且它没在跑」之后才有意义，而记账要用最终生效的 message。
