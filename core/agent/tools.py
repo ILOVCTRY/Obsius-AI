@@ -38,7 +38,8 @@ from core.blackboard.intents import (declare_intent as _declare_intent,
                                      delete_intent as _delete_intent,
                                      list_intents as _list_intents,
                                      reopen_intent as _reopen_intent)
-from core.blackboard.store import UNSET, has_repro_evidence
+from core.blackboard.store import (UNSET, has_repro_evidence,
+                                   merge_finding_evidence)
 from core.ctf import flagjudge
 from core.diagnostics.failog import record_tool_failure
 from core.dimensions import load_track_dimensions
@@ -686,12 +687,17 @@ class ToolDispatcher:
                  environment_id: str | None = None,
                  recovery: EnvironmentRecovery | None = None,
                  supports_vision: bool = False,
-                 on_deliver: Callable[[str, str, int], None] | None = None):
+                 on_deliver: Callable[[str, str, int], None] | None = None,
+                 scratch_dir: str | Path | None = None):
         self.bb = bb
         self.gateway = gateway
         self.project_id = project_id
         self.session_id = session_id
         self.environment_id = (environment_id or "").strip() or None
+        # 解压落点根（challenge-dirs，2026-11-01 方案 A）：unpack_attachment 的
+        # 目标目录根。缺省 None → `exec_workspace/scratch`（历史行为）。CTF 主控/
+        # 子代理绑定题目时上层给 `challenges/<cid>/scratch`，解压产物按题隔离。
+        self.scratch_dir = Path(scratch_dir) if scratch_dir else None
         # 环境恢复器必须由上层显式装配；未装配时不会尝试任何安装/构建。
         self.recovery = recovery
         # 阶段交付回传（phase-delivery，2026-10-31）：子专家 `deliver` 时把正文
@@ -835,6 +841,7 @@ class ToolDispatcher:
         # 覆盖文本结果。结构化 JSON 和知识正文保持原始契约，不能把提醒拼进
         # JSON（会破坏调用方 json.loads）或大段正文（会污染知识内容）。
         if (self.author.startswith(("sess-", "chat-")) and not self.intent_free
+                and self.track != "ctf"
                 and name not in _INTENT_PRE_ALLOWED
                 and name not in _SPILL_SKIP
                 and "[提示] 意图先行" not in result):
@@ -975,17 +982,15 @@ class ToolDispatcher:
         # 所以要先说清这一点。
         #
         # 拒绝文案必须**给出正确出口**（只说「不行」会让模型继续试别的状态）：
-        # 解出→close_intent(finding)；解不出→close_intent(dead_end)；
+        # 已解出→ctf_submit_flag 入台账即终态；思路不通→写进收尾摘要；
         # 整题放弃→ctf_abandon。
         if name == "bb_asset_status" and self.track == "ctf" \
                 and str(args.get("status") or "").strip() == "tested_clean":
             return ("[拒绝] CTF 轨没有「资产测干净（tested_clean）」这个概念——"
                     "本题终态由 **flag 台账**判定，不由资产状态判定。"
-                    "按你的实际处境选一个：① 已解出 → `close_intent("
-                    "outcome=\"finding\", finding_ids=[那条 flag 留痕发现])` 收尾意图即可"
-                    "（ctf_submit_flag 已入台账，无需再标任何资产状态）；"
-                    "② 某条思路不成立 → `close_intent(outcome=\"dead_end\", "
-                    "dead_reason=...)`，题还能继续解；"
+                    "按你的实际处境选一个：① 已解出 → `ctf_submit_flag` 已入台账，"
+                    "无需再标任何资产状态；"
+                    "② 某条思路不成立 → 写进收尾摘要即可，题还能继续解；"
                     "③ 整道题放弃 → `ctf_abandon(reason=...)`。"
                     "**不要**再对题目或其附件标 tested_clean。")
         # 意图先行软提醒（2026-10-25）：实质工具没有 open 意图时仍执行，
@@ -993,7 +998,7 @@ class ToolDispatcher:
         # 范围与原闸一致；只读和协调原语不重复提示。
         intent_hint = ""
         if self.author.startswith(("sess-", "chat-")) and not self.intent_free \
-                and name not in _INTENT_PRE_ALLOWED:
+                and self.track != "ctf" and name not in _INTENT_PRE_ALLOWED:
             has_open = self.bb.conn.execute(
                 "SELECT 1 FROM intents WHERE project_id=? AND status='open'"
                 " AND author=? LIMIT 1",
@@ -1417,8 +1422,10 @@ class ToolDispatcher:
         except OSError as e:
             return f"[错误] 读取失败: {path}（实际解析路径: {p}）: {e}"
         if start > total:
-            return (f"[错误] offset={offset} 超出文件范围（共 {total} 行）；"
-                    "负数 offset 表示读末尾 N 行")
+            # 越过末尾不报错（2026-11-02 Nan 要求）：按「已读到结尾」处理，回一行
+            # 提示即可——模型不必为一次越界读白烧一轮，也不会把「没内容」误读成故障。
+            return (f"（已到文件末尾：共 {total} 行；"
+                    f"offset={offset} 之后没有更多内容）")
         width = len(str(start + len(sel) - 1))
         out = []
         for i, line in enumerate(sel, start=start):
@@ -1534,7 +1541,9 @@ class ToolDispatcher:
                     "（附件行原样给出）或只传文件名")
         ws = self.workspace_root
         assert ws is not None  # 上面已按 artifacts_dir 缺席提前返回
-        scratch = ws / "scratch"
+        # 解压落点根（challenge-dirs 方案 A，2026-11-01）：题目归属时
+        # `challenges/<cid>/scratch`，否则项目根 `scratch`（历史行为）。
+        scratch = self.scratch_dir or (ws / "scratch")
         p = _resolve_read_path(raw, ws, scratch)
         if not p.is_file() and "/" not in raw and "\\" not in raw:
             # 宽容：只传文件名时自动去附件平铺目录找（2026-10-20 修）。
@@ -2716,6 +2725,76 @@ class ToolDispatcher:
                 f"children={merged['children_moved']} alias="
                 f"{merged['source_type']}:{merged['source_value']}")
 
+    def _tool_bb_merge_findings(self, finding_ids: list | None = None,
+                                into_id: str = "") -> str:
+        """把多条**重复**发现合并成一条（CTF 主控发现核对，2026-11-01 Nan 要求）。
+
+        主条 = into_id（缺省 = finding_ids 第一条）。evidence 逐键并集、severity
+        就高、所有提交者的会话 id（`author` 即 chat-<tid12>）记进
+        `evidence.submitters`（含主条自己）；被合并的条目标记
+        `evidence.merged_into=<主条 id>`（不删除，留审计痕迹）。跨题目/跨项目拒。
+        """
+        fids = [str(x or "").strip() for x in (finding_ids or [])
+                if str(x or "").strip()]
+        if into_id:
+            into_id = str(into_id).strip()
+            if into_id not in fids:
+                fids.insert(0, into_id)
+        if len(fids) < 2:
+            return ("[拒绝] bb_merge_findings 需要至少 2 条发现 id"
+                    "（finding_ids=[...]，主条 = into_id 或数组第一条）")
+        primary = into_id or fids[0]
+        rows: dict[str, dict] = {}
+        for fid in fids:
+            try:
+                r = self.bb.get_finding(self.project_id, fid)
+            except Exception:  # noqa: BLE001 —— 读失败按不存在处理
+                r = None
+            if r is None or str(r.get("project_id") or "") != self.project_id:
+                return f"[拒绝] bb_merge_findings：发现 {fid} 不存在或不属于本项目"
+            rows[fid] = r
+        targets = {str(r.get("target_asset_id") or "")
+                   for r in rows.values()}
+        if len(targets) > 1:
+            return "[拒绝] bb_merge_findings：这些发现分属不同题目/资产，不能合并"
+        # evidence 并集 + 提交者会话 id 全保留
+        merged_ev: dict = dict(rows[primary].get("evidence") or {})
+        submitters: list[str] = []
+        for fid, r in rows.items():
+            auth = str(r.get("author") or "").strip()
+            if auth and auth not in submitters:
+                submitters.append(auth)
+            if fid == primary:
+                continue
+            merged_ev = merge_finding_evidence(
+                merged_ev, dict(r.get("evidence") or {}))
+        merged_ev["submitters"] = submitters
+        _SEV = ["info", "low", "medium", "high", "critical"]
+        sev = max([str(r.get("severity") or "info") for r in rows.values()],
+                  key=lambda s: _SEV.index(s) if s in _SEV else 0)
+        try:
+            self.bb.patch_finding(
+                self.project_id, primary,
+                evidence=merged_ev, severity=sev,
+                title=str(rows[primary].get("title") or "") or None,
+                author=self.author)
+        except Exception as e:  # noqa: BLE001 —— 主条写失败整个拒绝
+            return f"[错误] bb_merge_findings 合并主条失败：{e}"
+        failed: list[str] = []
+        for fid in fids:
+            if fid == primary:
+                continue
+            try:
+                self.bb.patch_finding(
+                    self.project_id, fid,
+                    evidence={"merged_into": primary}, author=self.author)
+            except Exception as e:  # noqa: BLE001 —— 单条标记失败不影响结果
+                failed.append(f"{fid}:{e}")
+        self.last_progress_step = self._step
+        head = (f"findings.merged primary={primary} count={len(fids)} "
+                f"submitters={len(submitters)}")
+        return head + (f"（标记失败：{'; '.join(failed)}）" if failed else "")
+
     def _tool_bb_asset_status(self, asset_id: str, status: str,
                               note: str | None = None,
                               expected_revision: int | None = None,
@@ -2810,7 +2889,10 @@ class ToolDispatcher:
         # 工具，若不豁免本检查，探针的任何观察都会被「没有 open 意图」打回
         # （且错误文案会指回它没有的工具，纯空转烧步）。豁免后结论直接落黑板，
         # 归属仍走 target_asset_id / CTF 题目兜底。
-        if self.author.startswith(("sess-", "chat-")) and not self.intent_free:
+        # CTF 轨整轨豁免（2026-11-01 Nan 要求）：CTF 取消意图机制，发现登记
+        # 不再要求 open 意图——归属由题目绑定（_challenge_fallback_asset）承担。
+        if self.author.startswith(("sess-", "chat-")) and not self.intent_free \
+                and self.track != "ctf":
             row = self.bb.conn.execute(
                 "SELECT id FROM intents WHERE project_id=? AND status='open'"
                 " AND author=? ORDER BY created_at LIMIT 1",
@@ -3262,6 +3344,43 @@ class ToolDispatcher:
         from core.chat.store import challenge_isolation_scope
         return challenge_isolation_scope(self.bb, self.project_id, self.thread_id)
 
+    def _resolve_challenge_by_name(self, name: str) -> str:
+        """按题目名（资产 value）解析题目根资产 id；找不到返回 ''。"""
+        try:
+            rows = self.bb.conn.execute(
+                "SELECT id FROM assets WHERE project_id=? AND type='challenge'"
+                " AND (parent_id IS NULL OR parent_id='') AND lower(value)=lower(?)"
+                " ORDER BY created_at LIMIT 1",
+                (self.project_id, name)).fetchall()
+        except Exception:  # noqa: BLE001 —— 读不到按不存在
+            return ""
+        return str(rows[0]["id"]) if rows else ""
+
+    def _ctf_effective_challenge(self, challenge: str | None = None) -> tuple[str, str]:
+        """解析查询应落在哪道题上：返回 (cid, err)。
+
+        ``challenge`` 点名 > 线程绑定；两者都解析不到时返回 ('' , 引导文案)——新
+        会话刚立题（或还没立题）时 `bb_query findings` 不该静默回 `[]` 浪费一轮
+        （2026-11-01 Nan 反馈），要指路 bb_declare_challenge / challenge 参数。
+        """
+        if challenge:
+            cid = self._resolve_challenge_by_name(challenge)
+            if not cid:
+                return "", (f"[错误] 题目「{challenge}」不存在——先 what=assets "
+                            "type=challenge 看题目清单（value 即题目名）")
+            return cid, ""
+        try:
+            from core.chat.store import resolve_challenge_asset_id
+            cid = resolve_challenge_asset_id(self.bb, self.thread_id) or ""
+        except Exception:  # noqa: BLE001 —— 读不到按未绑定
+            cid = ""
+        if not cid:
+            return "", ("[提示] 本会话尚未绑定题目，findings 没有查询目标。请先 "
+                        "bb_declare_challenge(name=…, description=…) 立题（同一道题"
+                        "重复调用会复用节点，不会建重复行），之后本线程的发现会自动"
+                        "归到该题下；或直接传 challenge=<题目名> 查指定题。")
+        return cid, ""
+
     def _tool_bb_query(self, what: str, target_asset_id: str | None = None,
                        binary_sha256: str | None = None, address: int | str | None = None,
                        risk_tag: str | None = None, type: str | None = None,
@@ -3279,7 +3398,8 @@ class ToolDispatcher:
                        package_id: str | None = None,
                        tree_id: str | None = None,
                        block_id: str | None = None,
-                       cross_challenge: bool = False) -> str:
+                       cross_challenge: bool = False,
+                       challenge: str | None = None) -> str:
         # 参数名容错（2026-09-30）：模型高频把 binary_sha256 简写成 sha256——
         # 别名归一而非裸 TypeError（截图案例：what=files+sha256 连错两处）
         binary_sha256 = binary_sha256 or sha256
@@ -3287,11 +3407,12 @@ class ToolDispatcher:
         # 否则会误触发地址解析/闭集校验，或在存储层变成一个空字符串过滤条件。
         (target_asset_id, binary_sha256, risk_tag, type, status, blueprint_id,
          min_severity, category, tag, session_id, thread_id, asset, sha256,
-         package_id, tree_id, block_id) = tuple(
+         package_id, tree_id, block_id, challenge) = tuple(
             value.strip() or None if isinstance(value, str) else value
             for value in (target_asset_id, binary_sha256, risk_tag, type, status,
                           blueprint_id, min_severity, category, tag, session_id,
-                          thread_id, asset, sha256, package_id, tree_id, block_id)
+                          thread_id, asset, sha256, package_id, tree_id, block_id,
+                          challenge)
         )
         if isinstance(address, str):
             address = address.strip() or None
@@ -3422,12 +3543,25 @@ class ToolDispatcher:
             # finding，上下文被污染」。显式 cross_challenge=true 才看全项目。
             # **显式 target_asset_id 不裁**（与 events 的显式 session_id 同口径）：
             # 模型点名某个资产 = 明确意图，不该被默认策略静默吞掉。
-            if not cross_challenge and not (target_asset_id or "").strip():
-                scope = self._ctf_challenge_scope()
-                if scope is not None:
-                    excluded = scope["other_assets"]
+            if self.track == "ctf" and not cross_challenge \
+                    and not (target_asset_id or "").strip():
+                # 题目定位（2026-11-01 Nan 要求）：主控一题一线程，查 findings 必须
+                # 落在某道题上。未绑定 → 指路立题/challenge 参数，绝不静默回 []。
+                cid, err = self._ctf_effective_challenge(challenge)
+                if err:
+                    return err
+                if challenge:
+                    # 按名点名 → 严格圈定该题子树（含根），不含未归属条目
+                    all_assets = self.bb.list_assets(self.project_id)
+                    chain = _subtree_ids(all_assets, cid)
                     rows = [f for f in rows
-                            if str(f.get("target_asset_id") or "") not in excluded]
+                            if str(f.get("target_asset_id") or "") in chain]
+                else:
+                    scope = self._ctf_challenge_scope()
+                    if scope is not None:
+                        excluded = scope["other_assets"]
+                        rows = [f for f in rows
+                                if str(f.get("target_asset_id") or "") not in excluded]
             if limit is not None:
                 rows = rows[:limit]
             # dedup_key/target_asset_id 一并回传（finding-dedup-chain，2026-10-15）：
@@ -3448,11 +3582,21 @@ class ToolDispatcher:
             # 别的题的 pcap/镜像清单只会误导路由。别题的**题目行**保留：AI
             # 需要知道项目里还有哪些题（否则会误以为只有自己这道，甚至重复建题）。
             # 显式传 asset（点名查某个子树）时不裁——那是明确意图。
-            if not cross_challenge and not (asset or "").strip():
-                scope = self._ctf_challenge_scope()
-                if scope is not None:
-                    hide = scope["other_assets"] - scope["other_roots"]
-                    rows = [a for a in rows if a["id"] not in hide]
+            if self.track == "ctf" and not cross_challenge \
+                    and not (asset or "").strip():
+                if challenge:
+                    # 按名点名 → 严格圈定该题子树（含根），不含未归属
+                    cid, err = self._ctf_effective_challenge(challenge)
+                    if err:
+                        return err
+                    all_assets = self.bb.list_assets(self.project_id)
+                    chain = _subtree_ids(all_assets, cid)
+                    rows = [a for a in rows if a["id"] in chain]
+                else:
+                    scope = self._ctf_challenge_scope()
+                    if scope is not None:
+                        hide = scope["other_assets"] - scope["other_roots"]
+                        rows = [a for a in rows if a["id"] not in hide]
             # asset 过滤（2026-10-01）：收 asset（id 或精确 value，大小写不敏感）
             # 时只回该资产**子树内**的资产（与 what=site 的资产口径一致，但**不**
             # 附带 findings/intents，且保留 meta）——修「按域名查却拿到全项目全量」。
@@ -4660,6 +4804,84 @@ class ToolDispatcher:
     def _decompile_result_ok(result: str) -> bool:
         """服务层成功=JSON 数据/伪码文本；引导文本以 [反编译器不可用]/[错误]/[未分析] 开头。"""
         return not result.startswith(("[反编译器不可用]", "[错误]", "[未分析]"))
+
+    #: analyze_sample 的墙钟预算（秒）：Ghidra headless 对小样本通常几十秒；超时
+    #: 走协作式停止（已导出部分仍落盘），不让一次工具调用无限挂住整条线程。
+    _ANALYZE_BUDGET_S = 900.0
+
+    @staticmethod
+    def _analyze_summary(data: dict, elapsed_s: float, *, engine: str,
+                         cache_hit: bool, stopped: bool = False) -> str:
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        strings = data.get("strings")
+        n_str = len(strings) if isinstance(strings, list) else 0
+        imports = data.get("imports")
+        n_imp = len(imports) if isinstance(imports, list) else 0
+        n_fun = len(data.get("functions") or [])
+        eng = str(meta.get("engine") or engine)
+        stat = f"函数 {n_fun} 个、字符串 {n_str} 条、导入 {n_imp} 项"
+        if stopped:
+            return (f"[分析中止] 已达预算上限，已导出部分已落盘（{stat}）。"
+                    "先用这些结果推进；需要完整结果可再次调用（会从缓存续），"
+                    "或请人类在「逆向分析」工作台点「开始分析」。")
+        if cache_hit:
+            return (f"[已分析] engine={eng}，{stat}（缓存命中，无需重跑；"
+                    "确实要重跑传 force=true）。接下来用 list_symbols / strings_search / "
+                    "func_xrefs / decompile / disasm 读结果。")
+        return (f"[分析完成] engine={eng}，{stat}（耗时 {elapsed_s:.1f}s）。"
+                "缓存已就绪：接下来用 list_symbols / strings_search / func_xrefs / "
+                "decompile / disasm 读结果，不要重复分析。")
+
+    def _tool_analyze_sample(self, binary: str, engine: str = "ghidra",
+                             force: bool = False) -> str:
+        """首次分析样本（Ghidra headless 批处理，不占 IDA GUI）。
+
+        CTF 多线程场景的入口：IDA-MCP 是单进程串行的稀缺资源，5 条解题线程一起
+        点查会排队超时；这里改走 Ghidra 批处理——一次导出落共享缓存，之后所有
+        线程都只读缓存（同一样本单飞、不同样本最多 2 个并发，见
+        `DecompilerService.export_to_cache`）。
+        """
+        if self.decompiler is None:
+            return self._DECOMPILER_UNWIRED
+        binary = self._resolve_binary_path(binary)
+        eng = str(engine or "ghidra").strip().lower()
+        if eng not in ("ghidra", "ida"):
+            return "[错误] analyze_sample 的 engine 只能是 ghidra 或 ida"
+        try:
+            size = Path(binary).stat().st_size
+        except OSError as e:
+            return f"[错误] 样本路径不可读: {e}"
+        from core.tools.decompiler import SAMPLE_AUTO_MAX_BYTES, is_partial_export
+        if size >= SAMPLE_AUTO_MAX_BYTES:
+            # 与 IdaMcpManager 同口径：≥10MB 不自动全量分析（会长时间占机/吃内存）
+            return ("[拒绝] 样本 ≥10MB：Agent 不触发全量分析。请让人类在"
+                    "「逆向分析」工作台点「开始分析」，完成后再用本工具族。")
+        sha = _file_sha(binary)
+        if not force and sha:
+            cached = self.decompiler.read_cached(sha)
+            if cached is not None and not is_partial_export(cached):
+                self.last_progress_step = self._step
+                return self._analyze_summary(cached, 0.0, engine=eng,
+                                             cache_hit=True)
+        stop = threading.Event()
+        timer = threading.Timer(self._ANALYZE_BUDGET_S, stop.set)
+        timer.daemon = True
+        timer.start()
+        started = time.perf_counter()
+        try:
+            data, info = self.decompiler.export_to_cache(
+                binary, stop_event=stop, engine=eng)
+        except RuntimeError as e:
+            return f"[分析失败] {e}"
+        except Exception as e:  # noqa: BLE001 —— headless 崩溃也回文本，别炸整轮
+            log.exception("analyze_sample 导出失败 binary=%s", binary)
+            return f"[分析失败] {e}"
+        finally:
+            timer.cancel()
+        self.last_progress_step = self._step
+        return self._analyze_summary(
+            data, time.perf_counter() - started, engine=eng, cache_hit=False,
+            stopped=bool(stop.is_set()) or bool((info or {}).get("stopped")))
 
     def _tool_list_symbols(self, binary: str, name_contains: str | None = None,
                            min_size: int | None = None) -> str:

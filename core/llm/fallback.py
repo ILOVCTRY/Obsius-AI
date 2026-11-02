@@ -6,22 +6,25 @@
 冷却——重试同一家只是把用户钉在等待里。用户定稿的行为是：
 
     某模型重试 3 次仍失败 → 按 providers.json 顺序换下一个供应商的默认模型
-    → 直到所有供应商都失败，才真正停止（抛最后一个错误）
+    → 一圈全失败也没关系：**从第一家开始再轮一圈**，直到成功 / 点了停止 /
+    总时长预算耗尽（2026-11-02 Nan 改定：循环轮询，不再「最后一家失败就停」）
 
-**分层**：本模块只做「换一家再试一次」，**不重试**——每家自己的 3 次预算仍由
-传输层负责。所以最坏耗时 = N 家 × 单家预算（3 次），这是用户明确要的语义
-（宁可等，也别直接失败），`should_cancel` 在每次切换前都会判一次，点停止
-仍然立刻生效。
+**分层**：本模块只做「换一家再试一次」和「一圈失败后等一会再来一轮」，
+**不重试**——每家自己的 3 次预算仍由传输层负责。轮间退避 30s 起、每轮翻倍，
+封顶 120s（共用 `retry.sleep_cancellable`，点停止可立刻中断）。
 
-**三个必须守住的语义**（否则比不兜底更糟）：
+**循环只对暂态错误进行**（`retry.should_failover` 为假则原样上抛）：参数错、
+上下文超限、半截流、工具参数截断、人类中止都不该在供应商之间绕圈。另外
+**只有一个可用供应商时不循环**——同一家再绕一圈等价于把传输层预算拉长，
+没有收益，还会把失败反馈拖到总预算耗尽。
 
-1. **粘住，不回头**：一旦切到 B，本实例后续调用都从 B 开始（`_idx` 前移）。
-   否则每一步都要先烧掉 A 的 3 次重试才轮到 B，会话会「每步都卡」。A 恢复后
-   不自动切回——同一会话内稳定优先。
-2. **不换的四种错**（`retry.should_failover`）：`partial`（已吐增量，换家重发会
-   让半截答复重复上屏，上层走「接着续写」）、`truncated`（上层整轮重发 + 末轮
-   降级非流式）、`context`（上层强制压缩后重试）、`bad_request`（换家同样 400）。
-   换错了会**破坏上层已有的自愈链**，比不换更糟。
+**必须守住的语义**（否则比不兜底更糟）：
+
+1. **粘住，不回头**：成功那家成为新起点（`_idx` 前移）。失败轮询时仍从当前
+   起点开始转圈，不会每轮先烧掉已挂供应商的 3 次预算又从头来。
+2. **不换的几种错**：`partial`（已吐增量，换家重发会让半截答复重复上屏，上层
+   走「接着续写」）、`truncated`（上层整轮重发 + 末轮降级非流式）、`context`
+   （上层强制压缩后重试）、`bad_request`（换家同样 400）。
    **例外（2026-10-31）**：连续「流式无帧挂起」到 2 次（`_idle_streak >=
    _IDLE_STREAK_FAILOVER`）把该供应商判为坏窗口，降级 `partial=False` 强制换
    下一家——单次挂起保护偶发，连续挂起若仍不换，前端会「每 2 分钟动一次、
@@ -37,18 +40,30 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable
 from typing import Any
 
 from core.llm.provider import LLMError
-from core.llm.retry import classify_provider_error, should_failover
+from core.llm.retry import (classify_provider_error, should_failover,
+                            sleep_cancellable)
 
 # 连续多少次「流式无帧超时」就把该供应商判为坏窗口、强制换家（2026-10-31）。
 # 取 2：第 1 次挂起照旧按 partial 原样重发（保住「偶发抖动不丢半截增量」的
 # 既有语义），第 2 次还挂说明不是抖动而是这一家的持续坏窗口——这时候继续
 # 重发只会让前端每 2 分钟才动一次。最坏静默约 2×120s。
 _IDLE_STREAK_FAILOVER = 2
+
+# 全链循环轮询的总时长预算（2026-11-02 Nan 定稿）。一圈全失败 → 等一会再来
+# 一圈，直到成功 / 取消 / 预算耗尽；默认 30 分钟（覆盖分钟级网关坏窗口）。
+# 环境变量 CYBERSTRIKE_LLM_FAILOVER_BUDGET_S 可覆盖，0 = 只走一圈（旧行为）。
+FAILOVER_TOTAL_BUDGET_S = float(
+    os.environ.get("CYBERSTRIKE_LLM_FAILOVER_BUDGET_S", "1800") or 0)
+# 一圈全失败后的轮间退避：30s 起、每轮翻倍，封顶 120s（避免持续打网关）。
+FAILOVER_ROUND_BACKOFF_S = 30.0
+FAILOVER_ROUND_BACKOFF_MAX_S = 120.0
+
 
 
 def _is_stream_idle_error(e: BaseException) -> bool:
@@ -157,90 +172,130 @@ class FallbackProvider:
         """
         entries = self.chain()
         needs_vision = _has_images(messages)
+        if not entries:
+            raise LLMError("没有可用的供应商（兜底链为空）")
+        # 可用集合：主供应商（当前粘住那家）总是先试——与旧行为一致；只有**兜底
+        # 项**才按 vision 过滤（往不支持看图的网关塞图片块会被 400 打死，见
+        # docstring 第 3 条）。
+        start = self._idx if 0 <= self._idx < len(entries) else 0
+        idx_order = list(range(start + 1, len(entries))) + list(range(0, start))
+        if needs_vision:
+            idx_order = [i for i in idx_order
+                         if bool(getattr(entries[i][1], "supports_vision", False))]
+        usable = [start] + idx_order
+
+        # 循环条件（2026-11-02 Nan 定稿）：暂态错误 + ≥2 家可用 + 预算 > 0。
+        # 只有一家可用时再绕一圈等于把传输层预算无限拉长——没有收益，
+        # 还会让失败反馈拖到预算耗尽，故保持旧行为（一圈即抛）。
+        cycling = len(usable) >= 2 and FAILOVER_TOTAL_BUDGET_S > 0
+        first_started = time.monotonic()
+        deadline = first_started + (FAILOVER_TOTAL_BUDGET_S if cycling else 0.0)
+
         last_err: BaseException | None = None
         prev_label = ""
-        prev_idx = self._idx
-        for idx in range(self._idx, len(entries)):
-            label, prov = entries[idx]
-            if idx > self._idx:
-                # 换家前判中止：用户在等前一家退避时点了停止
+        last_idx = self._idx
+        round_no = 1
+        while True:
+            for pos, idx in enumerate(usable):
+                label, prov = entries[idx]
                 if should_cancel is not None and should_cancel():
+                    # 每次尝试前判中止：用户在等退避/重试时点了停止
                     raise LLMError("已中断")
-                if needs_vision and not bool(getattr(prov, "supports_vision", False)):
-                    log.info("跳过兜底供应商 %s：请求含图片但它未声明 vision", label)
-                    continue
-                # 真要换到这一家 → 先让调用方清掉上游增量缓冲（见 docstring 第 3 条）
-                if on_failover is not None:
-                    try:
-                        on_failover({"from": prev_label or self._label, "to": label,
-                                     "category": classify_provider_error(last_err)
-                                     if last_err is not None else "",
-                                     "error": str(last_err)[:300] if last_err else ""})
-                    except Exception:  # noqa: BLE001 —— 回调炸了不能拖垮主流程
-                        log.exception("on_failover 回调失败")
-            started = time.monotonic()
-            try:
-                resp = self._call(prov, messages, system=system, tools=tools,
-                                  max_tokens=max_tokens, temperature=temperature,
-                                  model=model, on_thinking=on_thinking,
-                                  on_text=on_text, should_cancel=should_cancel,
-                                  on_retry=on_retry)
-            except (LLMError, OSError) as e:
-                elapsed = int((time.monotonic() - started) * 1000)
-                last_err = e
-                prev_label = label
-                prev_idx = idx
-                # 连续 idle 挂起升级（2026-10-31）：看门狗掐断后抛的是
-                # `partial=True`（已吐过增量），而 partial 属于「不换家」——
-                # 理由是换家重发会让半截答复重复上屏。但那只适用于**偶发**挂起：
-                # 实测「天天」网关处于坏窗口时，同一步每 120s 被掐一次、原样重发
-                # 又挂，循环下去前端看到的是「3 分钟没更新甚至更久」，比换家糟得多。
-                # 所以：连续挂到第 IDLE_STREAK_FAILOVER 次就把它当成「这家不能用了」，
-                # 临时降级 partial 标记 → 走正常兜底链换下一家（宁可作废半截增量）。
-                is_idle = _is_stream_idle_error(e)
-                if is_idle:
-                    self._idle_streak += 1
-                if is_idle and self._idle_streak >= _IDLE_STREAK_FAILOVER:
-                    prev = self._idle_streak
-                    self._idle_streak = 0  # 换家后重新计数，避免影响下一家
-                    log.warning("连续 %d 次流式挂起，判定 %s 处于坏窗口，强制换家",
-                                prev, label)
-                    # 把 partial 降级掉 → should_failover 返回 True，走兜底链。
-                    # 原文案保留，诊断里能一眼看出是「挂起累积触发」而非上游报错。
-                    e = LLMError(
-                        f"{e}（连续 {prev} 次挂起，判定该供应商不可用）",
-                        partial=False)
+                if pos > 0 or round_no > 1:
+                    # 真要换到这一家 → 先让调用方清掉上游增量缓冲
+                    if on_failover is not None:
+                        try:
+                            on_failover({
+                                "from": prev_label or self._label, "to": label,
+                                "category": classify_provider_error(last_err)
+                                if last_err is not None else "",
+                                "error": str(last_err)[:300] if last_err else "",
+                                "round": round_no})
+                        except Exception:  # noqa: BLE001 —— 回调炸了不能拖垮主流程
+                            log.exception("on_failover 回调失败")
+                started = time.monotonic()
+                try:
+                    resp = self._call(prov, messages, system=system, tools=tools,
+                                      max_tokens=max_tokens, temperature=temperature,
+                                      model=model, on_thinking=on_thinking,
+                                      on_text=on_text, should_cancel=should_cancel,
+                                      on_retry=on_retry)
+                except (LLMError, OSError) as e:
+                    elapsed = int((time.monotonic() - started) * 1000)
                     last_err = e
-                # 下一家「真能用」的（带图请求要跳过未声明 vision 的）
-                nxt = next((lbl for lbl, alt in entries[idx + 1:]
-                            if not needs_vision
-                            or bool(getattr(alt, "supports_vision", False))), None)
-                if not should_failover(e):
+                    prev_label = label
+                    last_idx = idx
+                    # 连续 idle 挂起升级（2026-10-31）：看门狗掐断后抛的是
+                    # `partial=True`（已吐过增量），而 partial 属于「不换家」——
+                    # 理由是换家重发会让半截答复重复上屏。但那只适用于**偶发**挂起：
+                    # 实测「天天」网关处于坏窗口时，同一步每 120s 被掐一次、原样重发
+                    # 又挂，循环下去前端看到的是「3 分钟没更新甚至更久」，比换家糟得多。
+                    # 所以：连续挂到第 IDLE_STREAK_FAILOVER 次就把它当成「这家不能用了」，
+                    # 临时降级 partial 标记 → 走正常兜底链换下一家（宁可作废半截增量）。
+                    is_idle = _is_stream_idle_error(e)
+                    if is_idle:
+                        self._idle_streak += 1
+                    if is_idle and self._idle_streak >= _IDLE_STREAK_FAILOVER:
+                        prev = self._idle_streak
+                        self._idle_streak = 0  # 换家后重新计数，避免影响下一家
+                        log.warning("连续 %d 次流式挂起，判定 %s 处于坏窗口，强制换家",
+                                    prev, label)
+                        # 把 partial 降级掉 → should_failover 返回 True，走兜底链。
+                        # 原文案保留，诊断里能一眼看出是「挂起累积触发」而非上游报错。
+                        e = LLMError(
+                            f"{e}（连续 {prev} 次挂起，判定该供应商不可用）",
+                            partial=False)
+                        last_err = e
+                    # 本圈内的下一家（到链尾就绕回第一家，但真正「再绕一圈」
+                    # 只在本圈全失败后再决定，见下方轮间退避）
+                    nxt_idx = usable[pos + 1] if pos + 1 < len(usable) else usable[0]
+                    nxt = entries[nxt_idx][0]
+                    if not should_failover(e):
+                        # 非暂态（参数/上下文/半截流/中止）：立刻交还上层自愈链
+                        self._record_failure(label, prov, e, idx, entries, elapsed,
+                                             next_label=None)
+                        raise
                     self._record_failure(label, prov, e, idx, entries, elapsed,
-                                         next_label=None)
-                    raise
-                self._record_failure(label, prov, e, idx, entries, elapsed,
-                                     next_label=nxt)
-                if nxt is None:
-                    self._record_exhausted(label, e, idx, entries)
-                    raise
-                log.warning("供应商 %s 调用失败（%s），切换到 %s 重试",
-                            label, classify_provider_error(e), nxt)
-                continue
-            # 成功：粘住这一家（后续调用不再回头烧前一家的 3 次预算）
-            self._idx = idx
-            self._current = prov
-            self._idle_streak = 0   # 成功即清零，只累计「连续」挂起
-            if idx > 0:
-                log.info("供应商兜底生效：%s 失败后改用 %s（%s）", self._label,
-                         label, getattr(prov, "model", ""))
-            return resp
-        # 走到这里只有一种情形：链上剩余项全被 vision 条件跳过
-        if last_err is not None:
-            self._record_exhausted(prev_label or self._label, last_err,
-                                   prev_idx, entries)
-            raise last_err
-        raise LLMError("没有可用的供应商（兜底链为空）")
+                                         next_label=nxt)
+                    log.warning("供应商 %s 调用失败（%s），切换到 %s 重试（第 %d 轮）",
+                                label, classify_provider_error(e), nxt, round_no)
+                    continue
+                # 成功：粘住这一家（后续调用从它开始，不再回头烧前一家的预算）
+                self._idx = idx
+                self._current = prov
+                self._idle_streak = 0   # 成功即清零，只累计「连续」挂起
+                if idx != start or round_no > 1:
+                    log.info("供应商兜底生效：%s → %s（%s，第 %d 轮）",
+                             prev_label or self._label, label,
+                             getattr(prov, "model", ""), round_no)
+                return resp
+            # 一圈全部失败：暂态错误才继续轮询，否则上面已 raise
+            remaining = deadline - time.monotonic()
+            if not cycling or remaining <= 0:
+                self._record_exhausted(prev_label or self._label,
+                                       last_err or LLMError("没有可用的供应商"),
+                                       last_idx, entries)
+                if last_err is not None:
+                    if round_no > 1:
+                        # 轮询过的场合把「试了几家几轮」写进文案：否则用户只看到
+                        # 「已重试 2/2 次」，会误以为是单家 3 次就放弃（2026-11-02）。
+                        raise LLMError(
+                            f"{last_err}（已轮询 {len(usable)} 家供应商 "
+                            f"{round_no} 轮、约 {int(time.monotonic() - first_started)}s；"
+                            "可稍后重发，或在供应商设置里停用额度耗尽的那家）",
+                            status=int(getattr(last_err, "status", 0) or 0),
+                            body=str(getattr(last_err, "body", "") or ""),
+                            truncated=bool(getattr(last_err, "truncated", False)),
+                            partial=bool(getattr(last_err, "partial", False)))
+                    raise last_err
+                raise LLMError("没有可用的供应商（兜底链为空）")
+            wait_s = min(FAILOVER_ROUND_BACKOFF_S * (2 ** (round_no - 1)),
+                         FAILOVER_ROUND_BACKOFF_MAX_S, remaining)
+            log.warning("本圈供应商全部失败，%.0fs 后开始第 %d 轮轮询（总预算剩余 %.0fs）",
+                        wait_s, round_no + 1, remaining)
+            sleep_cancellable(wait_s, should_cancel)
+            round_no += 1
+
 
     @staticmethod
     def _call(prov: Any, messages: list[dict[str, Any]], **kw: Any):

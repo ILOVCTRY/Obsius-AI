@@ -11,6 +11,7 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import { paneMaxWidth } from "@/lib/paneWidth"
 import { SEVERITY_COLOR } from "@/lib/events"
+import { CTF_LEVEL } from "@/views/blackboard/ctfLevel"
 import { FindingDetailDialog } from "@/components/blackboard/FindingDetailDialog"
 import { useEvents } from "@/lib/useEvents"
 
@@ -76,7 +77,13 @@ export const FindingsRail = memo(function FindingsRail({ pid, track, embedded = 
   const [detail, setDetail] = useState<Finding | null>(null)
 
   const isSplit = track === "pentest" || track === "redteam"
+  const isCtf = track === "ctf"
   const canChain = isSplit   // 链路画布仅渗透/红队轨（与黑板 showCanvas 判据一致）
+  // 栏标题按轨换词（ctf-no-intent 后 CTF 轨的发现是「线索」，不是「漏洞」）：
+  // 渗透/红队 →「漏洞 / 发现」；CTF →「发现 / 线索」（severity 换 CTF_LEVEL 词表，
+  // status=false-positive = 死路）。
+  const railTitle = chain ? "链路视图" : (isCtf ? "发现 / 线索" : "漏洞 / 发现")
+  const railHandleTitle = isCtf ? "展开：发现 / 线索" : "展开：漏洞 / 发现"
 
   // 右栏可拖到的最大宽（动态：容器 − 主区保底 − 左栏 − 分割线）
   const maxNow = useCallback(
@@ -183,7 +190,7 @@ export const FindingsRail = memo(function FindingsRail({ pid, track, embedded = 
   if (!isOpen) {
     return (
       <button type="button" className="wb-rail-handle" onClick={toggle}
-              title="展开：漏洞 / 发现" aria-label={`发现 ${unverified.length}`}>
+              title={railHandleTitle} aria-label={`发现 ${unverified.length}`}>
         <ChevronLeft size={13} />
         <span className="wb-rail-vtext">发现 {unverified.length}</span>
         {hasHighUnverified && <span className="wb-rail-dot" title="存在高危未验证发现" />}
@@ -201,7 +208,7 @@ export const FindingsRail = memo(function FindingsRail({ pid, track, embedded = 
       <aside className={cn("wb-rail", embedded && "wb-rail-embedded")} style={embedded ? { width: widthOverride ?? width, flexBasis: widthOverride ?? width } : { width, flexBasis: width }}>
         <div className="wb-rail-head">
           <ShieldAlert size={13} className="text-primary" />
-          <span className="wb-rail-title">{chain ? "链路视图" : "漏洞 / 发现"}</span>
+          <span className="wb-rail-title">{railTitle}</span>
           {!chain && (
             <span className="text-[10px] text-muted-foreground">{unverified.length} 未验证</span>
           )}
@@ -255,11 +262,22 @@ export const FindingsRail = memo(function FindingsRail({ pid, track, embedded = 
               {filtered.map((f) => (
                 <div key={f.id} className="wb-rail-row" onClick={() => setDetail(f)}>
                   <div className="flex min-w-0 items-start gap-2">
-                    <span className={cn("shrink-0 text-[10px] font-medium", SEVERITY_COLOR[f.severity])}
-                          title={f.rating_basis ? `判级依据: ${f.rating_basis}` : undefined}>
-                      {f.severity}
-                    </span>
+                    {isCtf ? (
+                      <span className={cn("shrink-0 text-[10px] font-medium",
+                                           CTF_LEVEL[f.severity]?.cls ?? "text-muted-foreground")}
+                            title={f.rating_basis ? `判级依据: ${f.rating_basis}` : undefined}>
+                        {CTF_LEVEL[f.severity]?.label ?? f.severity}
+                      </span>
+                    ) : (
+                      <span className={cn("shrink-0 text-[10px] font-medium", SEVERITY_COLOR[f.severity])}
+                            title={f.rating_basis ? `判级依据: ${f.rating_basis}` : undefined}>
+                        {f.severity}
+                      </span>
+                    )}
                     <span className="min-w-0 flex-1 break-words text-[12px] leading-5">{f.title}</span>
+                    {isCtf && f.status === "false-positive" && (
+                      <Badge variant="outline" className="shrink-0 text-[9px]">死路</Badge>
+                    )}
                     {f.status === "verified" && (
                       <Badge variant="outline" className="shrink-0 text-[9px]">verified</Badge>
                     )}

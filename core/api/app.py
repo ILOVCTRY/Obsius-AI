@@ -2730,7 +2730,7 @@ def create_app(
         """
         kind = str(ev.get("kind") or "")
         if kind not in ("chat.expert.background_done", "chat.background_unread",
-                        "chat.expert.event"):
+                        "chat.expert.event", "chat.cmd.done"):
             return
         payload = ev.get("payload") or {}
         tid = str(payload.get("thread_id") or "")
@@ -2742,6 +2742,16 @@ def create_app(
                 args=(pid, tid, kind, payload), daemon=True).start()
         except Exception:  # noqa: BLE001 —— 补达失败不影响主控收尾
             log.exception("后台结果补达唤醒提交失败 pid=%s tid=%s", pid, tid)
+        # 已穷尽子线程唤醒（ctf-exhausted-wake，2026-11-01 Nan 要求）：黑板上
+        # 新增发现 → 除唤醒主控外，自动唤醒该题目下「已穷尽收尾」的 idle 子
+        # 线程一轮（看新发现是否打开新路）。独立线程，与主控唤醒互不阻塞。
+        if str(payload.get("kind") or "") == "finding":
+            try:
+                threading.Thread(
+                    target=_wake_exhausted_siblings, name=f"exh-wake-{tid[-8:]}",
+                    args=(pid, tid, payload), daemon=True).start()
+            except Exception:  # noqa: BLE001 —— 唤醒失败不影响主路径
+                log.exception("已穷尽子线程唤醒提交失败 pid=%s tid=%s", pid, tid)
 
     def _bg_wake_compose(proj, tid: str, kind: str, payload: dict):
         """按 kind 生成补达文案 + 去重记账键（唤醒路径与池脉冲复查共用）。
@@ -2777,6 +2787,18 @@ def create_app(
                 controller_hint=_bg_wake_hint(proj, tid))
             return text, [{"thread_id": tid, "tool_use_id": cid,
                            "kind": str(payload.get("kind") or "")}]
+        # 后台命令完成（bg-cmd-done，2026-11-01 Nan 要求）：run_cmd 后台跑完
+        # → 唤醒主控读续写结果（主控正在跑则走 overflow 补达，不会走到这里）。
+        if kind == "chat.cmd.done":
+            cid = str(payload.get("tool_call_id") or "")
+            if not cid:
+                return None
+            if bg.already_woken(proj.bb, proj.id, cid):
+                return None
+            text = (f"〔后台命令完成〕job={str(payload.get('job') or '')}\n"
+                    f"结果已补达：{str(payload.get('result_head') or '')[:200]}\n"
+                    f"（全文见该工具结果 {cid}；继续手头的工作，按需使用这个结果。）")
+            return text, [{"thread_id": tid, "tool_use_id": cid, "cmd": True}]
         # chat.background_unread：批量键检查、逐条记账
         pend = [it for it in (payload.get("pending") or []) if isinstance(it, dict)]
         key = "|".join(sorted(str(it.get("tool_use_id") or "") for it in pend))
@@ -2917,6 +2939,18 @@ def create_app(
         thread = chat_store.get_thread(proj.bb, tid)
         if thread is None:
             return "skip:gone"
+        # 唤醒门闸（2026-11-01 Nan 要求）：CTF 轨上——
+        # - 题目已有人工确认的 flag（verdict=accepted）→ 不再有「新发现触发唤醒」
+        #   （子 agent 陆续收尾，进入人工确认阶段，别打扰）；
+        # - 题目已 solved（全部确认）→ 不再有任何自动唤醒（写 WP 阶段，避免
+        #   意外机制唤醒子线程/主控）。
+        if proj.track == "ctf":
+            if _ctf_challenge_has_confirmed_flag(proj, tid):
+                if kind == "chat.expert.event" \
+                        and str(payload.get("kind") or "") == "finding":
+                    return "skip:flag-confirmed"
+            if _ctf_challenge_ended(proj, tid):
+                return "skip:challenge-ended"
         if thread.get("status") == "running":
             # 真的在跑：它自己的 overflow 通道会在下一个步边界补达。
             # **必须立刻返回**，不能等——真跑的轮次可能持续几十分钟。
@@ -2989,10 +3023,10 @@ def create_app(
             return ""
         aid = str(row.get("agent_id") or "")
         if aid == CTF_CONTROLLER_ID:
-            return ("接下来按 CTF 池纪律走：分诊未决时保持 1 条线程、分诊决后"
-                    "保持 5 条（池子有空位可派同一方向的第二条线程竞速「抽卡」，"
-                    "先拿到 flag 算数）；拿到 flag → `ctf_submit_flag` 登记；"
-                    "方向证伪 → `close_intent(outcome=\"dead_end\")` 并 "
+            return ("接下来按 CTF 池纪律走：保持 5 条线程在跑（池子有空位可派同一"
+                    "方向的第二条线程竞速「抽卡」，先拿到 flag 算数）；拿到 flag → "
+                    "`ctf_submit_flag` 登记；"
+                    "方向证伪 → 让负责它的专家把卡点写进收尾摘要，再 "
                     "`ctf_dispatch` 提新方向（计划外方向可直接 call_expert，代码"
                     "会补登记，只拦已判死/已解出/被占用的）；某条线程有新进展 → "
                     "决定是否 `ctf_notify` 同步给相关线程；方向都做完、答案已登记"
@@ -3027,23 +3061,13 @@ def create_app(
     _POOL_PULSE_TARGET = 5
 
     def _ctf_pool_target(proj, tid: str) -> int:
-        """池目标：分诊未决 1 / 分诊决后 5（从方向账本判分诊是否已结论）。
+        """池目标 = 恒 `_POOL_PULSE_TARGET`（2026-11-01 Nan 要求）。
 
-        与 runtime `_ctf_pool_target` 同口径（`is_triage`+`triage_concluded`），
-        但这里不依赖 runtime 实例，直接读账本——账本坏了/没装配按 5（主控大概率
-        已越过首轮分诊）。
+        分诊已由主控自己做（识别类型 + 解压），不再派分诊子 agent——分诊期间
+        主控在跑、不占子线程名额，跑完直接派满 5 条解题子 agent，故不再区分
+        「分诊未决 1 / 决后 5」。
         """
-        try:
-            from core.ctf.ledger import CtfLedger
-            from core.ctf.session import is_triage, triage_concluded
-            led = CtfLedger(proj.bb, proj.id, tid)
-            if any(is_triage(str(g.get("subgoal") or ""))
-                   and triage_concluded(str(g.get("last_summary") or ""))
-                   for g in led.list_groups()):
-                return _POOL_PULSE_TARGET
-            return 1
-        except Exception:  # noqa: BLE001 —— 读不到按决后（5），别卡死提示
-            return _POOL_PULSE_TARGET
+        return _POOL_PULSE_TARGET
 
     def _pool_pulse_should_skip(proj, pid: str, tid: str, running: int) -> bool:
         """上次提示后缺口没变化且还没到提醒间隔 → 跳过（防每 5 分钟刷屏）。"""
@@ -3118,6 +3142,97 @@ def create_app(
             return bool(challenge_state(proj.bb, proj.id, cid).get("solved"))
         except Exception:  # noqa: BLE001 —— 读不到按未终态（宁提示不静默）
             return False
+
+    def _ctf_challenge_has_confirmed_flag(proj, tid: str) -> bool:
+        """该主控绑定题目是否已有人工确认的 flag（verdict=accepted）。
+
+        2026-11-01 Nan 要求：一旦有人工确认的 flag，就不再有「新发现触发唤醒」
+        的机制——子 agent 已陆续收尾，进入人工确认/写 WP 阶段，别让自动唤醒
+        打扰。判定比「题目已 solved」更早触发（多 flag 题确认一条即生效）。
+        """
+        try:
+            from core.chat import store as chat_store
+            cid = chat_store.resolve_challenge_asset_id(proj.bb, tid)
+            if not cid:
+                return False
+            row = proj.bb.conn.execute(
+                "SELECT 1 FROM challenge_flags WHERE challenge_id=? AND verdict='accepted'"
+                " LIMIT 1", (cid,)).fetchone()
+            return row is not None
+        except Exception:  # noqa: BLE001 —— 读不到按无确认 flag（保持唤醒）
+            return False
+
+    def _thread_summary_exhausted(bb, tid: str) -> bool:
+        """该线程最后一条 assistant 收尾摘要是否以「穷尽」收尾（2026-11-01）。
+
+        与 runtime `ChatTurn._subagent_exhausted` 同口径：只认收尾标记（穷尽 /
+        无路可走 / [未命中] 放弃），普通进展文本不算——穷尽 = 该 agent 认为
+        无路可走，需要黑板上新发现唤醒一轮重新评估。
+        """
+        try:
+            rows = bb.conn.execute(
+                "SELECT content FROM chat_messages WHERE thread_id=? AND role='assistant'"
+                " AND content!='' ORDER BY id DESC LIMIT 1", (tid,)).fetchall()
+        except Exception:  # noqa: BLE001 —— 读不到按未穷尽（不唤醒）
+            return False
+        if not rows:
+            return False
+        s = str(rows[0]["content"] or "")
+        return ("穷尽" in s or "无路可走" in s or "已无路" in s
+                or ("[未命中]" in s and "放弃" in s))
+
+    def _wake_exhausted_siblings(pid: str, ctl_tid: str, payload: dict) -> None:
+        """黑板上新增发现 → 唤醒该题目下已穷尽收尾的 idle 子线程一轮（2026-11-01）。
+
+        只作用于：CTF 轨 + 题目还没有人工确认的 flag（确认后进入人工阶段不打扰）、
+        也未 solved。唤醒 = 给子线程起一轮，注入新发现让它评估是否打开新路；
+        若仍判穷尽，收尾后等下一次新发现再评估。去重键 = 发现工具调用 id +
+        子线程（同一发现不会反复唤醒同一条线程）。
+        """
+        from core.chat import store as chat_store
+        from core.chat import background_wake as bg
+        try:
+            proj = _project(pid)
+        except HTTPException:
+            return
+        if proj.track != "ctf":
+            return
+        if _ctf_challenge_has_confirmed_flag(proj, ctl_tid):
+            return
+        if _ctf_challenge_ended(proj, ctl_tid):
+            return
+        try:
+            children = chat_store.list_children(proj.bb, pid, ctl_tid)
+        except Exception:  # noqa: BLE001 —— 读不到就当没有可唤醒对象
+            log.exception("已穷尽子线程清单读取失败 ctl=%s", ctl_tid)
+            return
+        base = str(payload.get("tool_use_id") or "") or "finding"
+        head = str(payload.get("head") or "")[:200]
+        for c in children:
+            sid = str(c.get("id") or "")
+            if not sid or str(c.get("status") or "") != "idle":
+                continue
+            if not _thread_summary_exhausted(proj.bb, sid):
+                continue
+            ckey = f"{base}:exh:{sid}"
+            if bg.already_woken(proj.bb, proj.id, ckey):
+                continue
+            try:
+                proj.bb.append_event(pid, bg.WAKE_EVENT,
+                                     {"thread_id": sid, "tool_use_id": ckey,
+                                      "expert": str(c.get("agent_id") or "")},
+                                     session_id=None, author="expert-bg-wake")
+            except Exception:  # noqa: BLE001 —— 记账失败不阻断尝试
+                log.exception("已穷尽唤醒记账失败 sid=%s", sid)
+            try:
+                _chat_launch_turn(
+                    pid, sid,
+                    f"〔黑板新发现〕题目黑板上出现了新发现（{head}）——检查它是否"
+                    "为你的解题打开新路：相关则继续，不相关则保持收尾，不必重复工作。")
+            except HTTPException:
+                continue  # 409（刚退场/在跑）跳过；下一次新发现再评估
+            except Exception:  # noqa: BLE001 —— 单条唤醒失败不影响其余
+                log.exception("已穷尽子线程唤醒失败 sid=%s", sid)
 
     def _pool_pulse_check(pid: str, proj) -> None:
         """检查一个项目里的所有 CTF 主控线程：running < 目标 → 软提示（含运行中的主控）。"""
@@ -4359,10 +4474,8 @@ def create_app(
                 # 环境缺失受控恢复（None=tools 根未配置 → 只回填结构化原因）
                 recovery=_environment_recovery(proj),
             )
-            # 会话 id 就绪后再装配反编译服务（命令经网关审计；IDA 优先、Ghidra 兜底）。
-            # mcp_provider：Agent 点查 decompile/xrefs 时按需拉起无窗口 idat+MCP
-            # （2026-09-20），空闲自动关、失败一律 None 降级 headless 缓存；
-            # 全量概览仍走 headless 导出（红线不破）。
+            # 会话 id 就绪后再装配反编译服务（命令经网关审计；Ghidra 批处理为
+            # Agent 主通道，见下方 route-C 说明）。全量概览仍走 headless 导出。
             agent.dispatcher.decompiler = build_headless_service(
                 proj.artifacts_dir / "decompiler-cache",
                 runner=gateway_runner(gateway, project_id=pid,
@@ -4373,10 +4486,11 @@ def create_app(
                 global_cache_dir=app.state.decompiler_cache_dir,
                 ida_db_dir=proj.artifacts_dir / "decompiler-db",
                 ghidra_tmp_dir=proj.artifacts_dir / "ghidra-tmp",
-                mcp_provider=lambda binary: app.state.ida_mcp_manager.ensure(
-                    pid, binary,
-                    db_dir=proj.artifacts_dir / "decompiler-db"),
             )
+            # route-C（2026-11-02 Nan 选择）：Agent 侧**不再**走 IDA-MCP 按需拉起
+            # （此前 mcp_provider=IdaMcpManager.ensure）。IDA 插件是单进程串行，
+            # CTF 多条线程一起点查会排队超时；改由 analyze_sample（Ghidra headless
+            # 批处理）一次导出落缓存，点查只读缓存。IDA-MCP 只保留工作台给人用。
             # F6 内置浏览器：渗透/红队/CTF 轨注入实例池（v0.70：CTF Web 题需真实
             # 浏览器渲染 reCAPTCHA/JS 挑战；轨外不注入 → browser_* no-tool
             # 降级；工具 schema 仍全量下发，同 decompiler 语义，不做动态工具面）
@@ -12537,10 +12651,29 @@ def create_app(
                                               workspace=_exec_workspace(proj)),
                         global_cache_dir=app.state.decompiler_cache_dir,
                         ida_db_dir=proj.artifacts_dir / "decompiler-db",
-                        ghidra_tmp_dir=proj.artifacts_dir / "ghidra-tmp",
-                        mcp_provider=lambda binary: app.state.ida_mcp_manager.ensure(
-                            pid, binary,
-                            db_dir=proj.artifacts_dir / "decompiler-db"))
+                        ghidra_tmp_dir=proj.artifacts_dir / "ghidra-tmp")
+                # route-C（2026-11-02 Nan 选择）：对话轨 Agent 不再按需拉起 IDA-MCP
+                # （IDA 插件单进程串行，CTF 多线程齐点会排队超时）；分析走
+                # analyze_sample（Ghidra headless 批处理）落缓存，点查只读缓存。
+
+                # 主控产物按题隔离（challenge-dirs 方案 A，2026-11-01 Nan 要求
+                # 「一个主控一个题目 → 题目单独文件夹」）：ctf-controller 绑定题目
+                # → artifacts 落 `challenges/<cid>/artifacts`（与子代理一致）；
+                # 未绑定/非 CTF → 项目根（历史行为）。exec_workspace 保持项目根
+                # （容器 /workspace 挂载基准不动，附件原件仍共享只读）。
+                _main_artifacts = proj.artifacts_dir
+                if (thread.get("agent_id") in CONTROLLER_IDS
+                        and proj.track == "ctf"):
+                    try:
+                        _cid = chat_store.resolve_challenge_asset_id(
+                            proj.bb, tid) or ""
+                        if _cid:
+                            _ca = (Path(_exec_workspace(proj))
+                                   / "challenges" / _cid / "artifacts")
+                            _ca.mkdir(parents=True, exist_ok=True)
+                            _main_artifacts = str(_ca)
+                    except Exception:  # noqa: BLE001 —— 建不了就回退项目根
+                        log.exception("ctf 主控产物目录创建失败 tid=%s", tid)
 
                 turn = ChatTurn(
                     bb=proj.bb, llm=exec_llm, project_id=pid, thread_id=tid,
@@ -12560,7 +12693,7 @@ def create_app(
                     hit_interrupt=hit_ev,
                     owner_tags=proj.bb.owner_tags(pid),
                     rule_profiles=cfg.get("rule_profiles"),
-                    artifacts_dir=proj.artifacts_dir,
+                    artifacts_dir=_main_artifacts,
                     exec_workspace=_exec_workspace(proj),
                     browser_pool=(app.state.browser_pool
                                   if proj.track in ("pentest", "redteam", "ctf")

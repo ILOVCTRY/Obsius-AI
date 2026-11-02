@@ -234,6 +234,22 @@ def update_thread(bb, thread_id: str, *, title: str | None = None,
     return get_thread(bb, thread_id)
 
 
+def claim_thread_running(bb, thread_id: str) -> bool:
+    """原子抢占线程（非 running → running），返回是否抢到（2026-11-02）。
+
+    为什么必须原子：`call_expert`/`ask_expert` 此前是「先读 status、再决定
+    续跑还是新开」的读后写。主控一轮并发派两条 `call_expert` 时，两条都会
+    读到同一条空闲（或刚建好还没置 running 的）线程，于是各自起一个
+    `ChatTurn` 往**同一条线程**写历史——用户实测「两个 call_expert 挤进一个
+    线程」。CAS 让第二条抢不到，调用方据此改走新开。
+    """
+    with bb._tx():
+        cur = bb.conn.execute(
+            "UPDATE chat_threads SET status='running', updated_at=?"
+            " WHERE id=? AND status<>'running'", (now(), thread_id))
+        return cur.rowcount > 0
+
+
 def delete_thread(bb, thread_id: str) -> bool:
     """删除线程（手动递归级联）：先 BFS 收齐全部后代线程（call_expert spawn
     链可多层），消息全清后再删线程行——chat_messages.thread_id 外键无 CASCADE

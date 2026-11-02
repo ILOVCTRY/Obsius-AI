@@ -1898,6 +1898,7 @@
 .wb-agent-option-desc { display: -webkit-box; margin-top: 2px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted-foreground); font-size: 10px; line-height: 1.45; }
 .wb-check { color: var(--primary); }
 .wb-aside-sub { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 6px; color: var(--muted-foreground); font-size: 9px; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+/* 当前主控（2026-11-01）：改在待办卡「会话线程」区显示（见 .wb-todo-session.is-parent） */
 .wb-thread-new { display: inline-flex; align-items: center; gap: 4px; border: 0; color: var(--primary); background: transparent; font-size: 10px; font-weight: 650; letter-spacing: 0; text-transform: none; transition: opacity .14s; }
 .wb-thread-new:hover { opacity: .8; }
 .wb-thread-list { min-height: 0; flex: 1; overflow-y: auto; padding: 0 8px 10px; }
@@ -1997,6 +1998,12 @@
 .wb-todo-session:hover { background: var(--theme-raw-9de7753430); border-color: var(--theme-raw-c3f45ad04a); }
 .wb-todo-session.is-active { border-color: var(--theme-raw-c3f45ad04a); background: var(--theme-raw-c789243b14); }
 .wb-todo-session:focus-visible { outline: 1px solid var(--primary); outline-offset: 1px; }
+/* 主控行（2026-11-01）：待办卡「会话线程」区顶部的当前主控。看子线程时它可点
+   （跳回主控线程）；本线程就是主控时置灰高亮（disabled 无跳转）。 */
+.wb-todo-session.is-parent { font-weight: 650; }
+.wb-todo-session.is-parent .wb-todo-session-agent { color: var(--status-approval); }
+.wb-todo-session.is-parent:disabled { cursor: default; opacity: 1; }
+.wb-todo-session.is-parent:disabled:hover { background: transparent; border-color: transparent; }
 .wb-todo-session-agent { flex: 0 0 auto; color: var(--primary); font-family: var(--font-mono); font-size: 9px; }
 .wb-todo-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); font-size: 11px; }
 .wb-todo-session-status { flex: 0 0 auto; font-family: var(--font-mono); font-size: 9px; font-weight: 700; }

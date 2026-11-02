@@ -154,22 +154,54 @@ export function AttachmentChip({ item, onRemove, onRetry }: {
   )
 }
 
-/** 一组附件胶囊。空列表渲染 null（调用方无需自己判空）。 */
-export function AttachmentChipRow({ items, onRemove, onRetry, trailing, className }: {
+/** 一组附件胶囊。空列表渲染 null（调用方无需自己判空）。
+ *
+ *  方案 A 精修（2026-11-01 Nan 选定）：头行「待发附件 N 个 · 上传中」+「全部
+ *  移除」+ 虚线托盘收拢胶囊——胶囊不再悬浮在输入框上方像贴纸。头行只在有
+ *  附件时出现；`onClearAll` 不给（直播间等无批量语义场景）则隐藏「全部移除」。 */
+export function AttachmentChipRow({ items, onRemove, onRetry, trailing, className, onClearAll, header = "待发附件" }: {
   items: AttachmentChipItem[]
   onRemove: (key: string) => void
   onRetry?: (key: string) => void
   /** 行尾补充说明（如直播间「与编排对话不支持附件」） */
   trailing?: React.ReactNode
   className?: string
+  /** 头行「全部移除」；不给 = 不显示（无批量语义的场景） */
+  onClearAll?: () => void
+  /** 头行标题（默认「待发附件」） */
+  header?: string
 }) {
   if (!items.length && !trailing) return null
+  const uploading = items.filter((it) => it.status === "uploading").length
+  const queued = items.filter((it) => it.status === "queued").length
   return (
-    <div className={cn("flex flex-wrap items-center gap-1.5", className)}>
-      {items.map((it) => (
-        <AttachmentChip key={it.key} item={it} onRemove={onRemove} onRetry={onRetry} />
-      ))}
-      {trailing}
+    <div className={cn("flex flex-col gap-1.5", className)}>
+      {items.length > 0 && (
+        <div className="flex items-center justify-between px-0.5">
+          <span className="text-[10px] font-semibold tracking-[0.02em] text-muted-foreground">
+            {header}
+            <span className="ml-1 font-normal text-muted-foreground/70">
+              {items.length} 个{uploading > 0 && ` · ${uploading} 上传中`}{queued > 0 && ` · ${queued} 排队`}
+            </span>
+          </span>
+          {onClearAll && (
+            <button type="button" onClick={onClearAll}
+              className="rounded px-1 py-0.5 text-[10px] text-muted-foreground/70 transition-colors hover:bg-foreground/5 hover:text-foreground">
+              全部移除
+            </button>
+          )}
+        </div>
+      )}
+      {items.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-dashed border-border/60 px-2 py-1.5">
+          {items.map((it) => (
+            <AttachmentChip key={it.key} item={it} onRemove={onRemove} onRetry={onRetry} />
+          ))}
+          {trailing}
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-1.5">{trailing}</div>
+      )}
     </div>
   )
 }

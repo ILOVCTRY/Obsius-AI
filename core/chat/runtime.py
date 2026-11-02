@@ -212,7 +212,15 @@ _RESUME_BUDGET_S = 1200.0
 # 「主控早走」，但子轮本身仍可能无限拖下去（占着一个并发槽 + 烧 token）。
 # 这里给一个宽松的兜底：40 分钟。正常解题专家通常远低于此；超时走既有
 # 预算耗尽路径收尾（结果照传，不会丢），只是不再继续往下做。
-_EXPERT_WALL_BUDGET_S = 2400.0
+# 子专家墙钟预算（秒）：持续作战改造后（2026-11-01 Nan 要求「别跑一段时间
+# 就结束」）从 40 分钟放宽到 4 小时——长工具（MCP/浏览器/大扫描）不该被
+# 一刀切；由「命中 flag / 判死 / 无进展」判据 + 预算双闸收尾。
+_EXPERT_WALL_BUDGET_S = 14400.0
+
+# 分诊超时强制交付（triage-deliver-timeout，2026-11-01 Nan 要求）：分诊线程
+# 跑满 120s 还没调 `deliver` → 系统代它交付一次（内容取它已落库的最新结论），
+# 主控不必干等分诊卡片——「分诊只花 30 秒」的承诺靠这道兜底保障。
+_TRIAGE_DELIVER_TIMEOUT_S = 120.0
 
 # CTF 线程池目标（ctf-pool-pulse，2026-10-31 Nan 要求：「之后主控就必须确保
 # 一直有 5 个线程在跑，可以是同一方向」）。分诊**未决**时池目标 = 1（首轮只派
@@ -234,6 +242,13 @@ _MAX_CHILD_THREADS = 8
 # 名额检查与建线程必须在同一把锁里：同批并发派 6 个时，各自读到 7 < 8 会全部
 # 通过，实际写出 13 条。这是本进程内唯一的抢名额点，锁粒度只包「数一次 + 建一行」。
 _SPAWN_SLOT_LOCK = threading.Lock()
+
+# 空闲线程抢占失败的哨兵（2026-11-02 事故修复）：`_idle_thread_reuse` 自动
+# 复用同专家的空闲线程时，若该线程已被**同一批的另一条** call_expert 抢占，
+# `_tool_ask_expert` 返回本哨兵而不是真的把消息塞进那条线程——调用方据此
+# 改走新开线程（用户实测 bug：主控一轮并发派两条 call_expert，两条方向都
+# 挤进同一条子线程）。哨兵绝不会回传给模型（`_idle_thread_reuse` 拦下）。
+_REUSE_BUSY = "\x00reuse-busy\x00"
 
 # 走 `_dispatch_inner` **早拦截分支**的工具：它们的 schema 由
 # `_orch_tool_specs` 单独挂（带动态枚举/说明），**不能**再经
@@ -348,12 +363,23 @@ _CTF_FLAG_EXEC_TOOLS = ("ctf_ammo",)
 #
 # `ctf_submit_flag` 给（人工可能直接口述「flag 是 flag{xxx}，登记一下」）；
 # `ctf_ammo` 不给（要 run_cmd 配合，主控没有）。
+# **2026-11-01 Nan 要求：CTF 轨取消意图机制**——主控工具面不再含意图四件套
+# （declare/close/reopen/delete_intent）。CTF 轨的收敛判据是 flag 台账与账本，
+# 意图链对解题没有任何增益（子专家同样不声明，见 _tool_specs 的 CTF 剔除）。
 _CTF_CONTROLLER_TOOLS = (
     "bb_query", "kb_search", "kb_open", "route_lookup",
     "bb_declare_challenge", "ctf_submit_flag", "ctf_conclude",
     "todo_write", "call_expert", ASK_EXPERT_TOOL, "ctf_notify",
     "ctf_dispatch", "ctf_review", "ctf_inspect",
-    *_INTENT_TOOLS,
+    # 主控自己做分诊（2026-11-01 Nan 要求）：识别题目类型 + 解压压缩包，
+    # 不再派分诊子 agent。深挖解题仍派子 agent（红线不变）。
+    "run_cmd", "read_file", "search_files", "unpack_attachment",
+    "strings_search", "view_image",
+    # 一次性样本分析（2026-11-02 route-C）：主控分诊阶段用 Ghidra headless 把
+    # 缓存铺好，子 agent 只读缓存——避免 5 条线程同时去抢单进程的 IDA-MCP。
+    "analyze_sample",
+    # 发现核对（2026-11-01 Nan 要求）：主控验证/合并子 agent 的发现。
+    "bb_merge_findings",
 )
 
 _CTF_DISPATCH_TOOL_SPEC = {
@@ -989,42 +1015,54 @@ _CTF_CONTROLLER_STYLE = (
     "方向到比赛结束，或一次快检没命中就放弃再挖十分钟就出的题）。这两个判断\n"
     "交给代码，因为代码会记账、会计时、不会因为上一轮的沉没成本而不肯放手。\n"
     "\n"
-    "### 你没有执行工具\n"
-    "没有 run_cmd / read_file / browser_* / decompile。一旦你亲自跑命令、读文件，\n"
-    "整套调度（方向互斥、轮次记账、自证核验）就全被绕过——**用户看到主控自己\n"
-    "解题就是这里出的错**。要执行 → call_expert 派给专家。\n"
+    "### 你有 run_cmd / read_file，但只用于验证\n"
+    "你有 `run_cmd` / `read_file`（2026-11-01 Nan 要求开放）：用来**简单验证**子"
+    "agent 的发现（读文件头/魔数、跑一条校验命令、核对证据链），**不要自己解题**\n"
+    "——深挖/爆破/逆向整条解题链都派给子 agent，你亲自解题会绕过整套调度（方向互斥、\n"
+    "轮次记账、自证核验）——**用户看到主控自己解题就是这里出的错**。要深挖 → "
+    "call_expert 派给专家。\n"
     "\n"
-    "### 每轮流程（三步，不许跳）\n"
-    "1. **提方向**：`ctf_dispatch(directions=[{subgoal, expert, need}])` 把你认为\n"
+    "### 每轮流程（四步，不许跳）\n"
+    "1. **先自己做分诊**（2026-11-01 Nan 要求，分诊不再派子 agent）：开跑先用\n"
+    "   `file`/魔数/题面关键句确认**这是什么题**（载体与格式）；压缩包用 "
+    "unpack_attachment\n"
+    "   解压、strings_search/view_image 辅助定类型。二进制/固件题先调一次\n"
+    "   `analyze_sample`（Ghidra headless，几十秒）把函数/字符串/伪码落共享缓存——\n"
+    "   子 agent 随后只读缓存，不会各自去抢单进程的 IDA。确认类型后**登记一条 finding**\n"
+    "   （category=intel，标题如「题目类型：pcap 流量」，证据写清魔数/解压路径），\n"
+    "   再 `ctf_dispatch` 派解题方向。\n"
+    "2. **提方向**：`ctf_dispatch(directions=[{subgoal, expert, need}])` 把你认为\n"
     "   该做的方向交给代码。每个方向只覆盖一个测试面（例：robots.txt 备份、\n"
-    "   登录表单 SQL 注入、附件隐写、二进制反编译），**不要**把多个面塞进一条。\n"
+    "   登录表单 SQL 注入、附件隐写、二进制反编译），**不要**把多个面塞进一条；\n"
+    "   方向里带上你分诊出的**类型与解压路径**，子 agent 直接接手。\n"
     "   代码会回你「准派 N 个 / 拦下 M 个 + 理由」。\n"
-    "   **第 1 轮必须是分诊**（代码会硬拦）：派一条廉价方向搞清楚这是什么题\n"
-    "   （file / 魔数 / linktype / 题面关键句），拿到结论再派深挖。盲派深挖会\n"
-    "   各自重写一遍解析器——实测同题 3 份重复脚本，方向还完全重叠。\n"
-    "   **分诊回执是「阶段交付」**（2026-10-31）：分诊专家出完卡片就 deliver，\n"
-    "   你立刻拿到这份卡片（回执带 `[阶段交付 · 第 N 次]` 标记，并注明它仍在\n"
-    "   后台继续跑）。**看到这个标记就按卡片里的「建议派发」立刻 ctf_dispatch\n"
-    "   并并发派专家**——不要等它收尾（实测等过一次，白等近一小时）；它后面\n"
-    "   的完整结果会自动补达，不要因为「它还在跑」而重复派同一方向。\n"
-    "2. **照计划派**：拿返回里 `task` 文本**原样**填进 call_expert（里面有代码拼的\n"
+    "3. **照计划派**：拿返回里 `task` 文本**原样**填进 call_expert（里面有代码拼的\n"
     "   上下文与自证段，改写会丢掉这些）。准派几个就同轮并发派几个。\n"
     "   **这条方向已经有 idle 线程在时不要新开**——填 thread_id 复用（见下节）。\n"
-    "3. **看复核**：`ctf_review()` 看每个方向的轮次、已得 flag、耗时、以及代码的\n"
+    "4. **看复核**：`ctf_review()` 看每个方向的轮次、已得 flag、耗时、以及代码的\n"
     "   下一步判定（revive 续投 / requeue 让位 / drop 放弃）。据此提下一批方向。\n"
     "\n"
-    "### 线程池纪律（分诊 1 条 → 决后 5 条，可同方向竞速「抽卡」）\n"
-    "**分诊没得出结论前，池目标 = 1 条线程**（代码硬拦盲派，只放行分诊）。\n"
-    "**分诊决后，你要确保一直有 5 条线程在跑**（`ctf_review`/`ctf_dispatch` 末尾\n"
+    "### 线程池纪律（恒 5 条，可同方向竞速「抽卡」）\n"
+    "**你要确保一直有 5 条线程在跑**（`ctf_review`/`ctf_dispatch` 末尾\n"
     "会给你「线程池现状：运行中 X / 目标 Y」的脉冲）：\n"
     "- **池子有空位（running < 目标）就补派**——新方向，或**同一方向的第二条线程**。\n"
     "  多线程跑一个方向是「抽卡」：谁先拿到 flag 算数，方向互斥自动放宽。\n"
     "- **方向不锁死一个线程**：同一个方向可以让 2~3 条线程各自换手法竞速，\n"
     "  不要因为「这个方向有人做了」就不派——那是旧的单线约束，现在允许多线程。\n"
     "- **已判死（drop）的方向仍然不能派**——竞速只放开并发，不放开已判死的面。\n"
-    "**某条线程有新进展（deliver / 登记发现）时会自动唤醒你**（〔系统补达〕消息）：\n"
+    "**某条线程有进展（登记发现 / 提交 flag）时会自动唤醒你**（〔系统补达〕消息）：\n"
     "读完决定要不要 `ctf_notify(thread_ids=[...], message=...)` 把关键信息同步给\n"
     "正在跑同一方向/相关方向的线程——它们是竞速的队友，需要最新情报。\n"
+    "**发现的登记归子代理自己**（2026-11-01 Nan 要求）：子代理的重要发现会由\n"
+    "它们**自行** `bb_add_finding` 登记到题目黑板；你**不要**把子代理的发现再\n"
+    "重复登记/转述一遍（黑板是共享的，重复登记只污染）。想看题目最新发现，\n"
+    "直接 `bb_query` 查；你不再需要靠「同步抄结果」维持情报——黑板就是情报。\n"
+    "**你的核心职责 = 发现核对**（2026-11-01 Nan 要求）：子代理每次登记发现都会"
+    "叫醒你一轮，用 run_cmd/read_file 做**简单验证**：\n"
+    "- 发现与证据链矛盾 / 缺关键证据 → `ctf_notify` 通知登记它的子代理补充；\n"
+    "- 发现与已有发现重复 → 用 `bb_merge_findings` 合并（保留所有提交者的会话 id）；\n"
+    "- 除发现核对、用户明确要求调整某线程、或要求通知全部/某线程新提示外，"
+    "**不要中途干涉已跑子代理的解题方向**。\n"
     "\n"
     "### 先复用，后新派（专家是你的手脚，不是一次性进程）\n"
     "每次想 call_expert 之前先问一句：**这件事是不是已经在某条线程里做过了？**\n"
@@ -1086,10 +1124,11 @@ _CTF_CONTROLLER_STYLE = (
     "后台专家跑完、而你这一轮已经结束时，会以「〔系统补达〕」开头的消息把你叫醒，\n"
     "结果已在历史里（同一条 call_expert 的 tool 结果）。读到后照常判定即可，\n"
     "**不要重派那个方向**——它已经跑完了。\n"
-    "**子线程还在跑时也会叫你**（ctf-progress-wake，2026-10-31）：只要它 deliver\n"
-    "阶段性成果、或为本题登记了发现，就会发〔系统补达〕把你叫醒（主控在跑时跳过，\n"
-    "它的等待循环自己会读到）。那是**中间进展**不是收尾——读完按线程池纪律处置：\n"
-    "决定要不要 `ctf_notify` 同步给其它线程、补派、或等它继续。")
+    "**子线程还在跑时也会叫你**（ctf-progress-wake，2026-10-31）：只要它为本题"
+    "登记了发现（bb_add_finding），就会发〔系统补达〕把你叫醒（主控在跑时跳过，\n"
+    "它的等待循环自己会读到）。那是**中间进展**不是收尾——读完按**发现核对**职责处置：\n"
+    "验证发现是否正确（run_cmd/read_file 简单核对）、通知提交者补充、合并重复发现，\n"
+    "或按线程池纪律决定要不要补派。")
 
 
 class ChatStopped(Exception):
@@ -1773,6 +1812,19 @@ def expert_tool_names(packs_root: str | Path, agent_id: str,
     return None
 
 
+def _subagent_summary_exhausted(summary: str) -> bool:
+    """子代理收尾摘要是否以「穷尽」收尾（2026-11-01 新任务模型）。
+
+    模块级纯函数：`_subagent_mission_done` 与 app 层已穷尽唤醒
+    （`_thread_summary_exhausted`）共用同一套标记，避免两处口径漂移。
+    只认收尾标记（穷尽 / 无路可走 / [未命中] 放弃），普通进展文本不算——
+    穷尽 = 该 agent 认为无路可走，需要黑板上新发现唤醒一轮重新评估。
+    """
+    s = summary or ""
+    return ("穷尽" in s or "无路可走" in s or "已无路" in s
+            or ("[未命中]" in s and "放弃" in s))
+
+
 class ChatTurn:
     """一轮对话的执行器（一个线程实例只跑一轮；消息历史自 store 装载）。"""
 
@@ -2123,6 +2175,87 @@ class ChatTurn:
         except Exception:  # noqa: BLE001 —— 记账失败不该拖垮交付
             log.exception("交付记账失败 sub=%s", sub_id)
 
+    # ---------- 分诊超时强制交付（triage-deliver-timeout，2026-11-01 Nan 要求） ----------
+
+    def _subagent_has_delivered(self, sub_id: str) -> bool:
+        """子线程是否已经调过 `deliver`（分诊强制交付的跳过判据）。
+
+        判据以 DB 消息为准（比内存 `_phase_deliveries` 权威：跨实例/重启依然
+        成立）。assistant 行的 tool_calls 里出现过 name=deliver 即算已交付——
+        子代理自己交过，就不需要系统代交。读库失败按「已交付」处理（宁少代交，
+        也不要重复塞一条假交付）。
+        """
+        try:
+            msgs = chat_store.list_messages(self.bb, sub_id)
+        except Exception:  # noqa: BLE001 —— 读不到按「已交付」处理
+            log.exception("分诊强制交付读子线程消息失败 sub=%s", sub_id)
+            return True
+        for m in msgs:
+            if m.get("role") != "assistant":
+                continue
+            for tc in (m.get("tool_calls") or []):
+                if str(tc.get("name") or "") == "deliver":
+                    return True
+        return False
+
+    def _latest_subagent_conclusion(self, sub_id: str) -> str:
+        """取子线程已落库的最新 assistant 纯文本结论（分诊强制交付的内容源）。
+
+        倒序遍历取**最后一条**带正文的 assistant 消息（跳过纯工具调用行），
+        剥掉伪工具调用块，超长截断到交付上限。一条都没有 → 空串（调用方回退
+        占位文案）。
+        """
+        try:
+            msgs = chat_store.list_messages(self.bb, sub_id)
+        except Exception:  # noqa: BLE001 —— 读不到按「没有结论」处理
+            log.exception("分诊强制交付读结论失败 sub=%s", sub_id)
+            return ""
+        for m in reversed(msgs):
+            if m.get("role") != "assistant":
+                continue
+            body = str(m.get("content") or "").strip()
+            if not body:
+                continue
+            body = strip_pseudo_tool_calls(body).strip()
+            if body:
+                return body[:8000]
+        return ""
+
+    def _force_triage_deliver(self, tool_call_id: str, sub_id: str,
+                              task: str) -> None:
+        """分诊超时兜底（triage-deliver-timeout，2026-11-01 Nan 要求）。
+
+        分诊线程跑满 `_TRIAGE_DELIVER_TIMEOUT_S` 还没收尾（CTF 轨已无 `deliver`
+        工具，2026-11-01 起判据是「没产出生效结论」）→ 系统代它登记一次结论：
+        内容取它已落库的最新结论（没有就落一句占位），走 `_note_phase_delivery`
+        通道（主控等待循环提前返回 + 账本登记 + 进展唤醒）。幂等：已登记过
+        就跳过，绝不重复。
+
+        **为什么必须是「兜底」而不是「踢一脚」**：分诊卡在长工具（MCP/浏览器/
+        大扫描）时，系统代登记的结论让主控先往下派，但子轮本身**不受影响继续跑**
+        ——与子代理自己登记发现的语义一致，结果照旧补达。
+        """
+        try:
+            with self._probe_lock:
+                if (tool_call_id in self._phase_returned
+                        or tool_call_id in self._phase_deliveries):
+                    return
+            if self._subagent_has_delivered(sub_id):
+                return
+            content = self._latest_subagent_conclusion(sub_id)
+            if not content:
+                content = ("分诊已运行两分钟，尚未产出结论卡片——系统代它先交付"
+                           "一次占位结论，让主控可以继续推进；分诊线程仍在后台跑，"
+                           "有新结论会自动补达。")
+            self._note_phase_delivery(
+                tool_call_id, content,
+                "继续分诊并等待后续结论（已有进展会自动补达）", 1, sub_id)
+            log.info("分诊超时强制交付 thread=%s sub=%s tool_call=%s",
+                     self.thread_id, sub_id, tool_call_id)
+        except Exception:  # noqa: BLE001 —— 强制交付失败绝不影响子轮运行
+            log.exception("分诊超时强制交付失败 thread=%s sub=%s",
+                          self.thread_id, sub_id)
+
     def _take_phase_delivery(self, live_ids: set[str]) -> tuple[str, dict] | None:
         """等待循环用：有没有「仍在等待中且已交付」的专家。返回 (id, 交付内容)。
 
@@ -2305,7 +2438,7 @@ class ChatTurn:
         except Exception:  # noqa: BLE001 —— 维度清单失败视同无面可查
             log.exception("chat 子专家维度清单加载失败 thread=%s", self.thread_id)
             dims = []
-        if self.probe_mode:
+        if self.probe_mode or self.track == "ctf":
             lines.append("### 测试维度面清单（仅供参考；本线程不声明意图）")
         else:
             lines.append("### 测试维度面清单（declare_intent 的 dimension 取值）")
@@ -2329,21 +2462,15 @@ class ChatTurn:
                 "黑板、不声明意图、不多方向。结论摘要以 [命中]/[未命中] 开头，"
                 "后跟一句证据（命中=该方向有值得主控跟进的信号）。")
         elif self.track == "ctf":
-            # CTF 轨的 plan→execute→plan 是**解题**节奏，不是「逐面覆盖」节奏
-            # （ctf-intent-discipline，2026-10-20）：按面推回在 CTF 轨会变成机械
-            # 凑数——`packs/kb/ctf/dimensions.yaml` 的注释已明写这一点（「把它切成
-            # 10 个面会变成机械凑数：模型被迫为不适用本题的面写 dead_end，纯烧
-            # 轮次」），但这里的通用文案仍在要求「已声明资产还有适用维度未覆盖时
-            # 先补 plan」。两处口径必须一致，否则维度清单的克制被提示词推翻。
+            # CTF 轨免意图（2026-11-01 Nan 要求）：整轨不声明意图——收敛判据是
+            # flag 台账与账本，不是「每面一条收尾意图」；意图四件套在工具面已
+            # 剔除（_tool_specs），这里若再教 declare_intent 就是教模型调不存在的
+            # 工具（本仓典型事故：提示词与工具面不同口径）。
             lines.append(
-                "### plan→execute→plan 纪律（CTF 解题节奏）\n"
-                "先 plan：用 declare_intent(target_asset_id=…, statement=…, "
-                "dimension=…) 把**当前解题假设**落成一句可证伪的话；再 execute；"
-                "每条意图用 close_intent 收尾（finding / dead_end，见题目上下文里的"
-                "「CTF 意图纪律」）。\n"
-                "**不要按测试面凑覆盖**：CTF 的收敛判据是 flag 台账，不是「每个面都"
-                "有收尾意图」。某个面（如 binary 的 analyze）对本题没有意义就跳过，"
-                "不要为了「补齐维度」去声明一条空意图再给它写 dead_end。")
+                "### CTF 解题纪律（免意图）\n"
+                "本轨**不声明意图**：按任务直接执行（读文件/跑命令/分析/爆破），"
+                "结论写进发现（bb_add_finding）；负结论写进收尾"
+                "摘要即可。")
         else:
             lines.append(
                 "### plan→execute→plan 纪律\n"
@@ -2575,9 +2702,10 @@ class ChatTurn:
 
         用户的实际用法是把「题目描述 + 附件」一起丢进输入框，所以**资产为空是
         常态**——这道题的资产节点通常还不存在。注入告诉 Agent：看到新题就调
-        `bb_declare_challenge` 立起来；立起来之后本线程的 `declare_intent` /
-        `bb_add_finding` 不必再传 `target_asset_id`（runtime 侧同样有兜底，
-        双保险——Agent 忘了声明，第一次落发现时也会按线程标题补建）。
+        `bb_declare_challenge` 立起来；立起来之后本线程的 `bb_add_finding` 不必
+        再传 `target_asset_id`（runtime 侧同样有兜底，双保险——Agent 忘了声明，
+        第一次落发现时也会按线程标题补建）。CTF 轨不声明意图（2026-11-01），
+        发现归属直接按题目绑定。
         """
         if self.track != "ctf":
             return ""
@@ -2599,11 +2727,11 @@ class ChatTurn:
                 lines.append(f"  描述：{desc}")
             if self._has_exec_tools():
                 lines.append(
-                    "- 后续本线程的 declare_intent / bb_add_finding **不必再填**"
-                    " target_asset_id，会自动归到这道题下；附件也无需单独登记。")
+                    "- 后续本线程的 bb_add_finding **不必再填** target_asset_id，"
+                    "会自动归到这道题下；附件也无需单独登记。")
             else:
                 lines.append(
-                    "- 后续本线程的 declare_intent **不必再填** target_asset_id，"
+                    "- 后续本线程的 bb_add_finding 不必再填 target_asset_id，"
                     "会自动归到这道题下；你派出的专家登记发现时同样不必再填。")
             # 资产登记边界（challenge-asset 兜底，2026-10-21 实测事故）：子专家把
             # zip 解压后把「zip 内文件」当题目附件登记（bb_add_asset value=<sha256>，
@@ -2633,21 +2761,21 @@ class ChatTurn:
             # 所以把异常变成**每轮注入的主动推送**：注入在 system 里（不污染
             # 消息历史），每轮重投影，状态一出现就被看到。
             lines.extend(self._ledger_context(cid))
-            # 交付纪律（deliver，2026-10-21 Nan 要求）：**只对子 agent 注入**——
-            # 主控没有 deliver 工具（它的交付对象是人类，直接回话即可），给它写
-            # 这段等于教它调一个不存在的工具（本仓典型事故：提示词与工具面不同口径）。
+            # 进展纪律（2026-11-01 Nan 要求重构：CTF 轨已移除 deliver）：**只对子
+            # agent 注入**。进展汇报改走 bb_add_finding——登记到题目黑板主控就能
+            # 看到（每登记一次唤醒主控一轮核对/合并），不必攒到最后、也不必等待
+            # 主控回复。**一直跑到拿 flag 或穷尽**，不是「交一点就停」。
             #
             # 为什么要写进 system 而不只靠工具描述：模型对「任务完成」有很强的
             # 收尾惯性——一交东西就停。工具描述只在它翻到那个工具时才起作用，
             # 而「现在要不要收尾」的判断发生在它准备写最后那段话的时候。
             if not self.is_orchestrator:
                 lines.append(
-                    "- **交付 ≠ 收尾**（`deliver`）：手上有能站住的东西（拿到 flag、"
-                    "定位到密码/密钥位置、排除了几条死路）但还想继续挖时，**先 deliver "
-                    "交出去**——主控那边 call_expert 仍显示运行中，你可以接着做，"
-                    "不必攒到最后。**也别因为交过就停**：只要还能拿到 flag，或手里有与"
-                    "flag 强相关的线索（能定位到关键凭据、有可回环的变换链），就继续；"
-                    "确实已无更大成果，再用一段文本收尾。")
+                    "- **有进展就登记发现，别攒着**：拿到 flag、定位到关键位置/口令、"
+                    "排除死路这些重要进展**一律 bb_add_finding 登记到题目黑板**——"
+                    "主控会看到并核对/合并，不必等它回复、也不必先停手。**登记后继续挖**："
+                    "只要还能拿到 flag，或手里有与 flag 强相关的线索就继续；"
+                    "确认所有方向穷尽（无路可走）才收尾。")
         else:
             lines.append(
                 "- 本线程**尚未登记题目**。题目描述与附件都由用户在输入框给出，"
@@ -2657,11 +2785,11 @@ class ChatTurn:
                 "不会建出重复行。")
             if self._has_exec_tools():
                 lines.append(
-                    "- 立题之后本线程的 declare_intent / bb_add_finding 不必再填"
-                    " target_asset_id，会自动归到这道题下。")
+                    "- 立题之后本线程的 bb_add_finding 不必再填 target_asset_id，"
+                    "会自动归到这道题下。")
             else:
                 lines.append(
-                    "- 立题之后本线程的 declare_intent 不必再填 target_asset_id，"
+                    "- 立题之后本线程的 bb_add_finding 不必再填 target_asset_id，"
                     "会自动归到这道题下（你派出的专家登记发现时同样不必再填）。")
         # 跨题隔离（challenge-isolation，2026-10-19）：把「你看到的黑板已经按题
         # 裁过了」说清楚——否则模型会以为「findings 只有这么几条」是黑板真的空，
@@ -2759,38 +2887,19 @@ class ChatTurn:
                 "年份、管理员名字）交给 `ctf_ammo(hint_text=…, obs_text=…)` 生成候选表"
                 "（`pairs=true` 给 `user:pass`），写入 scratch 后再用 run_cmd 消费。"
                 "它只产候选，不爆破、不发请求。")
-        # CTF 意图纪律（ctf-intent-discipline，2026-10-20）：**替换**渗透轨那套
-        # 「逐资产独立立意 / 判净须 dead_end 背书」。
-        #
-        # 要解决的问题（用户实测）：通用意图纪律（`agent/loop.py` 的
-        # STRICT_PROMPT_TAIL 第 10 条）是**渗透语义**——它要求「一个子目标要判净，
-        # 须它名下意图全部收尾且至少一条 dead_end」，因为渗透的收敛靠
-        # `tested_clean`、而 `tested_clean` 靠 dead_end 背书。CTF 轨的收敛靠
-        # **flag 台账**，根本没有 dead_end 背书的消费方。模型被那段文案指挥着
-        # 去为「本题不适用的面」补 dead_end，纯烧轮次——用户原话「导致在结束时
-        # 需要死意图背书这方面浪费时间」。
-        #
-        # 这段只给执行侧（ARTEX 主控/CTF 解题主控已提前 return，拿不到这里）：
-        # 主控不声明意图，讲了只会诱导越权。
+        # CTF 轨免意图（ctf-no-intent，2026-11-01 Nan 要求）：整轨取消意图机制——
+        # 子专家/主控都不再声明/收尾意图（意图四件套已从工具面剔除，这里若再教
+        # close_intent 就是教模型调不存在的工具，本仓典型事故：提示词与工具面
+        # 不同口径）。CTF 的收敛靠 **flag 台账**，发现靠 `bb_add_finding` 归属题目，
+        # 负结论写进收尾摘要——意图链对解题没有任何增益。
         lines.append(
-            "## CTF 意图纪律（与渗透轨不同，按本轨口径执行）\n"
-            "- **一题一意图就够了**：意图 = 你的解题假设（「验证输入是否触发栈溢出」"
-            "「验证 pcap 里是否有明文凭据」）。解题过程中换方向就再声明一条，"
-            "**不要**为「本题不适用的测试面」凑意图。\n"
-            "- **收尾三选一，按实际结果**：① 解出了 → "
-            "`close_intent(outcome=\"finding\", finding_ids=[flag 留痕那条 finding])`"
-            "（ctf_submit_flag 的候选线索回执里给了 finding id；正式 flag 也会落一条"
-            " flag-capture 留痕）——CTF 轨**不校验** vuln/intel 类别，题目级并入可能让"
-            "该 id 实际是 category=vuln 的条目，照样传即可，别改 outcome=\"vuln\""
-            "（flag 不是漏洞）；② 这条路不通但题还能解 → "
-            "`close_intent(outcome=\"dead_end\", dead_reason=…)`，只写清卡点即可，"
-            "**不必**去凑 `event:`/`http:` 证据引用；③ 整道题放弃 → "
-            "`ctf_abandon(reason=…)`。\n"
+            "## CTF 解题纪律（免意图，2026-11-01）\n"
+            "- **不声明意图**：解题假设不用单独声明落纸——直接执行并登记"
+            "发现（bb_add_finding），负结论写进收尾摘要。\n"
             "- **CTF 轨没有「资产测干净（tested_clean）」**：本题终态由 flag 台账判定，"
             "不要用 `bb_asset_status` 标题目或附件为 tested_clean——它不会让任何东西"
             "收敛，只会撞门禁。\n"
-            "- **不需要 dead_end 背书**：那是渗透轨给 `tested_clean` 做背书的机制，"
-            "CTF 轨没有消费者。解出题就直接收尾，别为了「留个死路记录」再补一条。")
+            "- **整道题放弃** → `ctf_abandon(reason=…)`。")
         return "\n".join(lines)
 
     def _pacing_context(self) -> str:
@@ -3004,19 +3113,7 @@ class ChatTurn:
                          allow_race=self._ctf_pool_allow_race())
         head = (f"[代码调度] 准派 {len(plan.granted)} 个，拦下 "
                 f"{len(plan.rejected)} 个。\n")
-        # 分诊软提示（2026-11-01 Nan 裁决：分诊**不是硬性前提**，第一步不必
-        # 分诊）。此前首轮分诊闸会整批拦下深挖方向（ctf-triage-first），实测
-        # 主控已清楚题目形态（README/task.py 在手）时纯添乱。现在方向照常准派，
-        # 只在「分诊未决 且 本轮没提分诊方向」时附一句提醒（盲派才建议先分诊，
-        # 避免多个专家各写一份解析器）；方向明确可直接忽略。
-        note = ""
-        if not sess.triage_concluded() and not any(
-                is_triage(str(d.get("subgoal") or "")) for d in clean):
-            note = ("\n[提示] 分诊还没得出结论（可选）：若题目载体/格式尚未确认，"
-                    "可先派一条分诊方向（file/魔数/题面关键句，约 30 秒）避免"
-                    "多个专家各写一份解析器。**方向明确时忽略本提示直接派即可**"
-                    "——分诊不是硬性前提。\n")
-        return (head + plan.render() + note + self._reusable_threads_block()
+        return (head + plan.render() + self._reusable_threads_block()
                 + self._ctf_pool_pulse())
 
     def _review_face(self, allowed: list[str] | None = None,
@@ -3213,19 +3310,13 @@ class ChatTurn:
     # ---------- CTF 线程池（ctf-pool-pulse，2026-10-31 Nan 要求） ----------
 
     def _ctf_pool_target(self) -> int:
-        """池目标 = 分诊未决 1 条 / 分诊决后 5 条（`_CTF_POOL_TARGET`）。
+        """池目标 = 恒 `_CTF_POOL_TARGET`（2026-11-01 Nan 要求）。
 
-        分诊未决时保持 1：首轮只派一条廉价分诊，避免盲派深挖各自重写解析器。
-        分诊决后 5：主控必须确保一直有 5 个线程在跑，可同方向竞速「抽卡」。
+        分诊已由主控自己做（识别类型 + 解压，不再派分诊子 agent）——分诊期间
+        主控在跑、不占子线程名额，跑完直接派满 5 条解题子 agent，故不再区分
+        「分诊未决 1 / 决后 5」。
         """
-        try:
-            sess = self._ctf_session_for()
-            if sess is None:
-                return _CTF_POOL_TARGET
-            return 1 if not sess.triage_concluded() else _CTF_POOL_TARGET
-        except Exception:  # noqa: BLE001 —— 目标拿不到就按 5（别把池子卡死在 1）
-            log.exception("ctf 池目标读取失败 thread=%s", self.thread_id)
-            return _CTF_POOL_TARGET
+        return _CTF_POOL_TARGET
 
     def _ctf_pool_running(self) -> int:
         """正在跑的子线程数（池纪律的「已用名额」）。"""
@@ -3923,7 +4014,7 @@ class ChatTurn:
         # Web 面的 Intent 会被反复推回要求补测其余维度，与任务边界冲突。
         if self.artex_intent_id:
             return None
-        if self.probe_mode or self.intent_free:
+        if self.probe_mode or self.intent_free or self.track == "ctf":
             return None
         if not self._is_spawned_subagent:
             return None
@@ -4054,6 +4145,12 @@ class ChatTurn:
                                    if s["name"] not in _EXPERT_EXCLUDED])
                 allowed = names
             allowed = [t for t in allowed if t not in _EARLY_ROUTE_TOOLS]
+            # CTF 轨免意图（2026-11-01 Nan 要求）：执行白名单与 _tool_specs 双边
+            # 同步剔除意图四件套。真正的拦截靠 `_dispatch_inner` 的 CTF 意图闸
+            # （意图工具带 _PLAN_TOOLS 恒放行 flag，白名单裁不掉，闸口必须先行）。
+            if self.track == "ctf":
+                allowed = [t for t in allowed
+                           if t not in _INTENT_TOOLS and t != "deliver"]
             # 探针子任务（激进主控子代理，probe_mode）：执行层与 _tool_specs
             # 同口径剔除 bb_query 与意图三件套——双边同步防止「schema 有、
             # 执行拒」或「执行放行、schema 无」的撕裂。
@@ -4089,7 +4186,10 @@ class ChatTurn:
             # 交付工具（deliver，2026-10-21）：与 `_tool_specs` **双边同步**——
             # schema 有、执行层不在白名单 = 「看得见、一调就被越界拒」，
             # 正是本仓最典型的撕裂形态。只给子 agent（理由同 _tool_specs）。
-            if not self.is_orchestrator and "deliver" not in allowed:
+            # **CTF 轨移除**（2026-11-01 Nan 要求「不再有 deliver」）：CTF 子 agent
+            # 的进展汇报改走 bb_add_finding（主控核对/合并），不再有交付工具。
+            if not self.is_orchestrator and "deliver" not in allowed \
+                    and self.track != "ctf":
                 allowed = [*allowed, "deliver"]
             # Worker 间过程级信息交换（v46）：ARTEX Worker 放行 trace 查询三件套。
             if self.artex_intent_id and not self.is_orchestrator:
@@ -4132,6 +4232,25 @@ class ChatTurn:
             log.exception("chat 工具面白名单装配失败 thread=%s", self.thread_id)
             return None
         try:
+            # 题目解压落点（challenge-dirs 方案 A，2026-11-01 Nan 要求）：线程
+            # 绑定 CTF 题目时，unpack_attachment 落到 `challenges/<cid>/scratch`，
+            # 与子代理产物（`challenges/<cid>/artifacts`）同根——一主控一题时
+            # 所有工作产物都收在题目文件夹下，不散在项目根 scratch。
+            _chal_scratch = None
+            if self.track == "ctf":
+                try:
+                    _cid = chat_store.resolve_challenge_asset_id(
+                        self.bb, self.thread_id) or ""
+                    if _cid:
+                        _root = self.exec_workspace or (
+                            Path(self.artifacts_dir).parent
+                            if self.artifacts_dir else None)
+                        if _root:
+                            _chal_scratch = Path(_root) / "challenges" / _cid / "scratch"
+                            _chal_scratch.mkdir(parents=True, exist_ok=True)
+                except Exception:  # noqa: BLE001 —— 题目目录建不了就回退项目根
+                    log.exception("ctf 题目解压目录创建失败 thread=%s",
+                                  self.thread_id)
             dispatcher = ToolDispatcher(
                 self.bb, ExecutionGateway(bb=self.bb, containers=self.containers),
                 project_id=self.project_id,
@@ -4143,6 +4262,7 @@ class ChatTurn:
                 abort_event=self.abort_event,
                 artifacts_dir=self.artifacts_dir,
                 exec_workspace=self.exec_workspace,
+                scratch_dir=_chal_scratch,
                 role_skills=([] if (self.is_aggressive or self.probe_mode or self.is_worker)
                              else expert.get("skills")),
                 assigned_asset_ids=self.assigned_asset_ids,
@@ -4209,6 +4329,15 @@ class ChatTurn:
         if self.probe_mode or self.is_aggressive or self.is_worker or self.intent_free:
             specs = [s for s in specs
                      if s.get("name") not in _PROBE_EXCLUDED_TOOLS]
+        # CTF 轨免意图（2026-11-01 Nan 要求）：整轨取消意图机制——控制器/子专家
+        # 都不下发意图四件套（declare/close/reopen/delete_intent）。与 probe 剔除
+        # 不同：CTF 仍保留 bb_query / skill_open（解题必需，不是意图）。执行层同步
+        # `_dispatch_inner` 的 CTF 意图闸（意图工具带 _PLAN_TOOLS 恒放行 flag，
+        # 白名单裁不掉，闸口必须先行）。
+        if self.track == "ctf":
+            specs = [s for s in specs
+                     if s.get("name") not in _INTENT_TOOLS
+                     and s.get("name") != "deliver"]
         if self.mcp_bridge is not None:
             mcp_specs = self.mcp_bridge.tool_specs()
             if self.is_orchestrator:
@@ -4289,7 +4418,9 @@ class ChatTurn:
         #
         # 主控不追加：主控的交付对象是人类，直接回一段话即可；而且它的工具面本来
         # 就紧（ARTEX 主控 slim 面有 8000 字符上限），多一个只会挤掉真工具。
-        if not self.is_orchestrator and not any(
+        # **CTF 轨移除**（2026-11-01 Nan 要求「不再有 deliver」）：CTF 子 agent
+        # 不拿 deliver——进展汇报改走 bb_add_finding，主控靠黑板核对/合并。
+        if not self.is_orchestrator and self.track != "ctf" and not any(
                 s.get("name") == "deliver" for s in specs):
             specs = [*specs, *_specs_by_names({"deliver"})]
         # bb_query 的 what 面按轨裁剪（track-query-split，2026-10-13）：
@@ -4830,8 +4961,10 @@ class ChatTurn:
         """
         if self.is_aggressive:
             return ["worker"]
+        # 2026-11-01 Nan 要求：分诊由主控自己做（识别类型/解压），分诊专家不再
+        # 可派。文件保留（triage.yaml 不删），仅从可委派面剔除。
         return [n for n in self.expert_names
-                if n not in CONTROLLER_IDS and n != "_generalist"]
+                if n not in CONTROLLER_IDS and n != "_generalist" and n != "triage"]
 
     # ---------- 系统提示 ----------
 
@@ -6376,19 +6509,12 @@ class ChatTurn:
             open_ids = self._open_intents_of_self()
             if open_ids and not self.is_orchestrator:
                 if self.track == "ctf":
-                    # CTF 轨的收尾出口与渗透不同（ctf-intent-discipline，
-                    # 2026-10-20）：不要求 dead_end 背书，也不引导去标
-                    # tested_clean（那会撞门禁）。按实际结果给三条路。
-                    nudge = ("你还有未收尾的意图：" + ", ".join(open_ids)
-                             + "。按实际情况选一个收尾——① 已解出："
-                             "close_intent(outcome=\"finding\", finding_ids=[flag 留痕发现])"
-                             "（CTF 轨不校验 vuln/intel 类别，题目级并入可能让该 id 实际是 "
-                             "category=vuln，照样传即可、别改 outcome=vuln）；"
-                             "② 这条路不通但题还能解：close_intent(outcome=\"dead_end\", "
-                             "dead_reason=卡点)（**不必**凑 evidence_refs）；"
-                             "③ 整道题放弃：ctf_abandon(reason=...)。"
-                             "不要用 bb_asset_status 标 tested_clean——CTF 轨没有这个概念。"
-                             "收尾后再给最终摘要。")
+                    # CTF 轨免意图（2026-11-01 Nan 要求）：历史遗留的 open 意图
+                    # 无法再用工具收尾（意图四件套已从工具面剔除）。忽略即可——
+                    # CTF 收敛靠 flag 台账，不靠意图链路，直接给最终摘要。
+                    nudge = ("检测到历史遗留的 open 意图记录（" + ", ".join(open_ids)
+                             + "）：CTF 轨已取消意图机制（2026-11-01），无需收尾"
+                             "它们。直接给最终摘要即可。")
                 else:
                     nudge = ("你还有未收尾的意图：" + ", ".join(open_ids)
                              + "。链路图要求意图必收尾——先 close_intent"
@@ -6868,6 +6994,25 @@ class ChatTurn:
                      "执行，结论以 [命中]/[未命中] 开头回传。")
                 self._record_failure(name, r, args)
                 return False, r
+            # CTF 轨免意图（2026-11-01 Nan 要求）：整轨取消意图机制，无论谁在
+            # CTF 轨都不声明意图。此闸必须在 ToolDispatcher 之前——意图工具带
+            # _PLAN_TOOLS/_CONTROL_TOOLS 恒放行 flag，白名单/工具面裁剪都裁不掉
+            # 它们（实测：仅裁 allowed_tools 时 declare_intent 被恒放行救回来）。
+            if self.track == "ctf" and name in _INTENT_TOOLS:
+                r = (f"[错误] 工具 {name} 在 CTF 轨不可用：CTF 轨已取消意图机制"
+                     "（2026-11-01），本轨不声明意图——直接把结论写进发现"
+                     "（bb_add_finding）即可。")
+                self._record_failure(name, r, args)
+                return False, r
+            # CTF 轨移除 deliver（2026-11-01 Nan 要求「不再有 deliver」）：子 agent
+            # 的进展汇报改走 bb_add_finding（主控核对/合并）。执行层同步硬拒——
+            # 模型可能从历史/任务文本里记得 deliver 照调。
+            if self.track == "ctf" and name == "deliver":
+                r = ("[错误] 工具 deliver 在 CTF 轨不可用：CTF 轨已移除交付"
+                     "（2026-11-01）——有进展直接 bb_add_finding 登记到题目黑板，"
+                     "主控会看到并核对/合并。")
+                self._record_failure(name, r, args)
+                return False, r
             if name.startswith("mcp__"):
                 r = self._dispatch_mcp(name, args)
                 self._record_failure(name, r, args)
@@ -6936,6 +7081,12 @@ class ChatTurn:
                     author=f"chat-{self.thread_id[-12:]}")
                 self._record_failure(name, r, args)
                 return not r.startswith("[错误"), r
+            # 后台命令（2026-11-01 Nan 要求）：run_cmd(background=true) 立即
+            # 返回占位、命令在后台线程执行、完成后结果补达——主控不必被长命令
+            # 阻塞，可以先做别的事。必须走 ToolDispatcher（scope 校验/wsl 转换/
+            # recovery/approval 全套），只是把执行挪到后台。
+            if name == "run_cmd" and bool(args.get("background")):
+                return self._launch_bg_cmd(tc, args)
             if self._dispatcher is not None:
                 r = self._dispatcher.dispatch(name, args)
                 # agent 工具面失败文本约定（[错误] 为主，兼容 [工具异常]/[参数格式]）
@@ -6949,6 +7100,59 @@ class ChatTurn:
                           name, self.thread_id)
             self._record_failure(name, f"[错误] 工具 {name} 执行异常: {e}", args)
             return False, f"[错误] 工具 {name} 执行异常: {e}"
+
+    def _launch_bg_cmd(self, tc, args: dict) -> tuple[bool, str]:
+        """后台命令（run_cmd background=true，2026-11-01 Nan 要求）：立即返回
+        占位、命令在后台线程执行，主控可先做别的事。命令完成后：
+
+        1. **续写同一 tool_use_id 落库**——`_load_history` 同 id 后写优先，
+           真实结果覆盖占位（当前轮/下一轮都能读到全文）；
+        2. **并入 `_probe_overflow`**——主控当前轮若还在跑（做别的事/等专家），
+           步边界 `_drain_probe_overflow` 把它并入上下文补达；
+        3. **发 `chat.cmd.done` 事件**——app 层据此唤醒已 idle 的主控读结果。
+
+        全程走 `self._dispatcher.dispatch("run_cmd", ...)`（scope 校验/wsl 转换/
+        recovery/approval 全套安全机制免费拿），只是把执行挪到后台线程。
+        """
+        job_id = (f"{self.thread_id[-8:]}-"
+                  f"{str(getattr(tc, 'id', '') or '')[-8:]}-"
+                  f"{int(time.monotonic())}")
+        tool_use_id = str(getattr(tc, "id", "") or "")
+        cmd_args = {k: v for k, v in (args or {}).items() if k != "background"}
+
+        def _worker() -> None:
+            try:
+                if self._dispatcher is None:
+                    out = "[错误] 后台命令不可用：本线程未装配工具面"
+                else:
+                    out = self._dispatcher.dispatch("run_cmd", cmd_args)
+                text = str(out or "")
+                if tool_use_id:
+                    try:
+                        chat_store.append_message(
+                            self.bb, self.thread_id, "tool", text,
+                            tool_use_id=tool_use_id)
+                    except Exception:  # noqa: BLE001
+                        log.exception("后台命令结果落库失败 thread=%s job=%s",
+                                      self.thread_id, job_id)
+                    with self._probe_lock:
+                        self._probe_overflow.append(
+                            {"id": tool_use_id, "result": text,
+                             "expert": "后台命令", "job": job_id})
+                self._emit("chat.cmd.done", {
+                    "thread_id": self.thread_id,
+                    "tool_call_id": tool_use_id,
+                    "ok": not text.startswith(
+                        ("[错误", "[工具异常", "[参数格式")),
+                    "result_head": text[:_TOOL_RESULT_EVENT_HEAD],
+                    "job": job_id})
+            except Exception:  # noqa: BLE001 —— 后台线程兜底，绝不静默丢
+                log.exception("后台命令异常 thread=%s job=%s",
+                              self.thread_id, job_id)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return (True, f"[后台命令] 已启动 job={job_id}：命令在后台执行，"
+                      "完成后结果会补达；你可以先做别的事。")
 
     def _tool_worker_trace(self, name: str, args: dict[str, Any]) -> str:
         """Worker 间过程级信息交换：list/get/search 三件套。"""
@@ -7273,10 +7477,10 @@ class ChatTurn:
         主控写「派深挖专家」，它就会绕过 ctf_dispatch 直接 call_expert）。
         """
         if self.is_ctf_controller:
-            return ("接下来按 CTF 池纪律走：分诊未决时保持 1 条线程、分诊决后"
-                    "保持 5 条（池子有空位可派同一方向的第二条线程竞速「抽卡」，"
-                    "先拿到 flag 算数）；拿到 flag → `ctf_submit_flag` 登记；"
-                    "方向证伪 → `close_intent(outcome=\"dead_end\")` 并 "
+            return ("接下来按 CTF 池纪律走：保持 5 条线程在跑（池子有空位可派同一"
+                    "方向的第二条线程竞速「抽卡」，先拿到 flag 算数）；拿到 flag → "
+                    "`ctf_submit_flag` 登记；"
+                    "方向证伪 → 让负责它的专家把卡点写进收尾摘要，再 "
                     "`ctf_dispatch` 提新方向（计划外方向可直接 call_expert，代码"
                     "会补登记，只拦已判死/已解出/被占用的）；某条线程有新进展 → "
                     "决定是否 `ctf_notify` 同步给相关线程；方向都做完、答案已登记"
@@ -7463,7 +7667,7 @@ class ChatTurn:
             #  只拦已判死/已解出/被占用的——见 `judge_direct`。）
             lines.append(
                 "处置：① 拿到 flag → `ctf_submit_flag` 登记（别口头声称拿到）；"
-                "② 某方向已证伪 → `close_intent(outcome=\"dead_end\")` 记下来，"
+                "② 某方向已证伪 → 让负责它的专家把卡点写进收尾摘要记下来，"
                 "再 `ctf_dispatch` 提新方向（或直接 call_expert，代码会补登记）；"
                 "③ 某条线程有新进展 → 决定是否 `ctf_notify` 同步给相关线程；"
                 "④ 全部方向都做完、答案已登记 → `ctf_conclude` 收尾；"
@@ -7693,9 +7897,16 @@ class ChatTurn:
         same = [k for k in idle if str(k.get("agent_id") or "") == expert]
         if len(same) == 1:
             k = same[0]
+            # 自动复用也走原子抢占（2026-11-02 事故修复）：同批另一条
+            # `call_expert` 可能已经抢走这条线程，此时**不能**把新方向的消息
+            # 塞进它（那正是「两个方向挤进一个线程」），改为回去新开一条。
+            result = self._tool_ask_expert(
+                {"thread_id": k["id"], "message": task, "_auto_reuse": True})
+            if result == _REUSE_BUSY:
+                return None
             log.info("空转优先：自动复用空闲线程 thread=%s expert=%s",
                      k["id"], expert)
-            return self._tool_ask_expert({"thread_id": k["id"], "message": task})
+            return result
         if len(same) > 1:
             lines = [f"[错误] call_expert 失败：本主控有 {len(same)} 条同专家"
                      f"（{expert}）的空闲线程——先复用，不要新开（它们带着上一轮"
@@ -7733,6 +7944,34 @@ class ChatTurn:
                          "先确认它的结论已写进黑板/交付物），或让人类在工作台待办卡的"
                          "会话行点 ✕ 删。")
         return "\n".join(lines)
+
+    def _ctf_subagent_submitted_flag(self, sub_id: str) -> bool:
+        """子代理线程是否已在 flag 台账落过一行（2026-11-01 持续作战判据）。
+
+        机器信号，不解析自然语言：`ctf_submit_flag` 成功会在 `challenge_flags`
+        落行（author/session_id = chat-<tid12>）。子代理真的提交过 flag 即
+        视为「拿到 flag」，主循环收尾。
+        """
+        try:
+            auth = f"chat-{sub_id[-12:]}"
+            row = self.bb.conn.execute(
+                "SELECT 1 FROM challenge_flags WHERE project_id=? AND"
+                " (author=? OR session_id=?) LIMIT 1",
+                (self.project_id, auth, auth)).fetchone()
+            return row is not None
+        except Exception:  # noqa: BLE001 —— 读不到按没提交（继续跑）
+            return False
+
+    def _subagent_mission_done(self, summary: str) -> bool:
+        """持续作战达成判据（2026-11-01 Nan 要求重构）：子代理一轮跑完后
+        是否算「任务达成」——拿到 flag（`[命中]`/已拿到/已提交）或确认**穷尽**
+        （无路可走）即收尾；否则自动续跑同一题。判据刻意收紧：只说「还没拿到
+        flag」不算达成（那是普通进展）；`_ctf_subagent_submitted_flag` 给机器
+        信号兜底。"""
+        s = summary or ""
+        if "[命中]" in s or "已拿到" in s or "已提交" in s:
+            return True
+        return _subagent_summary_exhausted(s)
 
     def _tool_call_expert(self, args: dict, tool_call_id: str = "") -> str:
         expert = str(args.get("expert") or "").strip()
@@ -7852,6 +8091,9 @@ class ChatTurn:
         # 装工具面，构造抛错（如 packs 缺文件）此前直接穿出把主控整轮炸掉；现
         # 回文本，主控可改派或向人类说明。
         sub_id = ""
+        # 子轮是否真的开跑过（`run()` 自己会把 running 归位 idle/error；构造
+        # 失败没进 run，就必须在这里手动归位，见下方 except）。
+        _run_started = False
         artex_intent_id = ""
         # CTF 执行尝试（ctf-direction-ledger）：spawn **之前**就登记 queued。
         # 这样「spawn 抛错」「子线程被删」都能落一个明确的终态，而不是在账本里
@@ -7926,6 +8168,14 @@ class ChatTurn:
                            # 子代理默认也启用——子线程落同一开关位，其 ChatTurn 工具面/
                            # 白名单据此双边放行；主控关着则子代理也不拿该工具。
                            web_search=self._web_search_on()))
+                if sub is not None:
+                    # 建好即置 running（2026-11-02 事故修复）：`create_thread`
+                    # 默认落 'idle'，而 ChatTurn 构造（读专家 yaml / 装工具面）
+                    # 有明显耗时——这段窗口里同批另一条 call_expert 的
+                    # `_idle_thread_reuse` 会把这条还没开跑的线程当成「空闲的
+                    # 同专家线程」直接续跑，两条方向挤进同一条线程（用户实测）。
+                    # 先占位再构造，窗口消失；`run()` 里的 running 是幂等重写。
+                    chat_store.update_thread(self.bb, sub["id"], status="running")
             if sub is None:
                 # 名额被同批的其它派发先占了：清掉刚登记的 queued 执行尝试，
                 # 让账本不留一条永远「排队中」的记录，再回可复用清单。
@@ -7995,13 +8245,74 @@ class ChatTurn:
                     if (tool_call_id and getattr(self, "_phase_deliveries", None)
                         is not None) else None),
                 # 墙钟兜底（2026-10-31）：子专家没有时间上限时能跑一小时以上。
-                run_budget_s=_EXPERT_WALL_BUDGET_S)
-            summary = sub_turn.run(task)
-            # 子线程被删（2026-10-19 事故）：`ChatTurn.run` 捕获 ThreadGone 后
-            # 返回一句说明而非抛错，此处识别出来回一条**中性**文案——不写成
-            # 「执行失败」，因为这不是专家能力问题，是人类主动删了线程。
-            if chat_store.thread_exists(self.bb, sub_id) is False:
-                raise chat_store.ThreadGone(sub_id)
+                # **CTF 轨无预算**（2026-11-01 Nan 要求「不设预算，一直跑」）：
+                # run_budget_s=0.0 = 不限；其余轨保留 4h 兜底。
+                run_budget_s=(0.0 if self.track == "ctf" else _EXPERT_WALL_BUDGET_S))
+            # 分诊超时强制交付（triage-deliver-timeout，2026-11-01 Nan 要求）：分诊
+            # 线程跑满 120s 还没调 `deliver` → 系统代它交付一次（取它已落库的最新
+            # 结论），主控不必干等分诊卡片——「分诊只花 30 秒」的承诺靠这道兜底
+            # 保障。守护 Timer 不阻塞子轮；触发回调幂等（子代理已交付则跳过）；
+            # run 收尾（正常/异常/停止）都在 finally 里 cancel，短分诊不会误触发。
+            triage_force_timer: threading.Timer | None = None
+            if tool_call_id and ctf_sess is not None and is_triage(task):
+                triage_force_timer = threading.Timer(
+                    _TRIAGE_DELIVER_TIMEOUT_S,
+                    lambda: self._force_triage_deliver(
+                        tool_call_id, sub_id, task))
+                triage_force_timer.daemon = True
+                triage_force_timer.start()
+            try:
+                _run_started = True
+                summary = sub_turn.run(task)
+                # 持续作战（2026-11-01 Nan 要求「子 agent 都跑同一道题、别跑一段时间
+                # 就结束」；2026-11-01 再改「一直跑」）：CTF 子专家一轮没收尾
+                # （没拿到 flag、没确认穷尽）→ 自动续跑**同一题**，带着本轮结论
+                # 与黑板发现继续，直到拿到 flag / 确认穷尽 / 被停止。**CTF 轨不设
+                # 墙钟预算**（Nan 要求「不设预算，可以一直跑」）；非 CTF 委派保留
+                # 4h 兜底。激进主控的探针子任务（probe_mode）不循环——单点快速。
+                if not self.is_aggressive and not self.probe_mode:
+                    _mission_deadline = (float("inf") if self.track == "ctf"
+                                         else time.monotonic() + _EXPERT_WALL_BUDGET_S)
+                    _cont_round = 1
+                    while (not self._subagent_mission_done(summary)
+                           and not self._ctf_subagent_submitted_flag(sub_id)
+                           and time.monotonic() < _mission_deadline
+                           and not self._aborted()):
+                        _cont_round += 1
+                        summary = sub_turn.run(
+                            "【自动续跑 · 第{}轮】你上一轮没有拿到 flag，也没有确认"
+                            "所有方向已穷尽。继续**同一题**作战：\n"
+                            "① 先 bb_query 查看题目黑板发现（其他 agent 可能登记了"
+                            "新线索，避免重复探测）；\n"
+                            "② 基于已有进展与黑板发现继续探测；拿到疑似 flag 立即 "
+                            "ctf_submit_flag 登记（不要自行过滤，纯文本答案也照原样报）；\n"
+                            "③ 中途的重要发现**一律 bb_add_finding 登记到题目黑板**"
+                            "（写清证据；主控会核对与合并重复）；\n"
+                            "④ 若你判定本题已无路可走（穷尽），以『已穷尽：<原因>』"
+                            "明确收尾；拿到 flag 也直接收尾。\n"
+                            "⑤ 不做与本方向无关的事。".format(_cont_round))
+                    # 已穷尽标记（ctf-exhausted-wake，2026-11-01 Nan 要求）：黑板上
+                    # 新增发现时 app 据此自动唤醒这类 idle 子线程一轮（看新发现是否
+                    # 打开新路）。只标记「穷尽收尾」的线程；拿到 flag 正常收尾的不标。
+                    if (self.track == "ctf" and ctf_sess is not None
+                            and _subagent_summary_exhausted(summary)):
+                        try:
+                            self.bb.append_event(
+                                self.project_id, "chat.exhausted",
+                                {"thread_id": sub_id, "expert": worker_agent,
+                                 "head": summary[:300]},
+                                session_id=None,
+                                author=f"chat-{self.thread_id[-12:]}")
+                        except Exception:  # noqa: BLE001 —— 标记失败不影响收尾
+                            log.exception("chat 已穷尽标记失败 sub=%s", sub_id)
+                # 子线程被删（2026-10-19 事故）：`ChatTurn.run` 捕获 ThreadGone 后
+                # 返回一句说明而非抛错，此处识别出来回一条**中性**文案——不写成
+                # 「执行失败」，因为这不是专家能力问题，是人类主动删了线程。
+                if chat_store.thread_exists(self.bb, sub_id) is False:
+                    raise chat_store.ThreadGone(sub_id)
+            finally:
+                if triage_force_timer is not None:
+                    triage_force_timer.cancel()
         except chat_store.ThreadGone:
             # 人类把子线程删了：Intent 归 cancelled（不是 failed——它没有出错，
             # 是任务被撤销），主控收到中性说明，可决定重派或不重派。
@@ -8025,6 +8336,14 @@ class ChatTurn:
         except Exception as e:  # noqa: BLE001 —— 专家失败回文本，主控可改派
             log.exception("chat 子专家线程失败 expert=%s thread=%s",
                           expert, self.thread_id)
+            # 构造阶段失败（没进 `run()`）→ 子线程停在刚置的 running 上，
+            # 必须手动归位（`run()` 自己会归位 idle/error，无需这里处理）。
+            if sub_id and not _run_started:
+                try:
+                    chat_store.update_thread(self.bb, sub_id, status="idle")
+                except Exception:  # noqa: BLE001 —— 归位失败不影响结果回传
+                    log.exception("call_expert 构造失败后归位 idle 失败 sub=%s",
+                                  sub_id)
             if artex_intent_id:
                 try:
                     transition_artex_intent(self.bb, self.project_id, artex_intent_id,
@@ -8272,7 +8591,18 @@ class ChatTurn:
         # 一条 user 消息——箱会在轮次收尾时释放（未读即丢），落库兜底保证**随
         # 下一轮插入会话**（下轮 `_load_history` 读到，当作指令响应）。返回值改
         # 为「已投递」而非 [拒绝]——消息确实被收下了，只是不能当场拿答复。
-        if str(row.get("status") or "") == "running":
+        # 原子抢占（2026-11-02 事故修复）：此前这里是「先读 status=running 再
+        # 决定排队还是续跑」的读后写。同批并发两条 call_expert / ask_expert
+        # 打同一条线程时，两条都能读到 idle → 各自起一个 ChatTurn 写同一条
+        # 历史（用户实测：两个 call_expert 挤进一个线程、消息互相覆盖）。
+        # 现在用 CAS 抢占：抢不到 = 已被同批另一条调用占住。
+        auto_reuse = bool(args.get("_auto_reuse"))
+        got_claim = chat_store.claim_thread_running(self.bb, thread_id)
+        if not got_claim:
+            # 自动复用抢不到 → 回哨兵，让 `_idle_thread_reuse` 去新开一条。
+            # 把另一条**新方向**塞进正在跑的线程正是要治的 bug。
+            if auto_reuse:
+                return _REUSE_BUSY
             if not message:
                 return (f"[ask_expert] 线程 {thread_id} 正在运行，resume 无意义"
                         "（它本来就在跑），等它收尾后再续跑。")
@@ -8376,6 +8706,13 @@ class ChatTurn:
                 recovery=self.recovery)
         except Exception as e:  # noqa: BLE001 —— 构造失败回文本，别炸整轮
             log.exception("ask_expert 子轮构造失败 thread=%s", thread_id)
+            # 抢占已把线程置 running；构造失败没进 `run()`，它不会再自己归位
+            # ——这里必须手动放回 idle，否则线程永久显示「在跑」（2026-11-02）。
+            try:
+                chat_store.update_thread(self.bb, thread_id, status="idle")
+            except Exception:  # noqa: BLE001 —— 归位失败不影响错误回传
+                log.exception("ask_expert 构造失败后归位 idle 失败 thread=%s",
+                              thread_id)
             return f"[错误] ask_expert 续跑失败（线程构造）：{e}"
         self._emit("chat.ask_expert", {"thread_id": thread_id,
                                        "message_head": message[:200]})

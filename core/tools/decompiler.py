@@ -339,9 +339,14 @@ DECOMPILE_GUIDANCE = (
     "[反编译器不可用] 当前请求未取得可用的缓存或反编译结果；此提示不代表安装或连接状态检测。"
     "请检查已有分析缓存，或确认 IDA 的 idat/idat64、Ghidra 的 analyzeHeadless 配置；"
     "安装方式请以对应工具的官方说明为准。"
-    "实时点查请确认本地 IDA MCP 服务及目标样本已就绪；"
-    "需要全量分析时请在「逆向分析」工作台显式启动，本工具不会自动导出全量。"
+    "样本还没分析时：调用 analyze_sample（Ghidra headless 批处理）跑一次即落缓存；"
+    "或在「逆向分析」工作台显式启动。本工具不会自动导出全量。"
 )
+
+# 并发 headless 导出的进程上限（2026-11-02 Ghidra 批处理）：每次导出是一个独立
+# JVM/idat，CTF「5 条线程一起跑」时全开会把内存打满。2 个并发既让不同题目能并行，
+# 又不至于 OOM；同一样本另有单飞锁（见 `DecompilerService._export_lock_for`）。
+_EXPORT_CONCURRENCY = threading.Semaphore(2)
 
 # Agent 只读工具在样本无分析缓存时的失败哨兵（2026-10-13）：**绝不静默触发全量 headless
 # 导出**——此前 list_symbols/strings_search 等对未分析样本会同步跑一次完整 IDA/Ghidra
@@ -357,6 +362,7 @@ def not_analyzed_message(binary: str | Path) -> str:
         sha = "(路径不可读)"
     return (f"[未分析] 该样本尚无 headless 分析缓存（sha256={sha}）。"
             "请先在「逆向分析」工作台选中该样本并点「开始分析」完成全量导出，"
+            "或调用 analyze_sample 触发一次 Ghidra headless 批处理分析（不占 IDA GUI）；"
             "缓存生成后重试本工具；本工具只读缓存，不会自动触发分析。")
 
 
@@ -1647,6 +1653,11 @@ class DecompilerService:
         # of the same function while the first request is still running.
         self._disasm_jobs: set[tuple[str, int]] = set()
         self._disasm_jobs_lock = threading.Lock()
+        # 导出单飞锁（2026-11-02 Ghidra 批处理）：CTF 多条线程同时 analyze_sample
+        # 同一样本时只跑一次导出——后来者等锁，拿到时缓存已写好，`_export_json`
+        # 首段直接命中缓存返回（不重复跑 JVM，也不同写同一份缓存文件）。
+        self._export_locks: dict[str, threading.Lock] = {}
+        self._export_locks_guard = threading.Lock()
         for backend in (ghidra, ida):
             if backend is None:
                 continue
@@ -1657,6 +1668,15 @@ class DecompilerService:
                 continue
 
     # ---------- 内部 ----------
+
+    def _export_lock_for(self, key: str) -> threading.Lock:
+        """按 sha 取（首次创建）单飞锁——同一样本同一时刻只跑一次导出。"""
+        with self._export_locks_guard:
+            lock = self._export_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._export_locks[key] = lock
+            return lock
 
     def _cache_file(self, sha: str) -> Path:
         return self.cache_dir / f"{sha}.json"
@@ -2473,8 +2493,16 @@ class DecompilerService:
         停止并把已导出部分落盘。engine 指定时按引擎偏好选路（IDA/Ghidra 双模式）。
         返回 (v3 数据, 导出元信息 {name, db_path, stopped})。
         """
-        data, err, info = self._export_json(binary, progress=progress,
-                                            stop_event=stop_event, engine=engine)
+        # 并发纪律（2026-11-02 Ghidra 批处理）：同一样本单飞（按 sha 锁），不同
+        # 样本最多 2 个并发导出（`_EXPORT_CONCURRENCY`）——CTF 5 条线程同时要
+        # 分析时不会拉起 5 个 JVM 打满内存，也不会多个进程同写一份缓存。
+        try:
+            key = sha256_file(binary)
+        except OSError:
+            key = str(binary)
+        with self._export_lock_for(key), _EXPORT_CONCURRENCY:
+            data, err, info = self._export_json(
+                binary, progress=progress, stop_event=stop_event, engine=engine)
         if data is None:
             raise RuntimeError(err or DECOMPILE_GUIDANCE)
         return data, info

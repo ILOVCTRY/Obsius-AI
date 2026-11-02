@@ -1104,6 +1104,16 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
     uploadControllersRef.current.get(key)?.controller.abort()
     setPendingFiles((fs) => fs.filter((x) => x.key !== key))
   }
+  // 全部移除（方案 A 头行「全部移除」，2026-11-01）：与 removeFile 同语义——
+  // 清掉排队项 + abort 在飞控制器 + 清列表；上传中的文件被 abort 后不会回填。
+  const clearFiles = () => {
+    const keys = new Set(pendingFiles.map((x) => x.key))
+    uploadQueueRef.current = uploadQueueRef.current.filter((x) => !keys.has(x.key))
+    for (const [k, c] of uploadControllersRef.current) {
+      if (keys.has(k)) c.controller.abort()
+    }
+    setPendingFiles([])
+  }
   useEffect(() => {
     const queue = uploadQueueRef.current
     const controllers = uploadControllersRef.current
@@ -1201,10 +1211,19 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
   // 轮次真的退出后复位（后端落「已停止」说明 → status 不再是 running）
   useEffect(() => { if (!running) setStopping(false) }, [running])
 
-  // 自动滚底（含思考增量——此前漏 liveThinking，思考增长时不跟滚，观感「卡住」）
+  // 自动滚底（含思考增量——此前漏 liveThinking，思考增长时不跟滚，观感「卡住」）。
+  // **2026-11-01 修复**：活跃会话里人向上翻历史不该被强制拽回底部——只有仍
+  // 「钉在底部」时才跟滚（距底 <60px，与 OrchChatPane 同口径）。滚动事件维护
+  // `pinned`；切线程时复位为钉底（新线程默认从最新开始）。
+  const pinned = useRef(true)
+  const onStreamScroll = () => {
+    const el = scrollRef.current
+    if (el) pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60
+  }
+  useEffect(() => { pinned.current = true }, [tid])
   useEffect(() => {
     const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (el && pinned.current) el.scrollTop = el.scrollHeight
   }, [messages.length, liveDelta, liveThinking, running])
 
   // 输入框自适应高度（2026-10-14）：下限 rows=2、上限 180px（≈8 行），超出内部滚动。
@@ -1372,7 +1391,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
           />
         )}
 
-        <div ref={scrollRef} className="wb-stream">
+        <div ref={scrollRef} className="wb-stream" onScroll={onStreamScroll}>
           {showHero ? (
             <Hero agentName={currentAgent?.name} isOrch={isControllerAgent(agentId)} />
           ) : (
@@ -1380,7 +1399,9 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
               {thread && (thread.todo.length > 0 || (thread.children?.length ?? 0) > 0) && (
                 <TodoCard todo={thread.todo} sessions={thread.children}
                   activeId={tid} onOpen={selectThread}
-                  onDelete={deleteChildThread} />
+                  onDelete={deleteChildThread}
+                  parentId={thread.children_parent_id ?? null}
+                  parentLabel={currentAgent?.name ?? agentId} />
               )}
               {runningCallExperts.length > 0 && (
                 <RunningCallExperts calls={runningCallExperts} />
@@ -1762,6 +1783,7 @@ export function AgentWorkbenchView({ pid, meta, focusThread, onFocusConsumed, on
                 }))}
                 onRemove={removeFile}
                 onRetry={retryFile}
+                onClearAll={clearFiles}
               />
             )}
             <textarea
@@ -2467,7 +2489,7 @@ function lastAssistantText(messages: ChatMessage[]): string {
 
 const CHILD_VISIBLE_MAX = 12
 
-function TodoCard({ todo, sessions = [], activeId, onOpen, onDelete }: {
+function TodoCard({ todo, sessions = [], activeId, onOpen, onDelete, parentId = null, parentLabel = "" }: {
   todo: { id: string; title: string; status: string }[]
   /** 本线程（或其父主控）spawn 过的子会话（`ChatThread.children`），不是 React 的 children */
   sessions?: ChatThreadChild[]
@@ -2476,6 +2498,10 @@ function TodoCard({ todo, sessions = [], activeId, onOpen, onDelete }: {
   onOpen?: (id: string) => void
   /** 删掉一条子会话（= 释放一个 spawn 名额；运行中的不给删，后端也会 409） */
   onDelete?: (id: string) => void
+  /** 当前主控线程 id（= `ChatThread.children_parent_id`；看子线程时才有，点它跳回主控） */
+  parentId?: string | null
+  /** 当前主控显示名（选中智能体名；看子线程时它仍是主控） */
+  parentLabel?: string
 }) {
   const [collapsed, setCollapsed] = useState(false)
   const done = todo.filter((t) => t.status === "completed").length
@@ -2520,6 +2546,19 @@ function TodoCard({ todo, sessions = [], activeId, onOpen, onDelete }: {
                 <span>会话线程</span>
                 <span className="wb-todo-sessions-count">{sessions.length}</span>
               </div>
+              {/* 当前主控（2026-11-01 Nan 要求）：待办里一眼知道这批会话归谁；
+                  看子线程时这一行就是跳回主控的快捷入口（parentId=children_parent_id），
+                  点它切回主控线程；本线程就是主控时置灰高亮（无跳转）。 */}
+              {parentLabel && (
+                <button type="button" disabled={!parentId}
+                  className={cn("wb-todo-session is-parent", !parentId && "is-active")}
+                  title={parentId ? `回到主控：${parentLabel}` : `当前主控：${parentLabel}`}
+                  onClick={() => parentId && onOpen?.(parentId)}>
+                  <Bot size={11} className="shrink-0" />
+                  <span className="wb-todo-session-agent">主控</span>
+                  <span className="wb-todo-session-title">{parentLabel}</span>
+                </button>
+              )}
               {sessions.slice(-CHILD_VISIBLE_MAX).map((c) => (
                 <button key={c.id} type="button"
                   className={cn("wb-todo-session", c.id === activeId && "is-active")}

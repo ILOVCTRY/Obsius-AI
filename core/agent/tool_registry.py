@@ -37,7 +37,7 @@ from typing import Any
 _ADDR_DESC = "函数地址，hex 字符串优先（如 \"0x401000\"）；十进制整数也收"
 # 逆向只读工具的 binary 入参口径（2026-10-13）：样本须**已分析**（有 headless 缓存）。
 # 未分析时工具快速失败回 [未分析] 而非静默触发数十分钟的全量分析。
-_BINARY_DESC = "已分析样本的二进制路径：支持 /workspace/...（工作区根）、相对工作区根路径及宿主绝对路径；由平台映射到宿主读取。未分析会回 [未分析]，本工具不自动触发分析"
+_BINARY_DESC = "已分析样本的二进制路径：支持 /workspace/...（工作区根）、相对工作区根路径及宿主绝对路径；由平台映射到宿主读取。未分析会回 [未分析]（先调 analyze_sample 生成缓存），本工具不自动触发分析"
 
 
 TOOL_GROUPS = ["执行", "文件", "黑板", "知识", "浏览器", "协作", "计划", "控制"]
@@ -356,6 +356,15 @@ tool(
                     '做自限。'
                     '③ 预计超过 1 小时的任务不要指望单条命令跑完，改「后台任务 + 轮询'
                     '进度文件」。'),
+            },
+            'background': {
+                'type': 'boolean',
+                'description': (
+                    '后台执行（2026-11-01）：true 时命令在后台线程跑，调用**立即返回**'
+                    '（不阻塞你继续做别的事）；命令完成后结果会补达（续写同一工具调用'
+                    ' + 〔后台命令完成〕提示，主控可先干别的、随后读到）。适合长任务：'
+                    '全端口 nmap、大字典爆破、大文件 grep（**不要**对交互式/依赖上下文的'
+                    '命令用）。')
             },
         },
         'required': [
@@ -920,6 +929,37 @@ tool(
             'source_asset_id',
             'target_asset_id',
             'reason',
+        ],
+    },
+)
+
+tool(
+    'bb_merge_findings',
+    group='黑板',
+    flags=("intent_flow",),
+    description=(
+        '把多条**重复**发现合并成一条（CTF 主控发现核对用，2026-11-01 Nan 要求）。'
+        '以 into_id（缺省取 finding_ids 第一条）为主条：evidence 逐键并集、severity 就高、'
+        '所有提交者的会话 id 记进 evidence.submitters（含主条自己）——多个子 agent 提交'
+        '重复发现时，谁的会话都保留。被合并的条目标记 evidence.merged_into=<主条 id>'
+        '（不删除，留审计痕迹）。合并前必须 bb_query 确认它们确属同一条重复；'
+        '跨题目/跨项目的发现拒绝合并。'
+    ),
+    input_schema={
+        'type': 'object',
+        'properties': {
+            'finding_ids': {
+                'type': 'array',
+                'items': {'type': 'string'},
+                'description': '要合并的发现 id 数组（≥2；主条 = into_id 或数组第一条）',
+            },
+            'into_id': {
+                'type': 'string',
+                'description': '保留的主条发现 id（缺省 = finding_ids 第一条）',
+            },
+        },
+        'required': [
+            'finding_ids',
         ],
     },
 )
@@ -1511,6 +1551,14 @@ tool(
                     '确实要跨题对照（如同一考点多题比较）才传 true。其它轨此参数无效果。'
                 ),
             },
+            'challenge': {
+                'type': 'string',
+                'description': (
+                    'CTF 轨专用：按**题目名**查指定题（value 即题目名，如 dump）。'
+                    '本会话还没绑定题目时用它直接查某道题；给定时 findings/assets 严格圈定'
+                    '该题子树（不含未归属条目）。找不到题目会报错并给题目清单。'
+                ),
+            },
             'blueprint_id': {
                 'type': 'string',
                 'description': 'blueprint 查询：单份蓝图（缺省列全部）',
@@ -1663,7 +1711,7 @@ _BB_QUERY_CTF_ONLY_PROPS = ("package_id",)
 # CTF 独占参数：cross_challenge（跨题隔离开关，challenge-isolation 2026-10-19）。
 # 只对 CTF 轨有意义——其它轨没有「题目」概念，下发只会让模型困惑于一个
 # 恒无效的开关（渗透/逆向拿不到它，等于多一个无关旋钮）。
-_BB_QUERY_CTF_EXCLUSIVE_PROPS = ("cross_challenge",)
+_BB_QUERY_CTF_EXCLUSIVE_PROPS = ("cross_challenge", "challenge")
 
 # 三轨共用的使用要点（findings/events/负结论口径一致，避免三份文案各自漂移）。
 # 按工具面渲染（tool-face-leak，2026-10-23）：负结论该往哪走取决于调用方**能不能
@@ -2527,6 +2575,39 @@ tool(
 )
 
 tool(
+    'analyze_sample',
+    group='知识',
+    flags=("plan_pre", "knowledge"),
+    description=(
+        '首次分析样本（Ghidra headless 批处理，不占 IDA GUI）：一次导出函数表/字符串/导入/伪码到共享缓存，'
+        '之后 list_symbols / strings_search / func_xrefs / decompile / disasm 才有数据。'
+        'CTF 多线程（多题/多子 agent）时优先用它替代即时 IDA-MCP 点查——IDA 是单进程串行，会排队。'
+        '已有完整缓存时直接回摘要（force=true 才重跑）；≥10MB 样本请让人类在工作台「开始分析」。'
+    ),
+    input_schema={
+        'type': 'object',
+        'properties': {
+            'binary': {
+                'type': 'string',
+                'description': _BINARY_DESC,
+            },
+            'engine': {
+                'type': 'string',
+                'enum': ['ghidra', 'ida'],
+                'description': '分析引擎（默认 ghidra：批处理、不占 GUI、可多题并行）',
+            },
+            'force': {
+                'type': 'boolean',
+                'description': '已有完整缓存时强制重跑（默认 false）',
+            },
+        },
+        'required': [
+            'binary',
+        ],
+    },
+)
+
+tool(
     'list_symbols',
     group='知识',
     flags=("plan_pre", "knowledge"),
@@ -2614,7 +2695,7 @@ tool(
     'disasm',
     group='知识',
     flags=("plan_pre", "knowledge"),
-    description='反汇编单函数（按需自动从 IDA MCP 拉取并落盘缓存，超长截断）。看汇编细节/混淆代码/指令级逻辑时用它；伪码看 decompile。给 name 或 address 其一。',
+    description='反汇编单函数（先读缓存；Ghidra 已分析样本可直接出，超长截断）。看汇编细节/混淆代码/指令级逻辑时用它；伪码看 decompile。给 name 或 address 其一。',
     input_schema={
         'type': 'object',
         'properties': {
